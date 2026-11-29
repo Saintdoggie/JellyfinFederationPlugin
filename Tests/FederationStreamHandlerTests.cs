@@ -115,6 +115,40 @@ public class FederationStreamHandlerTests : IDisposable
     }
 
     [Fact]
+    public async Task FlexRelay_OnlyForwardsAccountAuthAndByteRanges()
+    {
+        var flex = new RemoteServer { Kind = ServerKind.JellyfinAccount, Url = "https://private-source.invalid", ApiKey = "account-session" };
+        _plugin.Configuration.RemoteServers.Add(flex);
+        var url = flex.Url + "/Videos/" + Guid.NewGuid().ToString("N") + "/stream?Static=true";
+        FederationStreamHandler.HttpClientOverride = new HttpClient(new FakeHandler(req =>
+        {
+            Assert.Contains("Token=\"account-session\"", req.Headers.Authorization?.ToString());
+            Assert.DoesNotContain("account-session", req.RequestUri!.ToString());
+            Assert.False(req.Headers.Contains("X-Forwarded-For"));
+            Assert.False(req.Headers.Contains("Cookie"));
+            Assert.False(req.Headers.Contains("If-None-Match"));
+            Assert.Equal("bytes=2-4", req.Headers.Range?.ToString());
+            var upstream = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent(new byte[] { 2, 3, 4 }) };
+            upstream.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("video/mp4");
+            upstream.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(2, 4, 10);
+            upstream.Headers.Add("Set-Cookie", "source-session=private");
+            upstream.Headers.Add("X-Upstream", "private-source.invalid");
+            return upstream;
+        }));
+        var (request, response, body) = MakeContext("bytes=2-4");
+        request.Headers.Authorization = "MediaBrowser Token=\"viewer-key\"";
+        request.Headers["X-Forwarded-For"] = "192.0.2.12";
+        request.Headers.Cookie = "viewer-cookie=private";
+        request.Headers.IfNoneMatch = "\"viewer-validator\"";
+        await _handler.HandleDirectGatewayAsync(url, request, response, CancellationToken.None);
+        Assert.Equal(206, response.StatusCode);
+        Assert.Equal(new byte[] { 2, 3, 4 }, body.ToArray());
+        Assert.False(response.Headers.ContainsKey("Set-Cookie"));
+        Assert.False(response.Headers.ContainsKey("X-Upstream"));
+        Assert.Equal("Flex server", FederationStreamHandler.GetSafeUpstreamHost(url));
+    }
+
+    [Fact]
     public async Task AutoPath_PrefersHighestQualitySourceThatFitsMeasuredCap_AndPreservesItemRoute()
     {
         var highId = Guid.NewGuid();

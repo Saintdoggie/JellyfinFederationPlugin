@@ -115,11 +115,18 @@ public class ApiKeyProtectionTests : IDisposable
 
         plugin.Configuration.RemoteServers.Add(new RemoteServer { Id = "friend-1", Name = "Bob", Url = "http://bob.example", ApiKey = "friend-secret", IssuedApiKey = "issued-secret" });
         plugin.Configuration.InternalRelayApiKey = "relay-secret";
+        var flex = new RemoteServer { Kind = ServerKind.JellyfinAccount, Url = "https://private-source.invalid", Name = "Private source", ApiKey = "account-session" };
+        plugin.Configuration.RemoteServers.Add(flex);
 
         plugin.SaveConfiguration();
 
         Assert.NotNull(savedToDisk);
-        var savedServer = Assert.Single(savedToDisk!.RemoteServers);
+        Assert.Equal(2, savedToDisk!.RemoteServers.Count);
+        var savedServer = savedToDisk.RemoteServers[0];
+        var savedFlex = savedToDisk.RemoteServers[1];
+        Assert.NotEqual(flex.Url, savedFlex.Url);
+        Assert.Equal(flex.Url, ApiKeyProtector.Unprotect(savedFlex.Url));
+        Assert.Equal("https://private-source.invalid", flex.Url);
         Assert.NotEqual("friend-secret", savedServer.ApiKey);
         Assert.NotEqual("issued-secret", savedServer.IssuedApiKey);
         Assert.Equal(string.Empty, savedToDisk.InternalRelayApiKey);
@@ -143,7 +150,8 @@ public class ApiKeyProtectionTests : IDisposable
         {
             RemoteServers = new List<RemoteServer>
             {
-                new RemoteServer { Id = "friend-1", Name = "Bob", Url = "http://bob.example", ApiKey = ApiKeyProtector.Protect("friend-secret") }
+                new RemoteServer { Id = "friend-1", Name = "Bob", Url = "http://bob.example", ApiKey = ApiKeyProtector.Protect("friend-secret") },
+                new RemoteServer { Kind = ServerKind.JellyfinAccount, Url = ApiKeyProtector.Protect("https://private-source.invalid"), ApiKey = ApiKeyProtector.Protect("account-session") }
             }
         };
         xml.Setup(x => x.DeserializeFromFile(It.IsAny<Type>(), It.IsAny<string>())).Returns(onDisk);
@@ -158,6 +166,8 @@ public class ApiKeyProtectionTests : IDisposable
         var plugin = new Plugin(appPaths, xml.Object, NullLogger<Plugin>.Instance, libraryManagerMock.Object, webClientInjector, provisioning, serviceProvider);
 
         Assert.Equal("friend-secret", plugin.Configuration.RemoteServers[0].ApiKey);
+        Assert.Equal("https://private-source.invalid", plugin.Configuration.RemoteServers[1].Url);
+        Assert.Equal("account-session", plugin.Configuration.RemoteServers[1].ApiKey);
     }
 
     [Fact]

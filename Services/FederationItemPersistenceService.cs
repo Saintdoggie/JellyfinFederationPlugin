@@ -525,6 +525,16 @@ namespace Jellyfin.Plugin.Federation.Services
                             sourceMetadataChanged = true;
                         }
                     }
+                    else if (entry.GetSourcesSnapshot().Select(src => _federationManager.GetServer(src.ServerId)).FirstOrDefault(FlexPrivacy.IsFlex) is { } privateSource)
+                    {
+                        // Even an offline Flex entry may retain a v0.0.232 source-name tag.
+                        var tags = FederationLibraryManager.AppendServerTag(x.Item.Tags, privateSource.Name);
+                        if (!(x.Item.Tags ?? Array.Empty<string>()).SequenceEqual(tags))
+                        {
+                            x.Item.Tags = tags;
+                            sourceMetadataChanged = true;
+                        }
+                    }
                     // Who this title is hidden from. Applied to every item type
                     // (a hidden series hides its seasons/episodes through Jellyfin's
                     // inherited-tag filter) and regardless of whether the source is

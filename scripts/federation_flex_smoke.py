@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Disposable stock Jellyfin + Federation receiver, using a generated local video."""
 import os
+import json
 from pathlib import Path
 import secrets
 import shutil
@@ -74,6 +75,11 @@ def smoke():
         friend = result['server']['Id']
         qa.check(result['server']['Kind']==3 and result['server']['HasApiKey'] and not result['server']['HasIssuedApiKey'], 'Wrong server type or credential state')
         qa.check('ApiKey' not in result['server'], 'Credential exposed')
+        qa.check(result['server']['Url']=='' and result['server']['UserId']=='' and result['server']['Name'].startswith('Flex '), 'Private identity was returned')
+        qa.check(qa.request(base, '/Plugins/Federation/TestServer', admin, {'Id':friend})['success'], 'Saved-ID health test failed')
+        saved = qa.request(base, '/Plugins/Federation/Servers', admin)
+        qa.check(ip not in json.dumps(saved), 'Source address exposed in management list')
+        qa.check(not any(ip in file.read_text(errors='replace') for file in (work / names[1] / 'plugins/configurations').glob('*.xml')), 'Source address persisted in plaintext config')
         stage = 'catalog'
         libraries = qa.request(base, '/Plugins/Federation/GetRemoteLibraries', admin)['servers']
         library = next(lib for s in libraries if s['serverId']==friend for lib in s['libraries'] if lib['name']=='QA Native')
@@ -86,22 +92,33 @@ def smoke():
             qa.request(base,'/Plugins/Federation/Refresh',admin,{})
             return movies(base,admin)
         imported = qa.wait_for(refreshed,'Flex catalog did not import')[0]
+        stage = 'encrypted address restart'
+        qa.run(['podman','restart',names[1]])
+        qa.wait_for(lambda: qa.request(base, '/Plugins/Federation/TestServer', admin, {'Id':friend}).get('success'), 'Encrypted address failed after restart')
         stage = 'playback'
         for headers in (admin, viewer):
             info = qa.request(base, f'/Items/{imported["Id"]}/PlaybackInfo', headers)
             playable = info['MediaSources'][0]
             p = urllib.parse.urlsplit(playable['Path'])
-            qa.check('/Plugins/Federation/' in p.path and 'api_key=' not in p.query, 'Not a local proxy path')
+            qa.check('/Plugins/Federation/' in p.path and 'api_key=' not in p.query and ip not in json.dumps(info), 'Not a private local proxy path')
             stream = p.path + ('?'+p.query if p.query else '')
-            _, served = qa.request(base, stream, headers, raw=True)
+            response_headers, served = qa.request(base, stream, headers, raw=True)
+            qa.check(ip not in json.dumps(response_headers) and 'Location' not in response_headers, 'Remote address or redirect leaked')
             qa.check(served==payload,'Flex bytes differ')
             _, ranged = qa.request(base, stream, {**headers,'Range':'bytes=137-648'}, expected=206, raw=True)
             qa.check(ranged==payload[137:649], 'Flex seek bytes differ')
+        stage = 'private catalog'
+        catalog = qa.request(base, '/Plugins/Federation/ClientCatalog', viewer)
+        qa.check(ip not in json.dumps(catalog) and any(str(name).startswith('Flex ') for name in catalog['items'].values()), 'Catalog exposed the private source')
         stage = 'offline catalog'
         qa.run(['podman','stop','-t','2',names[0]])
         libraries = qa.request(base, '/Plugins/Federation/GetRemoteLibraries', admin)['servers']
         qa.check(any(s['serverId']==friend and s.get('error') for s in libraries), 'An offline catalog was treated as empty')
-        print('FLEX PASS: stock Jellyfin, protected and passwordless accounts, rejected login, restricted admin endpoint, import, admin/viewer playback, seeking and offline catalog', flush=True)
+        # Check only Federation's receiver logs; any remote source necessarily has
+        # its own normal network logs. Do not print private addresses or log lines.
+        receiver_logs = (work / names[1] / 'log').glob('*.log')
+        qa.check(not any(ip in line for file in receiver_logs for line in file.read_text(errors='replace').splitlines() if 'Jellyfin.Plugin.Federation.' in line), 'Federation logs disclosed source address')
+        print('FLEX PASS: stock Jellyfin, protected and passwordless accounts, rejected login, restricted admin endpoint, import, admin/viewer playback, seeking offline catalog and private source identity', flush=True)
     except Exception as e:
         detail = str(e) if isinstance(e, (RuntimeError, KeyError)) else type(e).__name__
         raise RuntimeError(f'{stage}: {detail}. Private fixture retained at {work}; do not publish logs.') from None

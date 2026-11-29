@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.0.233.0",
+        "changelog": "0.0.233: Flex privacy: always proxy media and artwork, hide source addresses and identities, exclude Flex from discovery, encrypt saved addresses, and keep viewer credentials and addresses off upstream requests.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-11-29T20:02:00Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/0.0.233/Jellyfin.Federation.zip",
+        "checksum": "e274216f0749e251f441a85a14f147df"
+      },
+      {
         "version": "0.0.232.0",
         "changelog": "0.0.232: Flex Jellyfin servers connect with an owner-approved ordinary login, no remote plugin needed. Passwords are optional, streams stay proxied, and normal copies take priority.",
         "targetAbi": "12.0.0.0",

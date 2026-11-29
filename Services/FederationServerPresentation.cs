@@ -19,9 +19,9 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 server.Id,
                 server.Name,
-                server.Url,
+                Url = FlexPrivacy.IsFlex(server) ? string.Empty : server.Url,
                 server.Enabled,
-                server.UserId,
+                UserId = FlexPrivacy.IsFlex(server) ? string.Empty : server.UserId,
                 Kind = (int)server.Kind,
                 server.AllowedExternalLibraryIds,
                 StreamingMode = (int)server.StreamingMode,

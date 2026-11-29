@@ -11,6 +11,13 @@ Hardest and most useful first. Each is its own release.
 3. ~~Experience.~~ Done in 0.0.229.
 4. **0.0.230/0.0.231 (copy plays on weak servers, sound-only conversion, Dolby Vision range, play without a burned subtitle).** Released from `work/copy-play-codec-tag`; notes in `DIRECT-PLAY.md`. Still open from it: a title whose only blocker is a PGS burn-in plays without that subtitle; apps that echo the remembered sound track back; the http-to-https redirect gap; the stale listing after a Radarr upgrade. Another session's unreleased work was also numbered 0.0.230 in `~/Documents/jf-w-225` (uncommitted); it must rebase onto the current release and take the next unused version.
 
+## 0.0.233 — private Flex connections
+
+- [x] No Flex addresses or account IDs in Federation management responses, viewer catalog or playback paths; opaque aliases replace upstream names, and Flex is excluded from friends-of-friends introductions.
+- [x] Encrypt the saved Flex base address alongside the account token, including migration from 0.0.232. Route media and images through this server, with the account credential in server-side authorization headers. Do not forward viewer identity or conditional headers upstream. Do not follow upstream redirects or serve upstream manifests/error documents as media.
+- [x] Stock Jellyfin 12.4 smoke checks address hiding, persisted encryption and restart, admin/viewer playback and seek, offline listing, and absence of the source address in Federation receiver logs. Unit tests cover the saved-origin boundary, private aliases, discovery eligibility and relay header isolation.
+- [ ] The receiving server's own network address remains visible to the remote operator. No third-party proxy, production server, or real community server was used.
+
 ## 0.0.232 — Flex Jellyfin account servers
 
 - [x] One-way sign-in with the owner-approved base URL, regular username and optional password. The remote server needs no plugin. Only an encrypted session token is persisted; it is never returned by the admin API or player URL.

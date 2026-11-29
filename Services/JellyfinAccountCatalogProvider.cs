@@ -16,7 +16,7 @@ namespace Jellyfin.Plugin.Federation.Services;
 /// <summary>A one-way connection using an explicitly supplied ordinary Jellyfin account.</summary>
 public sealed class JellyfinAccountCatalogProvider : IExternalCatalogProvider
 {
-    private static readonly HttpClient Http = new(FederationHttp.Handler()) { Timeout = TimeSpan.FromSeconds(25) };
+    private static readonly HttpClient Http = new(FederationHttp.Handler(useCookies: false)) { Timeout = TimeSpan.FromSeconds(25) };
     private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true, Converters = { new JsonStringEnumConverter(), new JellyfinGuidConverter() } };
     private readonly HttpClient _http;
     public JellyfinAccountCatalogProvider() : this(Http) { }
@@ -51,8 +51,7 @@ public sealed class JellyfinAccountCatalogProvider : IExternalCatalogProvider
     {
         var user = await GetAsync<AccountUser>(server, "/Users/Me", ct).ConfigureAwait(false);
         if (user?.Policy is not { IsAdministrator: false, EnableMediaPlayback: true } || !Guid.TryParse(server.UserId, out var id) || user.Id != id) return null;
-        var info = await GetAsync<PublicInfo>(server, "/System/Info/Public", ct).ConfigureAwait(false);
-        return info?.ServerName ?? "Jellyfin account";
+        return server.Name;
     }
 
     internal async Task<IReadOnlyList<ExternalLibrary>?> TryGetLibrariesAsync(RemoteServer server, CancellationToken ct, bool all = false)
@@ -109,7 +108,7 @@ public sealed class JellyfinAccountCatalogProvider : IExternalCatalogProvider
     public async Task<string?> ResolveStreamUrlAsync(RemoteServer server, string nativeId, CancellationToken ct)
     {
         if (!Guid.TryParse(nativeId, out var id) || await GetMediaSourceAsync(server, nativeId, ct).ConfigureAwait(false) == null) return null;
-        return $"{server.Url.TrimEnd('/')}/Videos/{id:N}/stream?Static=true&UserId={server.UserId}&api_key={Uri.EscapeDataString(server.ApiKey)}";
+        return $"{server.Url.TrimEnd('/')}/Videos/{id:N}/stream?Static=true&UserId={server.UserId}";
     }
 
     public async Task<MediaSourceInfo?> GetMediaSourceAsync(RemoteServer server, string nativeId, CancellationToken ct)
@@ -125,7 +124,7 @@ public sealed class JellyfinAccountCatalogProvider : IExternalCatalogProvider
         if (!Guid.TryParse(nativeId, out var id)) return null;
         var item = await GetAsync<BaseItemDto>(server, $"/Users/{server.UserId}/Items/{id:N}", ct).ConfigureAwait(false);
         if (item == null) return null;
-        string Image(string kind) => $"{server.Url.TrimEnd('/')}/Items/{id:N}/Images/{kind}?api_key={Uri.EscapeDataString(server.ApiKey)}";
+        string Image(string kind) => $"{server.Url.TrimEnd('/')}/Items/{id:N}/Images/{kind}";
         return new ExternalImageSet(item.ImageTags?.ContainsKey(MediaBrowser.Model.Entities.ImageType.Primary) == true ? Image("Primary") : null,
             item.BackdropImageTags?.Length > 0 ? Image("Backdrop") : null);
     }
@@ -145,10 +144,15 @@ public sealed class JellyfinAccountCatalogProvider : IExternalCatalogProvider
     private static HttpRequestMessage Request(RemoteServer server, HttpMethod method, string path)
     {
         var request = new HttpRequestMessage(method, server.Url.TrimEnd('/') + path);
+        Authorize(request, server);
+        return request;
+    }
+
+    internal static void Authorize(HttpRequestMessage request, RemoteServer server)
+    {
         var auth = $"MediaBrowser Client=\"Jellyfin Federation\", Device=\"Federation\", DeviceId=\"{server.Id}\", Version=\"1.0\"";
         if (!string.IsNullOrEmpty(server.ApiKey)) auth += $", Token=\"{server.ApiKey}\"";
         request.Headers.TryAddWithoutValidation("Authorization", auth);
-        return request;
     }
 
     private async Task<T?> GetAsync<T>(RemoteServer server, string path, CancellationToken ct) where T : class
@@ -182,6 +186,5 @@ public sealed class JellyfinAccountCatalogProvider : IExternalCatalogProvider
     private sealed record LoginResult(string AccessToken, AccountUser User);
     private sealed record AccountUser(Guid Id, AccountPolicy? Policy);
     private sealed record AccountPolicy(bool IsAdministrator, bool EnableMediaPlayback);
-    private sealed record PublicInfo(string ServerName);
     private sealed record ItemPage(BaseItemDto[]? Items, int? TotalRecordCount);
 }

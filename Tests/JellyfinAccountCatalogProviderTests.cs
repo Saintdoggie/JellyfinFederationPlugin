@@ -44,7 +44,7 @@ public sealed class JellyfinAccountCatalogProviderTests
         var provider = new JellyfinAccountCatalogProvider(new HttpClient(stub));
         var result = await provider.LoginAsync("https://fixture.invalid/jellyfin", "viewer", "", CancellationToken.None);
         Assert.NotNull(result);
-        Assert.Equal(3, stub.Calls);
+        Assert.Equal(2, stub.Calls);
         Assert.Equal(ServerKind.JellyfinAccount, result.Kind);
         Assert.Equal(StreamingMode.Proxy, result.StreamingMode);
         result.StreamingMode = StreamingMode.Direct;

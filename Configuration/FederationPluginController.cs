@@ -895,10 +895,19 @@ namespace Jellyfin.Plugin.Federation.Api
         [Authorize(Policy = "RequiresElevation")]
         public async Task<IActionResult> TestServer([FromBody] RemoteServer server, CancellationToken cancellationToken)
         {
-            if (server == null || string.IsNullOrWhiteSpace(server.Url))
+            if (server == null)
+                return BadRequest(new { success = false, message = "Server is required" });
+            var savedAccount = Plugin.Instance?.Configuration?.RemoteServers?.FirstOrDefault(s => s.Id == server.Id && FlexPrivacy.IsFlex(s));
+            if (savedAccount != null)
             {
-                return BadRequest(new { success = false, message = "Server URL is required" });
+                // Flex addresses and account IDs never go to the dashboard. Probe the saved source only.
+                var provider = _externalCatalogs.For(savedAccount);
+                var connected = provider != null && await provider.TestConnectionAsync(savedAccount, cancellationToken).ConfigureAwait(false) != null;
+                if (!connected) return Ok(new { success = false, message = "The Flex server is unavailable or the login expired." });
+                return Ok(new { success = true, message = "Connection successful", serverInfo = new { name = savedAccount.Name, version = "Account", operatingSystem = "Jellyfin", serverId = savedAccount.Id } });
             }
+            if (string.IsNullOrWhiteSpace(server.Url))
+                return BadRequest(new { success = false, message = "Server URL is required" });
 
             // The config page never holds saved federation tokens; when testing
             // an existing server with a blank one, fall back to the stored one.
@@ -1194,6 +1203,16 @@ namespace Jellyfin.Plugin.Federation.Api
                 return BadRequest(new { error = "Invalid streaming mode or WAN cap settings" });
             }
 
+            if (FlexPrivacy.IsFlex(existing))
+            {
+                if ((!string.IsNullOrEmpty(server.Url) && server.Url != existing.Url)
+                    || (!string.IsNullOrEmpty(server.UserId) && server.UserId != existing.UserId) || !string.IsNullOrEmpty(server.ApiKey))
+                    return BadRequest(new { error = "Remove and sign in again to change an account connection." });
+                server.Url = existing.Url;
+                server.UserId = existing.UserId;
+                server.Priority = int.MaxValue;
+            }
+
             if (!(existing.Paired && string.Equals(server.Url, existing.Url, StringComparison.Ordinal) && Services.FederationHttp.IsPairUrl(server.Url))
                 && !ConfigValidator.IsValidServerUrl(server.Url))
             {
@@ -1212,12 +1231,6 @@ namespace Jellyfin.Plugin.Federation.Api
                 return BadRequest(new { error = "This friend comes from your linked server; its address and key come from there." });
             }
 
-            if (existing.Kind == ServerKind.JellyfinAccount)
-            {
-                if (server.Url != existing.Url || server.UserId != existing.UserId || !string.IsNullOrEmpty(server.ApiKey))
-                    return BadRequest(new { error = "Remove and sign in again to change an account connection." });
-                server.Priority = int.MaxValue;
-            }
             existing.Name = server.Name;
             existing.Url = server.Url;
             if (!string.IsNullOrEmpty(server.ApiKey))
@@ -1520,7 +1533,7 @@ namespace Jellyfin.Plugin.Federation.Api
             }
 
             var friends = (config.RemoteServers ?? new List<RemoteServer>())
-                .Where(s => s.Enabled && !s.IsThroughLink)
+                .Where(FlexPrivacy.MayIntroduce)
                 .Select(s => new { name = s.Name, url = s.Url });
             return Ok(new { allowsIntroductions = true, friends });
         }
@@ -3353,7 +3366,7 @@ namespace Jellyfin.Plugin.Federation.Api
                     {
                         serverId = server.Id,
                         serverName = server.Name,
-                        error = $"Failed to connect: {ex.Message}",
+                        error = FlexPrivacy.IsFlex(server) ? "Flex server could not be reached." : $"Failed to connect: {ex.Message}",
                         libraries = new List<object>()
                     };
                 }
@@ -6470,7 +6483,7 @@ namespace Jellyfin.Plugin.Federation.Api
         // a cover image is small and should fail fast rather than hang a page
         // load; the long-timeout DownloadHttpClient equivalents elsewhere exist
         // for whole media files, which this is not.
-        private static readonly HttpClient BrowseImageHttpClient = new HttpClient(FederationHttp.Handler()) { Timeout = TimeSpan.FromSeconds(15) };
+        private static readonly HttpClient BrowseImageHttpClient = new HttpClient(FederationHttp.Handler(useCookies: false)) { Timeout = TimeSpan.FromSeconds(15) };
 
         /// <summary>
         /// Cover art for a whole Browse grid page, proxied through this server
@@ -6614,6 +6627,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 try
                 {
                     using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                    if (FlexPrivacy.IsFlex(server)) JellyfinAccountCatalogProvider.Authorize(request, server);
                     using var response = await BrowseImageHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
                     if (!response.IsSuccessStatusCode
                         || !BrowseImagePolicy.TryGetContentType(response.Content.Headers.ContentType?.MediaType, out var contentType))
@@ -6736,6 +6750,7 @@ namespace Jellyfin.Plugin.Federation.Api
             try
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, imageUrl);
+                if (FlexPrivacy.IsFlex(server)) JellyfinAccountCatalogProvider.Authorize(request, server);
                 using var response = await BrowseImageHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode
                     || !BrowseImagePolicy.TryGetContentType(response.Content.Headers.ContentType?.MediaType, out var contentType))

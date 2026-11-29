@@ -2813,7 +2813,7 @@
 
                     function renderFriendAdvanced(server, i) {
                         if (server.Kind === 3) {
-                            return '<p class="fed-hint">One-way Flex source. Streams are relayed through this server and regular copies always take priority. Remove and sign in again to change credentials.</p>' +
+                            return '<p class="fed-hint">Private Flex source. The address is never shown or shared. All playback and artwork pass through this server; regular copies take priority. Remove and sign in again to change credentials.</p>' +
                                 '<label class="fed-check-label"><input type="checkbox" class="fed-check fedSrvEnabled" data-i="' + i + '" ' + (server.Enabled !== false ? 'checked' : '') + ' /> Use this server</label>';
                         }
                         var html = '<details class="fed-details fed-subdetails"><summary>Name, address and streaming</summary><div class="fed-details-body">';
@@ -3384,7 +3384,7 @@
 
                     function saveServerDetails(i, silent) {
                         var server = collectServer(i);
-                        if (!server.Url) {
+                        if (!server.Url && currentConfig.RemoteServers[i].Kind !== 3) {
                             return Promise.resolve();
                         }
 

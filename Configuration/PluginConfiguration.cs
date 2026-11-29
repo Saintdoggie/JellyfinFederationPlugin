@@ -858,7 +858,13 @@ namespace Jellyfin.Plugin.Federation.Configuration
         /// <summary>
         /// Gets or sets the friendly name for this server.
         /// </summary>
-        public string Name { get; set; } = string.Empty;
+        public string Name
+        {
+            get => Kind == ServerKind.JellyfinAccount ? Services.FlexPrivacy.Alias(Id) : _name;
+            set => _name = value;
+        }
+
+        private string _name = string.Empty;
 
         /// <summary>
         /// Gets or sets the server URL (e.g., http://remote-jellyfin:8096).

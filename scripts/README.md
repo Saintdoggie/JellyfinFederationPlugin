@@ -6,7 +6,8 @@ Run `JELLYFIN_TEST_IMAGE=docker.io/jellyfin/jellyfin:12.4 python3 scripts/federa
 after a normal Release build. The script creates a stock remote Jellyfin (no plugin)
 and a Federation receiver with generated accounts and synthetic media. It checks ordinary
 login with and without a password, invalid login, admin-only configuration, catalog import,
-admin/viewer byte-for-byte playback and seek ranges, and an offline catalog. The fixture
+admin/viewer byte-for-byte playback and seek ranges, an offline catalog, masked
+source identity, encrypted addresses surviving a receiver restart, and private logs. The fixture
 uses loopback-bound containers and does not contact existing remote servers.
 
 ## Jellyfin-to-Jellyfin startup benchmark

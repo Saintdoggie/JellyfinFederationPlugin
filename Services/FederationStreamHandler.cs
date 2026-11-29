@@ -20,7 +20,7 @@ namespace Jellyfin.Plugin.Federation.Services
     public class FederationStreamHandler
     {
         // Shared for the app lifetime: streaming responses can run for hours.
-        private static readonly HttpClient DefaultProxyHttpClient = new HttpClient(FederationHttp.Handler())
+        private static readonly HttpClient DefaultProxyHttpClient = new HttpClient(FederationHttp.Handler(useCookies: false))
         {
             Timeout = TimeSpan.FromHours(3)
         };
@@ -590,7 +590,8 @@ namespace Jellyfin.Plugin.Federation.Services
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "[Federation] Error proxying stream");
+                // An upstream exception may contain the private host or account URL.
+                _logger.LogError("[Federation] Error proxying stream ({ErrorType})", ex.GetType().Name);
                 if (!response.HasStarted)
                 {
                     response.StatusCode = StatusCodes.Status500InternalServerError;
@@ -647,13 +648,13 @@ namespace Jellyfin.Plugin.Federation.Services
         // ffmpeg opens many ranges per play, so every one would drown the log.
         private const long SlowStartLogThresholdMs = 2000;
 
-        private void LogSlowStart(string url, long rangeStart, long headersMs, long firstByteMs)
+        private void LogSlowStart(string upstreamLabel, long rangeStart, long headersMs, long firstByteMs)
         {
             if (headersMs >= SlowStartLogThresholdMs || firstByteMs >= SlowStartLogThresholdMs)
             {
                 _logger.LogInformation(
                     "[Federation][timing] Slow upstream response from {UpstreamHost} at byte {Offset}: headers after {HeadersMs} ms, first data after {FirstByteMs} ms",
-                    GetSafeUpstreamHost(url),
+                    upstreamLabel,
                     rangeStart,
                     headersMs,
                     firstByteMs);
@@ -662,7 +663,7 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 _logger.LogDebug(
                     "[Federation][timing] Upstream {UpstreamHost} at byte {Offset}: headers {HeadersMs} ms, first data {FirstByteMs} ms",
-                    GetSafeUpstreamHost(url),
+                    upstreamLabel,
                     rangeStart,
                     headersMs,
                     firstByteMs);
@@ -677,6 +678,9 @@ namespace Jellyfin.Plugin.Federation.Services
             int? capMbps = null,
             string? internalRelayKey = null, string? observationServerId = null)
         {
+            var flex = FlexPrivacy.FindUpstream(url, Plugin.Instance?.Configuration?.RemoteServers);
+            var privateFlex = flex != null;
+            var upstreamLabel = privateFlex ? flex!.Name : GetSafeUpstreamHost(url);
             var rangeStart = 0L;
             byte[]? buffer = null;
             var startupTimer = Stopwatch.StartNew();
@@ -684,6 +688,17 @@ namespace Jellyfin.Plugin.Federation.Services
             try
             {
                 var range = request.Headers["Range"].FirstOrDefault();
+                if (privateFlex && range != null)
+                {
+                    // Only a standard byte range crosses the privacy boundary, not arbitrary client headers.
+                    if (!System.Net.Http.Headers.RangeHeaderValue.TryParse(range, out var parsedRange)
+                        || parsedRange.Unit != "bytes" || parsedRange.Ranges.Count != 1)
+                    {
+                        response.StatusCode = StatusCodes.Status416RangeNotSatisfiable;
+                        return response.StatusCode;
+                    }
+                    range = parsedRange.ToString();
+                }
                 var (rangeStartInit, rangeEnd) = ParseRange(range);
                 rangeStart = rangeStartInit;
                 var headersSent = false;
@@ -723,9 +738,18 @@ namespace Jellyfin.Plugin.Federation.Services
                         {
                             remoteReq.Headers.Authorization = JellyfinAuthorization.Create(internalRelayKey);
                         }
-                        foreach (var header in new[] { "If-Range", "If-None-Match", "If-Modified-Since" })
+                        if (flex != null)
                         {
-                            if (request.Headers.TryGetValue(header, out var value)) remoteReq.Headers.TryAddWithoutValidation(header, value.ToArray());
+                            // Only the saved account credential and a generic device identity go upstream.
+                            // Never send the viewer's IP, cookies, authorization or validators.
+                            JellyfinAccountCatalogProvider.Authorize(remoteReq, flex);
+                        }
+                        else
+                        {
+                            foreach (var header in new[] { "If-Range", "If-None-Match", "If-Modified-Since" })
+                            {
+                                if (request.Headers.TryGetValue(header, out var value)) remoteReq.Headers.TryAddWithoutValidation(header, value.ToArray());
+                            }
                         }
                         var requestRange = !headersSent ? range : rangeStart > 0 || rangeEnd.HasValue
                             ? $"bytes={rangeStart}-{(rangeEnd.HasValue ? rangeEnd.Value.ToString() : string.Empty)}"
@@ -743,6 +767,15 @@ namespace Jellyfin.Plugin.Federation.Services
                         var headersMs = attemptWatch.ElapsedMilliseconds;
                         var firstByteLogged = false;
 
+                        if (privateFlex && ((int)remoteResp.StatusCode is >= 300 and < 400
+                            || (remoteResp.IsSuccessStatusCode && !FlexPrivacy.IsRawMedia(remoteResp.Content.Headers.ContentType?.MediaType))))
+                        {
+                            // Do not forward redirects, fake media responses or a manifest with external URLs.
+                            if (response.HasStarted) { response.HttpContext.Abort(); return null; }
+                            response.StatusCode = StatusCodes.Status502BadGateway;
+                            return response.StatusCode;
+                        }
+
                         if (!remoteResp.IsSuccessStatusCode && remoteResp.StatusCode != System.Net.HttpStatusCode.PartialContent)
                         {
                             // "bytes=0-" asks for the whole file, so a plain request
@@ -755,7 +788,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             {
                                 _logger.LogWarning(
                                     "[Federation] Upstream stream at {UpstreamHost} refused the range \"{Range}\" (HTTP 416, {ContentRange}); asking for the whole file instead",
-                                    GetSafeUpstreamHost(url),
+                                    upstreamLabel,
                                     range,
                                     remoteResp.Content.Headers.ContentRange?.ToString() ?? "no Content-Range");
                                 range = null;
@@ -765,12 +798,12 @@ namespace Jellyfin.Plugin.Federation.Services
                             // The friend refused for one of its own per-friend limits:
                             // say so plainly (the viewer's player only sees a 429) and
                             // pass the reason on.
-                            if ((int)remoteResp.StatusCode == 429 && remoteResp.Headers.TryGetValues(FriendDataLimits.RefusalHeader, out var refusal))
+                            if (!privateFlex && (int)remoteResp.StatusCode == 429 && remoteResp.Headers.TryGetValues(FriendDataLimits.RefusalHeader, out var refusal))
                             {
                                 var why = refusal.FirstOrDefault();
                                 _logger.LogWarning(
                                     "[Federation] The friend at {UpstreamHost} refused this stream: {Reason}",
-                                    GetSafeUpstreamHost(url),
+                                    upstreamLabel,
                                     FriendDataLimits.Describe(why));
                                 if (!headersSent && why != null)
                                 {
@@ -781,7 +814,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             {
                                 _logger.LogWarning(
                                     "[Federation] Upstream stream at {UpstreamHost} returned HTTP {StatusCode} for range {Range} ({ContentRange})",
-                                    GetSafeUpstreamHost(url),
+                                    upstreamLabel,
                                     (int)remoteResp.StatusCode,
                                     range ?? "none",
                                     remoteResp.Content.Headers.ContentRange?.ToString() ?? "no Content-Range");
@@ -792,7 +825,7 @@ namespace Jellyfin.Plugin.Federation.Services
                                 if (observationServerId != null) _ranking.ObserveStall(observationServerId);
                                 _logger.LogWarning(
                                     "[Federation] Upstream stream at {UpstreamHost} returned HTTP {StatusCode}",
-                                    GetSafeUpstreamHost(url),
+                                    upstreamLabel,
                                     (int)remoteResp.StatusCode);
                             }
 
@@ -842,7 +875,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             response.StatusCode = (int)remoteResp.StatusCode;
                             if (remoteResp.Content.Headers.ContentType != null)
                             {
-                                response.ContentType = remoteResp.Content.Headers.ContentType.ToString();
+                                response.ContentType = privateFlex ? remoteResp.Content.Headers.ContentType.MediaType : remoteResp.Content.Headers.ContentType.ToString();
                             }
 
                             if (remoteResp.Content.Headers.ContentLength.HasValue)
@@ -868,7 +901,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
                             if (remoteResp.Headers.Contains("Accept-Ranges"))
                             {
-                                response.Headers["Accept-Ranges"] = remoteResp.Headers.GetValues("Accept-Ranges").FirstOrDefault() ?? "bytes";
+                                response.Headers["Accept-Ranges"] = privateFlex ? "bytes" : remoteResp.Headers.GetValues("Accept-Ranges").FirstOrDefault() ?? "bytes";
                             }
 
                             if (remoteResp.Content.Headers.ContentRange != null)
@@ -908,7 +941,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             if (!firstByteLogged)
                             {
                                 firstByteLogged = true;
-                                LogSlowStart(url, rangeStart, headersMs, attemptWatch.ElapsedMilliseconds);
+                                LogSlowStart(upstreamLabel, rangeStart, headersMs, attemptWatch.ElapsedMilliseconds);
                             }
 
                             if (read == 0)
@@ -964,7 +997,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     {
                         _logger.LogWarning(
                             "[Federation] Relayed stream from {UpstreamHost} stalled/dropped at byte {Offset} (consecutive failure {Attempt}/{Max}, {ErrorType}), retrying",
-                            GetSafeUpstreamHost(url),
+                            upstreamLabel,
                             rangeStart,
                             consecutiveFailures,
                             MaxAttempts,
@@ -1006,7 +1039,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
                 else
                 {
-                    _logger.LogWarning("[Federation] Relayed stream from {UpstreamHost} gave up after {Max} consecutive stalls at byte {Offset}", GetSafeUpstreamHost(url), MaxAttempts, rangeStart);
+                    _logger.LogWarning("[Federation] Relayed stream from {UpstreamHost} gave up after {Max} consecutive stalls at byte {Offset}", upstreamLabel, MaxAttempts, rangeStart);
                 }
 
                 response.HttpContext.Abort();
@@ -1019,7 +1052,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 // exception type and already-redacted host in persistent logs.
                 _logger.LogError(
                     "[Federation] Error relaying stream from {UpstreamHost} ({ErrorType})",
-                    GetSafeUpstreamHost(url),
+                    upstreamLabel,
                     ex.GetType().Name);
                 if (!response.HasStarted)
                 {
@@ -1051,6 +1084,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         internal static string GetSafeUpstreamHost(string url)
         {
+            if (FlexPrivacy.IsPrivateHost(url, Plugin.Instance?.Configuration?.RemoteServers)) return "Flex server";
             return Uri.TryCreate(url, UriKind.Absolute, out var uri)
                 && !string.IsNullOrWhiteSpace(uri.Host)
                     ? uri.Host

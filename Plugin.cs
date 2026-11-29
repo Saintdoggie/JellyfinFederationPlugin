@@ -87,8 +87,15 @@ namespace Jellyfin.Plugin.Federation
         {
             var config = Configuration;
 
+            var migrateFlexAddresses = false;
             foreach (var server in config.RemoteServers ?? new List<RemoteServer>())
             {
+                if (server.Kind == ServerKind.JellyfinAccount)
+                {
+                    var savedUrl = server.Url;
+                    server.Url = ApiKeyProtector.Unprotect(savedUrl);
+                    migrateFlexAddresses |= !string.IsNullOrEmpty(savedUrl) && savedUrl == server.Url;
+                }
                 server.ApiKey = ApiKeyProtector.Unprotect(server.ApiKey);
                 server.IssuedApiKey = ApiKeyProtector.Unprotect(server.IssuedApiKey);
                 server.PairKey = ApiKeyProtector.Unprotect(server.PairKey);
@@ -116,7 +123,7 @@ namespace Jellyfin.Plugin.Federation
                 offer.Code = ApiKeyProtector.Unprotect(offer.Code);
             }
 
-            if (hadPersistedRelayKey)
+            if (hadPersistedRelayKey || migrateFlexAddresses)
             {
                 SaveConfiguration(config);
             }
@@ -149,6 +156,8 @@ namespace Jellyfin.Plugin.Federation
 
             foreach (var server in clone.RemoteServers ?? new List<RemoteServer>())
             {
+                if (server.Kind == ServerKind.JellyfinAccount)
+                    server.Url = ApiKeyProtector.Protect(server.Url);
                 server.ApiKey = ApiKeyProtector.Protect(server.ApiKey);
                 server.IssuedApiKey = ApiKeyProtector.Protect(server.IssuedApiKey);
                 server.PairKey = ApiKeyProtector.Protect(server.PairKey);

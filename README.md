@@ -95,6 +95,12 @@ When Flex is the only available copy, it can play normally. Offline copies are h
 until the server returns. The login password is not saved; the encrypted account
 session is kept on your server. If the account session expires, remove and sign in again.
 Flex does not support remote conversion, friend-to-friend features or downloads.
+Flex source addresses are encrypted in the saved configuration and never sent to
+Federation viewers or disclosed in friends-of-friends introductions. The dashboard uses
+private aliases and a saved-ID connection check. Media and artwork are requested
+server-to-server, without forwarding viewer credentials or network-address headers.
+The remote Jellyfin operator can still see the receiving server's network address,
+as with any server-to-server connection.
 
 ## Compatibility between friends
 
