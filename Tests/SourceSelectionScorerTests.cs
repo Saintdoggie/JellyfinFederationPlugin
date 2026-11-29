@@ -29,6 +29,15 @@ public sealed class SourceSelectionScorerTests
     private static string Winner(SourceSelection selection) => selection.Chosen!.Candidate.Key;
 
     [Fact]
+    public void FlexNeverBeatsRegularCopyOrKeepsItsStickyPreference()
+    {
+        var flex = Remux4k("flex", link: 200, priority: -10) with { IsFlex = true };
+        var regular = Hd(link: 100);
+        Assert.Equal(regular.Key, Winner(SourceSelectionScorer.Rank(new[] { flex, regular }, Tv4k, flex.Key, false)));
+        Assert.Equal(flex.Key, Winner(SourceSelectionScorer.Rank(new[] { flex }, Tv4k)));
+    }
+
+    [Fact]
     public void EmptyAndSingleCandidateAreHandled()
     {
         Assert.Null(SourceSelectionScorer.Rank(Array.Empty<SourceCandidate>(), null).Chosen);

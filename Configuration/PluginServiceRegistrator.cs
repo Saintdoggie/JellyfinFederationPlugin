@@ -86,6 +86,8 @@ namespace Jellyfin.Plugin.Federation.Configuration
             serviceCollection.AddSingleton<FunFactService>();
 
             // Optional assemblies add their own IExternalCatalogProvider registrations.
+            serviceCollection.AddSingleton<JellyfinAccountCatalogProvider>();
+            serviceCollection.AddSingleton<IExternalCatalogProvider>(sp => sp.GetRequiredService<JellyfinAccountCatalogProvider>());
             serviceCollection.AddSingleton<ExternalCatalogRegistry>();
             serviceCollection.AddSingleton<IntegrationCatalogService>();
 

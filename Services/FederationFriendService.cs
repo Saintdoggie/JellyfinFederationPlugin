@@ -2128,7 +2128,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             // A friend used through a linked server is that server's friendship:
             // removing it here must never end it there.
-            if (server.IsThroughLink || string.IsNullOrEmpty(server.Url) || string.IsNullOrEmpty(server.ApiKey))
+            if (server.Kind == ServerKind.JellyfinAccount || server.IsThroughLink || string.IsNullOrEmpty(server.Url) || string.IsNullOrEmpty(server.ApiKey))
             {
                 return;
             }

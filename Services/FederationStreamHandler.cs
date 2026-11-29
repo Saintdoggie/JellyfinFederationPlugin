@@ -267,7 +267,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 source.ServerId == failedServerId && source.RemoteItemId == remoteGuid);
             var advertisedContainer = failedSource?.Container ?? entry.Metadata.Container;
             foreach (var src in entry.GetSourcesSnapshot()
-                .OrderBy(source => FederationLibraryManager.ContainersAreCompatible(advertisedContainer, source.Container) ? 0 : 1)
+                .OrderBy(source => _federationManager.GetServer(source.ServerId)?.Kind == ServerKind.JellyfinAccount ? 1 : 0)
+                .ThenBy(source => FederationLibraryManager.ContainersAreCompatible(advertisedContainer, source.Container) ? 0 : 1)
                 .ThenBy(source => source.Priority))
             {
                 if (src.ServerId == failedServerId)
@@ -322,7 +323,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 // Prefer a live sibling that demuxer can parse; only then a
                 // different family (and only when Container was left unset so
                 // ffmpeg will probe).
-                .OrderBy(candidate => FederationLibraryManager.ContainersAreCompatible(advertisedContainer, candidate.Source.Container) ? 0 : 1)
+                .OrderBy(candidate => candidate.Server.Kind == ServerKind.JellyfinAccount ? 1 : 0)
+                .ThenBy(candidate => FederationLibraryManager.ContainersAreCompatible(advertisedContainer, candidate.Source.Container) ? 0 : 1)
                 .ThenBy(candidate => SourceFitGroup(candidate.Server, candidate.Source))
                 .ThenBy(candidate => SourceOverageBitrate(candidate.Server, candidate.Source))
                 .ThenByDescending(candidate => SourceHeight(candidate.Source))

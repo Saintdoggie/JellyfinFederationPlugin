@@ -790,7 +790,10 @@ namespace Jellyfin.Plugin.Federation.Configuration
         /// (<see cref="RemoteServer.ShareAllLibraries"/>/<see cref="RemoteServer.SharedLibraryFolderIds"/>)
         /// and the issued token work exactly the same as a real Jellyfin friend.
         /// </summary>
-        Companion = 2
+        Companion = 2,
+
+        /// <summary>One-way account login to a stock Jellyfin server; a last-resort source.</summary>
+        JellyfinAccount = 3
     }
 
     /// <summary>
@@ -962,7 +965,7 @@ namespace Jellyfin.Plugin.Federation.Configuration
         {
             // A paired friend has no address a player (or Jellyfin's ffmpeg) can reach:
             // its media always comes through this server, whatever is saved.
-            get => Paired ? StreamingMode.Proxy : _streamingMode;
+            get => Paired || Kind == ServerKind.JellyfinAccount ? StreamingMode.Proxy : _streamingMode;
             set => _streamingMode = value;
         }
 

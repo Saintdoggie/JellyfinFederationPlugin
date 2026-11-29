@@ -170,6 +170,10 @@ namespace Jellyfin.Plugin.Federation.Providers
                 // so its images are resolved directly against its own native API
                 // via the external-provider abstraction instead.
                 var externalProvider = _externalCatalogs.For(server);
+                // Account artwork is mirrored via GetPrimaryImageResponseAsync. Never
+                // expose its full account session in Jellyfin's RemoteImages URL list.
+                if (server.Kind == Configuration.ServerKind.JellyfinAccount)
+                    return Enumerable.Empty<RemoteImageInfo>();
                 if (externalProvider != null)
                 {
                     var nativeId = entry.GetNativeId(source);

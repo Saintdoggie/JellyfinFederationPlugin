@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.0.232.0",
+        "changelog": "0.0.232: Flex Jellyfin servers connect with an owner-approved ordinary login, no remote plugin needed. Passwords are optional, streams stay proxied, and normal copies take priority.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-11-29T19:50:00Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/0.0.232/Jellyfin.Federation.zip",
+        "checksum": "88f4aa2894fc6390aa261f684af73f68"
+      },
+      {
         "version": "0.0.231.0",
         "changelog": "0.0.231: more 4K films play in a browser from a server that converts nothing. A Dolby Vision film (profile 7 and 8) is now copied untouched and the browser plays its HDR10 base picture instead of the film being refused over its range. A new switch, off by default, lets a film play without a picture subtitle (PGS, DVD) that would have to be burned into the picture. Together with 0.0.230's sound-only conversion, a film like a 4K Dolby Vision remux with TrueHD sound can play in Chrome from a small server.",
         "targetAbi": "12.0.0.0",

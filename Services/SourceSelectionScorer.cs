@@ -50,6 +50,8 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <summary>The admin's friend priority; lower is preferred.</summary>
         public int Priority { get; init; }
 
+        public bool IsFlex { get; init; }
+
         /// <summary>Measured speed from the server holding the file, in Mbps.</summary>
         public double? LinkMbps { get; init; }
 
@@ -157,7 +159,6 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var scored = candidates.Select(c => Score(c, device)).ToList();
-            var best = scored.Max(s => s.Total);
 
             // Within the tie margin of the best, the admin's priority decides, then
             // the score; everything else follows in score order.
@@ -172,15 +173,17 @@ namespace Jellyfin.Plugin.Federation.Services
                 .ToList();
             bool AfterAsStored(SourceScore s)
                 => s.Candidate.Fit == PlayFit.Convert
-                    && asStored.Any(a => a.Candidate.Height >= AsStoredGoodHeight
-                        || (a.Candidate.Height > 0 && a.Candidate.Height * 2 >= s.Candidate.Height));
+                    && asStored.Any(a => a.Candidate.IsFlex == s.Candidate.IsFlex && (a.Candidate.Height >= AsStoredGoodHeight
+                        || (a.Candidate.Height > 0 && a.Candidate.Height * 2 >= s.Candidate.Height)));
             var demoted = scored.Where(AfterAsStored).ToHashSet();
-            best = scored.Where(s => !demoted.Contains(s)).Select(s => s.Total).DefaultIfEmpty(best).Max();
+            var bestByTier = scored.GroupBy(s => s.Candidate.IsFlex).ToDictionary(
+                tier => tier.Key, tier => tier.Where(s => !demoted.Contains(s)).Select(s => s.Total).DefaultIfEmpty(tier.Max(s => s.Total)).Max());
 
             var ranked = scored
-                .OrderBy(s => demoted.Contains(s) ? 1 : 0)
-                .ThenBy(s => best - s.Total <= TieMargin ? 0 : 1)
-                .ThenBy(s => best - s.Total <= TieMargin ? s.Candidate.Priority : 0)
+                .OrderBy(s => s.Candidate.IsFlex ? 1 : 0)
+                .ThenBy(s => demoted.Contains(s) ? 1 : 0)
+                .ThenBy(s => bestByTier[s.Candidate.IsFlex] - s.Total <= TieMargin ? 0 : 1)
+                .ThenBy(s => bestByTier[s.Candidate.IsFlex] - s.Total <= TieMargin ? s.Candidate.Priority : 0)
                 .ThenByDescending(s => s.Total)
                 .ThenBy(s => s.Candidate.Priority)
                 .ThenBy(s => s.Candidate.Key, StringComparer.Ordinal)
@@ -188,7 +191,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
             var kept = false;
             var current = currentKey == null ? null : ranked.FirstOrDefault(s => string.Equals(s.Candidate.Key, currentKey, StringComparison.Ordinal));
-            if (current != null && !ReferenceEquals(current, ranked[0])
+            if (current != null && current.Candidate.IsFlex == ranked[0].Candidate.IsFlex && !ReferenceEquals(current, ranked[0])
                 && (!mayLeaveCurrent || ranked[0].Total - current.Total < SwitchMargin))
             {
                 ranked.Remove(current);
@@ -434,8 +437,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 return $"Staying with {what} from {name}; no other copy is clearly better right now.";
             }
 
+            if (!chosen.Candidate.IsFlex && ranked.Skip(1).All(s => s.Candidate.IsFlex))
+                return $"{Sentence(what)} from {name} is preferred; Flex copies are reserved for fallback.";
+
             // The most informative comparison: the best-looking copy that lost.
-            var rival = ranked.Skip(1)
+            var rival = ranked.Skip(1).Where(s => s.Candidate.IsFlex == chosen.Candidate.IsFlex)
                 .OrderByDescending(s => s.Candidate.Height)
                 .ThenByDescending(s => s.Candidate.BitrateBps)
                 .First();

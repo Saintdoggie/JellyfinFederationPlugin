@@ -1,5 +1,14 @@
 # Repeatable validation and pushes
 
+## Flex login smoke test
+
+Run `JELLYFIN_TEST_IMAGE=docker.io/jellyfin/jellyfin:12.4 python3 scripts/federation_flex_smoke.py`
+after a normal Release build. The script creates a stock remote Jellyfin (no plugin)
+and a Federation receiver with generated accounts and synthetic media. It checks ordinary
+login with and without a password, invalid login, admin-only configuration, catalog import,
+admin/viewer byte-for-byte playback and seek ranges, and an offline catalog. The fixture
+uses loopback-bound containers and does not contact existing remote servers.
+
 ## Jellyfin-to-Jellyfin startup benchmark
 
 After a Release build, run `python3 scripts/jellyfin_startup.py --samples 20`.

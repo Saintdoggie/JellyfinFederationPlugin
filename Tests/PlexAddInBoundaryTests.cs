@@ -28,7 +28,7 @@ public class PlexAddInBoundaryTests
         var services = new ServiceCollection();
         new PluginServiceRegistrator().RegisterServices(services, Mock.Of<IServerApplicationHost>());
 
-        Assert.DoesNotContain(services, descriptor => descriptor.ServiceType == typeof(IExternalCatalogProvider));
+        Assert.Single(services, descriptor => descriptor.ServiceType == typeof(IExternalCatalogProvider));
         Assert.Equal(
             typeof(UnavailablePlexCompanionIntegration),
             Assert.Single(services, descriptor => descriptor.ServiceType == typeof(IPlexCompanionIntegration)).ImplementationType);
@@ -40,6 +40,7 @@ public class PlexAddInBoundaryTests
         Assert.IsType<UnavailablePlexCompanionIntegration>(provider.GetRequiredService<IPlexCompanionIntegration>());
         Assert.IsType<NoopFederationPostSyncExport>(provider.GetRequiredService<IFederationPostSyncExport>());
         Assert.Null(provider.GetRequiredService<ExternalCatalogRegistry>().Get(ServerKind.Plex));
+        Assert.IsType<JellyfinAccountCatalogProvider>(provider.GetRequiredService<ExternalCatalogRegistry>().Get(ServerKind.JellyfinAccount));
     }
 
     [Theory]
@@ -48,6 +49,7 @@ public class PlexAddInBoundaryTests
     public void AddInRegistrations_ReplaceFallbacksAndProvideThePlexPage(bool addInFirst)
     {
         var services = new ServiceCollection();
+        services.AddLogging();
         if (addInFirst)
         {
             new PlexServiceRegistrator().RegisterServices(services, Mock.Of<IServerApplicationHost>());
@@ -59,7 +61,9 @@ public class PlexAddInBoundaryTests
             new PlexServiceRegistrator().RegisterServices(services, Mock.Of<IServerApplicationHost>());
         }
 
-        Assert.Equal(typeof(PlexCatalogProvider), Assert.Single(services, descriptor => descriptor.ServiceType == typeof(IExternalCatalogProvider)).ImplementationType);
+        using var provider = services.BuildServiceProvider();
+        Assert.IsType<PlexCatalogProvider>(provider.GetRequiredService<ExternalCatalogRegistry>().Get(ServerKind.Plex));
+        Assert.IsType<JellyfinAccountCatalogProvider>(provider.GetRequiredService<ExternalCatalogRegistry>().Get(ServerKind.JellyfinAccount));
         Assert.Equal(typeof(PlexCompanionService), Assert.Single(services, descriptor => descriptor.ServiceType == typeof(IPlexCompanionIntegration)).ImplementationType);
         Assert.Single(services, descriptor => descriptor.ServiceType == typeof(IFederationPostSyncExport));
         Assert.Equal(typeof(PlexWebPage), Assert.Single(services, descriptor => descriptor.ServiceType == typeof(IFederationWebPageProvider)).ImplementationType);

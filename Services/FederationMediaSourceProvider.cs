@@ -464,6 +464,9 @@ namespace Jellyfin.Plugin.Federation.Services
                     .ThenBy(p => p.Src.Priority)
                     .ToList();
 
+                // Preserve normal ranking within each tier; flex sources remain explicit copies and fallbacks.
+                ordered = ordered.OrderBy(p => p.Server.Kind == ServerKind.JellyfinAccount ? 1 : 0).ToList();
+
                 // The copy that answers to the title's own id for this viewer's device.
                 // Chosen when the player sends its capabilities; every later request
                 // of the play (which arrives without them) gets the same copy back.
@@ -907,6 +910,24 @@ namespace Jellyfin.Plugin.Federation.Services
         private async Task<IReadOnlyList<MediaSourceInfo>> FetchRemoteSourceAsync(RemoteServer server, FederatedSource src, Guid? localUserId, CancellationToken cancellationToken)
         {
             var external = _externalCatalogs.For(server);
+            if (server.Kind == ServerKind.JellyfinAccount && external != null)
+            {
+                var key = _federationManager.Cache.TryGetLocalKeyForRemoteItem(src.ServerId, src.RemoteItemId);
+                var entry = key == null ? _federationManager.Cache.TryFindEntryByRemoteItemId(src.RemoteItemId) : _federationManager.Cache.GetEntryByKey(key);
+                var nativeId = entry?.GetNativeId(src);
+                if (string.IsNullOrEmpty(nativeId)) return Array.Empty<MediaSourceInfo>();
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                deadline.CancelAfter(TimeSpan.FromSeconds(4));
+                try
+                {
+                    var source = await external.GetMediaSourceAsync(server, nativeId, deadline.Token).ConfigureAwait(false);
+                    return source == null ? Array.Empty<MediaSourceInfo>() : new[] { source };
+                }
+                catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+                {
+                    return Array.Empty<MediaSourceInfo>();
+                }
+            }
             if (external != null)
             {
                 var entryKey = _federationManager.Cache.TryGetLocalKeyForRemoteItem(src.ServerId, src.RemoteItemId);

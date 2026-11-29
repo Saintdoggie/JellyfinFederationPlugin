@@ -913,6 +913,10 @@ namespace Jellyfin.Plugin.Federation.Services
                 return null;
             }
 
+            // Flex accounts are a fallback, not competitors on speed or quality.
+            if (playable.Any(p => p.Server.Kind != ServerKind.JellyfinAccount))
+                playable.RemoveAll(p => p.Server.Kind == ServerKind.JellyfinAccount);
+
             if (config?.SmartSourceSelection == true && playable.Count > 1)
             {
                 return SmartChoice(entry, playable, config) ?? playable[0].Source;

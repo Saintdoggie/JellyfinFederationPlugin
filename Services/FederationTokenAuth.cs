@@ -86,7 +86,7 @@ namespace Jellyfin.Plugin.Federation.Services
             var linkFriend = Pairing.PairedLinkContext.FriendId(request);
             foreach (var server in servers)
             {
-                if (!server.Enabled || string.IsNullOrEmpty(server.IssuedApiKey))
+                if (!server.Enabled || server.Kind == ServerKind.JellyfinAccount || string.IsNullOrEmpty(server.IssuedApiKey))
                 {
                     continue;
                 }

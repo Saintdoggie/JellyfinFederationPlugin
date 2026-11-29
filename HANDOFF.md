@@ -5,18 +5,22 @@ the rules), then this file (what is going on now), then `TODO.md` (every open it
 newest release first). Keep this file current: update "State right now" whenever a
 release goes out or a piece of work stops half way.
 
-## State right now (2026-11-16)
+## State right now (2026-11-29)
 
-- `master` = **0.0.229** (released 2026-11-16). 0.0.225 to 0.0.229 went out on
-  2026-11-15/16.
-- No work is half done. Nothing is installed on any live server by these releases:
-  installing is the owner's call (see "Rules that are easy to break"). The owner
-  installed 0.0.228 on the home server on 2026-11-16 and reported the server tabs
-  still wrong there; 0.0.229 holds the fix (page position), not yet seen on that server.
-- 0.0.228 closed queue item 1 (themes) and the sign-in bugs the theme check exposed.
-  0.0.229 closed queue item 3 (experience). Queue item 2 (apps and platforms) is
-  next; it is the hard one, start with `DIRECT-PLAY.md`.
-- Next up: the queue below, top first.
+- 0.0.232 is the Flex account-server update, based on master 0.0.231.
+- The owner requested URL + username + optional password for ordinary Jellyfin servers,
+  with all such servers treated as last-resort sources. They are one-way, owner-approved
+  connections: no remote plugin, no incoming friendship, no client-side account token.
+- The core adapter is `Services/JellyfinAccountCatalogProvider.cs`; the admin endpoint
+  is `Configuration/JellyfinAccountController.cs`. `ServerKind.JellyfinAccount` is 3.
+  Flex always uses Proxy and ranks after regular enabled/available sources; an existing
+  local title still wins. Primary artwork is mirrored server-side. Remote conversion and
+  downloads are not supported in this initial implementation.
+- The disposable `scripts/federation_flex_smoke.py` checks protected/blank-password
+  accounts, invalid credentials, ordinary-viewer rejection on the admin endpoint, catalog
+  import, admin/viewer exact stream bytes, Range and offline library listing against stock
+  Jellyfin 12.4. The standard two-plugin peer matrix also passed.
+- No live server was modified. The remaining apps/platform queue in `TODO.md` is unchanged.
 
 ## What the owner asked for (2026-11-15) and where each item is
 

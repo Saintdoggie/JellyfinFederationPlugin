@@ -131,6 +131,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 Hdr = video != null && video.VideoRangeType is not (VideoRangeType.SDR or VideoRangeType.Unknown),
                 AudioChannels = streams?.Where(s => s.Type == MediaStreamType.Audio).Select(s => s.Channels ?? 0).DefaultIfEmpty(0).Max() ?? 0,
                 Priority = priority,
+                IsFlex = server.Kind == ServerKind.JellyfinAccount,
                 LinkMbps = monitor?.GetMeasuredLinkMbps(server.Id),
                 CapMbps = monitor?.GetEffectiveCapMbps(server),
 

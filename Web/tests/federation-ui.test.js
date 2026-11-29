@@ -748,9 +748,9 @@ test('Downloads server dropdown refreshes on every config load, not just once', 
   assert.match(configScript[0], /loadBrowseServers\(\);/);
 });
 
-test('Plex friends can be invited into pools; Companion receivers cannot', () => {
+test('Plex friends can be invited into pools; Companion receivers and Flex servers cannot', () => {
   assert.match(configPage, /Plex Companion \/ Federation v/);
-  assert.match(configPage, /if \(server\.Kind !== 2 && currentPools\.length > 0\) \{ html \+= renderFriendPoolsBlock\(server\); \}/);
+  assert.match(configPage, /if \(server\.Kind !== 2 && server\.Kind !== 3 && currentPools\.length > 0\) \{ html \+= renderFriendPoolsBlock\(server\); \}/);
   assert.match(configPage, /\/api\/pools\/invite/);
 });
 

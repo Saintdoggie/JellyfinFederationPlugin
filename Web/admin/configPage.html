@@ -585,6 +585,15 @@
                         <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="new-friend-cancel">Cancel</button>
                     </div>
                 </div>
+                <details class="fed-subcard">
+                    <summary>Add a Jellyfin login (Flex server)</summary>
+                    <p class="fed-hint">No remote plugin required. Flex servers are used only after regular sources, or when they have the only copy. Nothing is shared back.</p>
+                    <div class="inputContainer"><label class="inputLabel" for="fedAccountUrl">Server address</label><input id="fedAccountUrl" type="url" class="emby-input" placeholder="https://jellyfin.example.com" /></div>
+                    <div class="inputContainer"><label class="inputLabel" for="fedAccountUser">Username</label><input id="fedAccountUser" type="text" class="emby-input" autocomplete="off" /></div>
+                    <div class="inputContainer"><label class="inputLabel" for="fedAccountPassword">Password (leave blank for a passwordless account)</label><input id="fedAccountPassword" type="password" class="emby-input" autocomplete="new-password" /></div>
+                    <label class="fed-check-label"><input id="fedAccountConsent" type="checkbox" class="fed-check" /> The server owner permits this account to be connected to my server.</label>
+                    <button id="fedAccountAdd" is="emby-button" type="button" class="raised emby-button" data-fed-action="add-account-server">Add Flex server</button>
+                </details>
                 <div id="fedFriendStatus" class="fed-srvstatus" style="display:none;"></div>
 
                 <div id="fedFriendIncoming"></div>
@@ -1291,6 +1300,8 @@
 
                     var COLLECTION_TYPE_MAP = {
                         movies: { mediaType: 'Movie', label: 'Movies' },
+                        movie: { mediaType: 'Movie', label: 'Movies' },
+                        series: { mediaType: 'Series', label: 'TV Shows' },
                         tvshows: { mediaType: 'Series', label: 'TV Shows' },
                         music: { mediaType: 'MusicAlbum', label: 'Music' },
                         musicvideos: { mediaType: 'MusicVideo', label: 'Music Videos' },
@@ -2801,6 +2812,10 @@
                     }
 
                     function renderFriendAdvanced(server, i) {
+                        if (server.Kind === 3) {
+                            return '<p class="fed-hint">One-way Flex source. Streams are relayed through this server and regular copies always take priority. Remove and sign in again to change credentials.</p>' +
+                                '<label class="fed-check-label"><input type="checkbox" class="fed-check fedSrvEnabled" data-i="' + i + '" ' + (server.Enabled !== false ? 'checked' : '') + ' /> Use this server</label>';
+                        }
                         var html = '<details class="fed-details fed-subdetails"><summary>Name, address and streaming</summary><div class="fed-details-body">';
                         html += '<div class="fed-inline">';
                         html += '<div class="fed-input-container"><label class="fed-label">Name</label>';
@@ -2886,6 +2901,8 @@
                             html += '<strong>' + escapeHtml(title) + '</strong>';
                             if (server.Kind === 1) {
                                 html += '<span class="fed-pill">Plex</span>';
+                            } else if (server.Kind === 3) {
+                                html += '<span class="fed-pill">Flex · Jellyfin login</span>';
                             }
 
                             if (server.ViaLinkedServerId) {
@@ -2922,8 +2939,8 @@
                                 html += '<button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="through-toggle" data-i="' + i + '">' + (isOff ? 'Switch on' : 'Switch off') + '</button>';
                                 html += '</div>';
                             } else if (isOpen) {
-                                var sections = [['sharing', 'What they see']];
-                                if (server.Kind !== 1) {
+                                var sections = server.Kind === 3 ? [] : [['sharing', 'What they see']];
+                                if (!server.Kind) {
                                     sections.push(['permissions', 'What they can do']);
                                     // Per-user rules are pushed to the friend's own plugin;
                                     // Plex has no equivalent user list.
@@ -2933,7 +2950,7 @@
                                 sections.push(['connection', 'Connection']);
                                 var section = friendSection[server.Id] || 'sharing';
                                 if (!sections.some(function (x) { return x[0] === section; })) {
-                                    section = 'sharing';
+                                    section = server.Kind === 3 ? 'connection' : 'sharing';
                                 }
 
                                 html += '<div class="fed-friendpanel">';
@@ -2966,14 +2983,14 @@
 
                                     // Only shown when they can do something: direct links
                                     // switched on here, pools that exist.
-                                    if (server.Kind !== 1 && lastDirectLinkStatus && lastDirectLinkStatus.Enabled === true) {
+                                    if (!server.Kind && lastDirectLinkStatus && lastDirectLinkStatus.Enabled === true) {
                                         html += renderDirectLinkBlock(server);
                                     }
 
                                     // Pools do work for Plex Companion: it advertises a
                                     // Federation plugin version and accepts invites at
                                     // /api/pools/invite.
-                                    if (server.Kind !== 2 && currentPools.length > 0) { html += renderFriendPoolsBlock(server); }
+                                    if (server.Kind !== 2 && server.Kind !== 3 && currentPools.length > 0) { html += renderFriendPoolsBlock(server); }
                                     if (!server.Kind && !server.Paired) {
                                         html += '<div class="fed-link-block" data-link-friend="' + escapeHtml(server.Id) + '" data-link-name="' + escapeHtml(title) + '"></div>';
                                     }
@@ -3434,7 +3451,7 @@
                                     ? (isPlex
                                         ? ' &middot; Plex Companion / Federation v' + escapeHtml(pluginVer)
                                         : ' &middot; Federation plugin v' + escapeHtml(pluginVer))
-                                    : (isPlex
+                                    : (configured.Kind === 3 ? ' &middot; Flex server (no plugin needed)' : isPlex
                                         ? ' &middot; Plex Companion did not report a version (update Companion)'
                                         : ' &middot; Federation plugin not detected (old version, or not installed)');
                                 setServerStatus(i, '<strong>Connected</strong>: ' + escapeHtml(res.serverInfo.name) + ' v' + escapeHtml(res.serverInfo.version) + pluginVerText, 'ok');
@@ -3660,6 +3677,29 @@
                         .then(function (r) { return readJson(r); })
                         .then(renderFriendRequests)
                         .catch(function () { /* best-effort */ });
+                    }
+
+                    function addAccountServer() {
+                        var url = q('#fedAccountUrl');
+                        var username = q('#fedAccountUser');
+                        var password = q('#fedAccountPassword');
+                        var consent = q('#fedAccountConsent');
+                        var button = q('#fedAccountAdd');
+                        if (!url.value.trim() || !username.value.trim() || !consent.checked) {
+                            setFriendStatus('Enter the address and username and confirm the owner allows the connection.', 'err');
+                            return;
+                        }
+                        button.disabled = true;
+                        setFriendStatus('Signing in…', 'info');
+                        var body = JSON.stringify({ Url: url.value.trim(), Username: username.value, Password: password.value, OwnerAllowsFederation: true });
+                        password.value = '';
+                        fedFetch('/Plugins/Federation/JellyfinAccounts', { method: 'POST', body: body })
+                        .then(readJson).then(function () {
+                            url.value = ''; username.value = ''; consent.checked = false;
+                            setFriendStatus('Flex server connected. Choose the libraries to import.', 'ok');
+                            return loadConfiguration(true);
+                        }).catch(function (e) { setFriendStatus('Sign-in failed: ' + escapeHtml(e.message), 'err'); })
+                        .finally(function () { button.disabled = false; });
                     }
 
                     function sendFriendRequest() {
@@ -5665,7 +5705,7 @@
                         var html = '<div class="fed-info-overlay">';
                         html += '<div class="fed-onboard-card" role="dialog" aria-modal="true" aria-label="Set up ' + name + '">';
                         html += '<h3>' + name + ' is connected</h3>';
-                        html += '<p class="fed-muted">Choose what you get from them and what they can see of yours. Nothing is pulled in until you save, and you can change any of this later.</p>';
+                        html += '<p class="fed-muted">Choose the libraries you want to receive. Nothing is pulled in until you save, and you can change any of this later.</p>';
 
                         html += '<h4>Get from ' + name + '</h4>';
                         if (theirs.length === 0) {
@@ -5682,6 +5722,9 @@
                             });
                         }
 
+                        if (server.Kind === 3) {
+                            html += '<p class="fed-muted">This is a one-way Flex connection; nothing is shared back.</p>';
+                        } else {
                         html += '<h4>Share with ' + name + '</h4>';
                         if (!localLibrariesCache || localLibrariesCache.length === 0) {
                             html += '<p class="fed-muted">No libraries found on your server to share.</p>';
@@ -5692,6 +5735,7 @@
                             html += '<p class="fed-muted">Unchecked libraries are invisible to them.</p>';
                         }
 
+                        }
                         html += '<div class="fed-onboard-actions">';
                         html += '<button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="onboard-skip">Decide later</button>';
                         html += '<button is="emby-button" type="button" class="raised emby-button" data-fed-action="onboard-save">Save choices</button>';
@@ -7312,7 +7356,7 @@
                             var newlyConnectedIds = seenServerIds === null
                                 ? []
                                 : currentConfig.RemoteServers.filter(function (s) {
-                                    return s.Kind === 0 && seenServerIds.indexOf(s.Id) === -1;
+                                    return (s.Kind === 0 || s.Kind === 3) && seenServerIds.indexOf(s.Id) === -1;
                                 }).map(function (s) { return s.Id; });
                             seenServerIds = currentIds;
 
@@ -7849,6 +7893,9 @@
                             switch (t.getAttribute('data-fed-action')) {
                                 case 'switch-tab':
                                     switchTab(t.getAttribute('data-tab'));
+                                    break;
+                                case 'add-account-server':
+                                    addAccountServer();
                                     break;
                                 case 'send-friend-request':
                                     sendFriendRequest();

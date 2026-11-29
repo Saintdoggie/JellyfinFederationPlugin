@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Disposable stock Jellyfin + Federation receiver, using a generated local video."""
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import tempfile
+import urllib.parse
+import federation_metadata_smoke as qa
+
+
+def smoke():
+    work = Path(tempfile.mkdtemp(prefix='federation-flex-qa-'))
+    os.chmod(work, 0o700)
+    suffix = secrets.token_hex(5)
+    network = 'fed-flex-' + suffix
+    names = ['fed-flex-source-' + suffix, 'fed-flex-receiver-' + suffix]
+    created = []
+    stage = 'setup'
+    try:
+        media = work / 'media'; media.mkdir()
+        movie = media / 'QA Flex (2026).mkv'
+        qa.FFMPEG_PREFIX = ['podman', 'run', '--rm', '--security-opt', 'label=disable', '-v', f'{work}:{work}',
+                            '--entrypoint', '/usr/lib/jellyfin-ffmpeg/ffmpeg', qa.JELLYFIN_IMAGE]
+        qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24', '-t', '4', '-c:v', 'libx264', '-y', movie])
+        payload = movie.read_bytes()
+        qa.run(['podman', 'network', 'create', network])
+        servers = []
+        for number, name in enumerate(names):
+            config = work / name; config.mkdir()
+            if number == 1:
+                plugin = config / 'plugins/Federation'; plugin.mkdir(parents=True)
+                shutil.copy(qa.REPO / 'bin/Release/net10.0/Jellyfin.Plugin.Federation.dll', plugin)
+            created.append(name)
+            mounts = ['-v', f'{media}:/media:ro'] if number == 0 else []
+            qa.run(['podman', 'run', '-d', '--name', name, '--network', network, '--security-opt', 'label=disable',
+                    '-p', '127.0.0.1::8096', '-v', f'{config}:/config', *mounts, qa.JELLYFIN_IMAGE])
+            base = 'http://' + qa.run(['podman', 'port', name, '8096/tcp'])
+            qa.wait_for(lambda: qa.request(base, '/Startup/User'), 'Jellyfin did not start')
+            qa.request(base, '/Startup/Configuration', data={'UICulture':'en-US','MetadataCountryCode':'US','PreferredMetadataLanguage':'en'}, expected=204)
+            password = secrets.token_urlsafe(32)
+            qa.request(base, '/Startup/User', data={'Name':'qa-admin','Password':password}, expected=204)
+            qa.request(base, '/Startup/RemoteAccess', data={'EnableRemoteAccess':True,'EnableAutomaticPortMapping':False}, expected=204)
+            qa.request(base, '/Startup/Complete', data={}, expected=204)
+            auth_header = {'Authorization':'MediaBrowser Client="Federation Flex QA", Device="Sandbox", DeviceId="flex-qa", Version="1"'}
+            auth = qa.request(base, '/Users/AuthenticateByName', auth_header, {'Username':'qa-admin','Pw':password})
+            admin = {'Authorization':'MediaBrowser Token="'+auth['AccessToken']+'"'}
+            qa.request(base, '/Users/New', admin, {'Name':'qa-viewer'})
+            viewer = qa.request(base, '/Users/AuthenticateByName', auth_header, {'Username':'qa-viewer','Pw':''})
+            qa.check(not viewer['User']['Policy']['IsAdministrator'], 'Viewer is elevated')
+            servers.append((base, admin, {'Authorization':'MediaBrowser Token="'+viewer['AccessToken']+'"'}, viewer['User']['Id']))
+        source, receiver = servers
+        source_base, source_admin, source_viewer, source_user_id = source
+        base, admin, viewer, viewer_id = receiver
+        qa.request(source_base, '/Library/VirtualFolders?name=QA%20Native&collectionType=movies&refreshLibrary=true', source_admin,
+                   {'LibraryOptions':{'PathInfos':[{'Path':'/media'}],'EnableRealtimeMonitor':False,'EnableInternetProviders':False}}, expected=204)
+        def movies(url, headers):
+            return qa.request(url, '/Items?Recursive=true&IncludeItemTypes=Movie&Fields=MediaSources,MediaStreams', headers)['Items']
+        native = qa.wait_for(lambda: movies(source_base, source_viewer), 'Source did not scan media')[0]
+        stage = 'login'
+        ip = qa.run(['podman','inspect','--format','{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}',names[0]])
+        body = {'Url':f'http://{ip}:8096','Username':'qa-viewer','Password':'','OwnerAllowsFederation':True}
+        path = '/Plugins/Federation/JellyfinAccounts'
+        qa.request(base,path,viewer,body,expected=403,raw=True)
+        qa.request(base,path,admin,{**body,'OwnerAllowsFederation':False},expected=400)
+        qa.request(base,path,admin,{**body,'Password':secrets.token_urlsafe(16)},expected=400)
+        # Verify the same normal login flow also works with a non-empty password.
+        protected_password = secrets.token_urlsafe(32)
+        qa.request(source_base, '/Users/New', source_admin, {'Name':'qa-protected','Password':protected_password})
+        protected = qa.request(base,path,admin,{**body,'Username':'qa-protected','Password':protected_password})
+        qa.request(base, '/Plugins/Federation/Servers/' + protected['server']['Id'], admin, method='DELETE')
+        result = qa.request(base,path,admin,body)
+        friend = result['server']['Id']
+        qa.check(result['server']['Kind']==3 and result['server']['HasApiKey'] and not result['server']['HasIssuedApiKey'], 'Wrong server type or credential state')
+        qa.check('ApiKey' not in result['server'], 'Credential exposed')
+        stage = 'catalog'
+        libraries = qa.request(base, '/Plugins/Federation/GetRemoteLibraries', admin)['servers']
+        library = next(lib for s in libraries if s['serverId']==friend for lib in s['libraries'] if lib['name']=='QA Native')
+        settings = qa.request(base,'/Plugins/Federation/Configuration',admin)
+        settings['LibraryMappings'] = [{'LocalLibraryName':'QA Flex','MediaType':'Movie','Enabled':True,'AutoProvision':True,
+            'RemoteLibrarySources':[{'ServerId':friend,'RemoteLibraryId':library['id']}]}]
+        qa.request(base,'/Plugins/Federation/Configuration',admin,settings)
+        qa.request(base,'/Plugins/Federation/ProvisionLibraries',admin,{})
+        def refreshed():
+            qa.request(base,'/Plugins/Federation/Refresh',admin,{})
+            return movies(base,admin)
+        imported = qa.wait_for(refreshed,'Flex catalog did not import')[0]
+        stage = 'playback'
+        for headers in (admin, viewer):
+            info = qa.request(base, f'/Items/{imported["Id"]}/PlaybackInfo', headers)
+            playable = info['MediaSources'][0]
+            p = urllib.parse.urlsplit(playable['Path'])
+            qa.check('/Plugins/Federation/' in p.path and 'api_key=' not in p.query, 'Not a local proxy path')
+            stream = p.path + ('?'+p.query if p.query else '')
+            _, served = qa.request(base, stream, headers, raw=True)
+            qa.check(served==payload,'Flex bytes differ')
+            _, ranged = qa.request(base, stream, {**headers,'Range':'bytes=137-648'}, expected=206, raw=True)
+            qa.check(ranged==payload[137:649], 'Flex seek bytes differ')
+        stage = 'offline catalog'
+        qa.run(['podman','stop','-t','2',names[0]])
+        libraries = qa.request(base, '/Plugins/Federation/GetRemoteLibraries', admin)['servers']
+        qa.check(any(s['serverId']==friend and s.get('error') for s in libraries), 'An offline catalog was treated as empty')
+        print('FLEX PASS: stock Jellyfin, protected and passwordless accounts, rejected login, restricted admin endpoint, import, admin/viewer playback, seeking and offline catalog', flush=True)
+    except Exception as e:
+        detail = str(e) if isinstance(e, (RuntimeError, KeyError)) else type(e).__name__
+        raise RuntimeError(f'{stage}: {detail}. Private fixture retained at {work}; do not publish logs.') from None
+    finally:
+        for name in reversed(created):
+            subprocess.run(['podman','stop','-t','2',name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            subprocess.run(['podman','rm',name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        subprocess.run(['podman','network','rm',network],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+
+if __name__ == '__main__':
+    smoke()

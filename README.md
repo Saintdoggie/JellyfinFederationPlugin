@@ -82,6 +82,20 @@ are also retained while the add-in is absent, but those sources cannot refresh o
 Manage a friend from the Friends tab to change what they can see, set per-viewer rules, or
 adjust connection settings.
 
+## Adding a Flex server (ordinary Jellyfin login)
+
+With the remote owner's permission, open **Friends → Add a Jellyfin login (Flex server)**.
+Enter the server's base URL (HTTPS for internet servers), the username of a regular
+playback-enabled account, and its password (leave blank if the account is passwordless).
+Choose the movie and TV libraries to receive. The remote server does not need Federation.
+
+Flex servers are one-way, always proxied, and last in automatic source selection:
+a regular connected source takes precedence, even if a Flex copy is higher quality.
+When Flex is the only available copy, it can play normally. Offline copies are hidden
+until the server returns. The login password is not saved; the encrypted account
+session is kept on your server. If the account session expires, remove and sign in again.
+Flex does not support remote conversion, friend-to-friend features or downloads.
+
 ## Compatibility between friends
 
 Friends don't have to upgrade at the same time; basic sync and playback keep working with older

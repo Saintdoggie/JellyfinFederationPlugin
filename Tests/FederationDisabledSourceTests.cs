@@ -103,6 +103,21 @@ public class FederationDisabledSourceTests
         Assert.Null(FederationItemPersistenceService.FirstEnabledSource(entry, config));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FlexSourcesAreLastResort(bool smart)
+    {
+        var entry = EntryWithSources(("flex", -100), ("regular", 99));
+        var config = ConfigWith(("flex", true), ("regular", true));
+        config.RemoteServers[0].Kind = ServerKind.JellyfinAccount;
+        config.SmartSourceSelection = smart;
+        Assert.Equal("regular", FederationItemPersistenceService.FirstEnabledSource(entry, config)!.ServerId);
+        Assert.Equal("flex", FederationItemPersistenceService.FirstEnabledSource(entry, config, new HashSet<string> { "regular" })!.ServerId);
+        config.RemoteServers[0].Enabled = false;
+        Assert.Null(FederationItemPersistenceService.FirstEnabledSource(entry, config, new HashSet<string> { "regular" }));
+    }
+
     [Fact]
     public void SingleEnabledServer_IsPicked()
     {

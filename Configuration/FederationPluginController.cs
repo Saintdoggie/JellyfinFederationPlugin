@@ -346,6 +346,8 @@ namespace Jellyfin.Plugin.Federation.Api
                     var oldServer = existing?.RemoteServers?.FirstOrDefault(s => s.Id == server.Id);
                     if (oldServer == null)
                     {
+                        if (server.Kind == ServerKind.JellyfinAccount)
+                            return BadRequest(new { error = "Add account servers through the sign-in form." });
                         server.Linked = false;
                         server.LinkedAtUtc = null;
                         server.LinkKey = string.Empty;
@@ -425,6 +427,13 @@ namespace Jellyfin.Plugin.Federation.Api
                         // this happened to a freshly-added Plex server within the same
                         // session it was created in.
                         server.Kind = oldServer.Kind;
+                        if (oldServer.Kind == ServerKind.JellyfinAccount)
+                        {
+                            server.Url = oldServer.Url;
+                            server.UserId = oldServer.UserId;
+                            server.ApiKey = oldServer.ApiKey;
+                            server.Priority = int.MaxValue;
+                        }
 
                         // Same class of bug as Kind immediately above, for the same
                         // reason: no field in the main Save form, so without this an
@@ -949,7 +958,9 @@ namespace Jellyfin.Plugin.Federation.Api
                     return Ok(new { success = false, message = $"Could not reach {server.Name}, or its token was rejected. Check the address is reachable from this server and the token is still valid." });
                 }
 
-                var companionVersion = await _friends.TryGetPlexCompanionVersionAsync(configured, cancellationToken).ConfigureAwait(false);
+                var companionVersion = configured.Kind == ServerKind.Plex
+                    ? await _friends.TryGetPlexCompanionVersionAsync(configured, cancellationToken).ConfigureAwait(false)
+                    : null;
                 if (!string.IsNullOrEmpty(companionVersion))
                 {
                     configured.FederationPluginVersion = companionVersion;
@@ -963,8 +974,8 @@ namespace Jellyfin.Plugin.Federation.Api
                     serverInfo = new
                     {
                         name = friendlyName,
-                        version = companionVersion ?? "Companion",
-                        operatingSystem = "Plex Companion",
+                        version = companionVersion ?? (configured.Kind == ServerKind.JellyfinAccount ? "Account" : "Companion"),
+                        operatingSystem = configured.Kind == ServerKind.JellyfinAccount ? "Jellyfin" : "Plex Companion",
                         serverId = configured.Id,
                         suggestedUserId = (string?)null,
                         federationPluginVersion = companionVersion
@@ -1154,6 +1165,8 @@ namespace Jellyfin.Plugin.Federation.Api
                 return BadRequest(new { error = "Plugin not initialized" });
             }
 
+            if (server.Kind == ServerKind.JellyfinAccount)
+                return BadRequest(new { error = "Add account servers through the sign-in form." });
             // Only the pairing service makes paired friends.
             CopyPairing(new RemoteServer(), server);
             server.Id = Guid.NewGuid().ToString();
@@ -1199,6 +1212,12 @@ namespace Jellyfin.Plugin.Federation.Api
                 return BadRequest(new { error = "This friend comes from your linked server; its address and key come from there." });
             }
 
+            if (existing.Kind == ServerKind.JellyfinAccount)
+            {
+                if (server.Url != existing.Url || server.UserId != existing.UserId || !string.IsNullOrEmpty(server.ApiKey))
+                    return BadRequest(new { error = "Remove and sign in again to change an account connection." });
+                server.Priority = int.MaxValue;
+            }
             existing.Name = server.Name;
             existing.Url = server.Url;
             if (!string.IsNullOrEmpty(server.ApiKey))
@@ -3273,7 +3292,11 @@ namespace Jellyfin.Plugin.Federation.Api
                     var externalProvider = _externalCatalogs.For(server);
                     if (externalProvider != null)
                     {
-                        var externalLibraries = await externalProvider.GetLibrariesAsync(server, token).ConfigureAwait(false);
+                        var externalLibraries = externalProvider is JellyfinAccountCatalogProvider account
+                            ? await account.TryGetLibrariesAsync(server, token).ConfigureAwait(false)
+                            : await externalProvider.GetLibrariesAsync(server, token).ConfigureAwait(false);
+                        if (externalLibraries == null)
+                            return (object)new { serverId = server.Id, serverName = server.Name, error = "Flex server is unavailable or the login expired.", libraries = Array.Empty<object>() };
                         return (object)new
                         {
                             serverId = server.Id,
@@ -3356,6 +3379,8 @@ namespace Jellyfin.Plugin.Federation.Api
                 return NotFound(new { error = "Server not found" });
             }
 
+            if (server.Kind == ServerKind.JellyfinAccount)
+                return BadRequest(new { error = "Sign in again to renew the account token." });
             if (server.Kind == ServerKind.Jellyfin)
             {
                 return BadRequest(new { error = "A Jellyfin friend's token is minted by the friend handshake - use Send friend request instead." });
@@ -5454,6 +5479,8 @@ namespace Jellyfin.Plugin.Federation.Api
                 return NotFound(new { success = false, message = "Friend not found." });
             }
 
+            if (server.Kind == ServerKind.JellyfinAccount)
+                return BadRequest(new { success = false, message = "Flex connections are playback only." });
             server.AllowDownloads = body?.AllowDownloads ?? true;
             server.AllowBulkDownloads = body?.AllowBulkDownloads ?? false;
             Plugin.Instance.SaveConfiguration();
