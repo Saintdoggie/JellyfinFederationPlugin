@@ -122,6 +122,16 @@ namespace Jellyfin.Plugin.Federation.Services
                 context.HttpContext.RequestServices.GetService<Microsoft.Extensions.Logging.ILogger<FederationPlaybackProfileFilter>>()
                     ?.LogDebug(ex, "[Federation] Sound help check failed");
             }
+
+            // Keep loopback paths inside the media-source manager for ffmpeg.
+            // Only the final PlaybackInfo sent to a native player gets a URL on
+            // the server the player is actually connected to.
+            if (Get(context.HttpContext) != null
+                && executed.Result is Microsoft.AspNetCore.Mvc.ObjectResult { Value: MediaBrowser.Model.MediaInfo.PlaybackInfoResponse response })
+            {
+                NativeClientPlaybackPath.Rewrite(context.HttpContext.Request, response.MediaSources,
+                    context.ActionArguments.TryGetValue("itemId", out var rawItem) && rawItem is Guid itemId ? itemId : null);
+            }
         }
 
         /// <summary>Reads what the player sent before Jellyfin answers (see <see cref="Get"/>).</summary>

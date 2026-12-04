@@ -853,6 +853,9 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </para>
         /// </summary>
         public string BuildDirectStreamCapQuery(RemoteServer server, bool isAudio, FederatedSource? source = null)
+            => BuildDirectStreamCapQuery(server, isAudio, source?.Bitrate, source?.MediaStreams);
+
+        internal string BuildDirectStreamCapQuery(RemoteServer server, bool isAudio, int? bitrate, IReadOnlyList<MediaStream>? streams)
         {
             if (isAudio)
             {
@@ -865,7 +868,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 return string.Empty;
             }
 
-            if (source != null && SourceFitsCap(source, capMbps.Value, server.WanMaxHeight))
+            if (SourceFitsCap(bitrate, streams, capMbps.Value, server.WanMaxHeight))
             {
                 return string.Empty;
             }
@@ -874,11 +877,11 @@ namespace Jellyfin.Plugin.Federation.Services
             return $"&capMbps={capMbps.Value}{height}";
         }
 
-        private static bool SourceFitsCap(FederatedSource source, int capMbps, int maxHeight)
+        private static bool SourceFitsCap(int? totalBitrate, IReadOnlyList<MediaStream>? streams, int capMbps, int maxHeight)
         {
-            var streams = source.MediaStreams ?? Array.Empty<MediaStream>();
-            long bitrate = source.Bitrate is > 0
-                ? source.Bitrate.Value
+            streams ??= Array.Empty<MediaStream>();
+            long bitrate = totalBitrate is > 0
+                ? totalBitrate.Value
                 : streams.Where(s => s.BitRate is > 0).Sum(s => (long)s.BitRate!.Value);
             if (bitrate <= 0 || bitrate > capMbps * 1_000_000L)
             {

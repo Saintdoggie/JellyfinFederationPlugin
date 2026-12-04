@@ -44,8 +44,26 @@ def smoke():
         movie = media / 'QA Peer (2026).mkv'
         qa.FFMPEG_PREFIX = ['podman', 'run', '--rm', '--security-opt', 'label=disable', '-v', f'{work}:{work}',
             '--entrypoint', '/usr/lib/jellyfin-ffmpeg/ffmpeg', qa.JELLYFIN_IMAGE]
-        qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24', '-f', 'lavfi', '-i',
-            'sine=frequency=440:sample_rate=48000', '-t', '4', '-c:v', 'libx264', '-c:a', 'aac', '-y', movie])
+        # Optional native-codec fixture: generated HEVC Main10 HDR signalling
+        # and TrueHD or DTS audio; does not require third-party movie files.
+        native_audio = os.environ.get('FEDERATION_QA_NATIVE_AUDIO', 'aac')
+        high_bitrate = os.environ.get('FEDERATION_QA_4K_TRANSPORT') == '1'
+        if native_audio not in ('aac', 'truehd', 'dts'):
+            raise ValueError('FEDERATION_QA_NATIVE_AUDIO must be aac, truehd or dts')
+        native_video = 'h264' if native_audio == 'aac' else 'hevc'
+        video_args = ['-c:v', 'libx264'] if native_video == 'h264' else [
+            '-c:v', 'libx265', '-pix_fmt', 'yuv420p10le', '-x265-params', 'pools=1:frame-threads=1:log-level=error',
+            '-color_primaries', 'bt2020', '-color_trc', 'smpte2084', '-colorspace', 'bt2020nc']
+        audio_args = ['-c:a', 'dca' if native_audio == 'dts' else native_audio, '-strict', '-2']
+        if high_bitrate:
+            # Constant high bitrate makes the test a substantial transfer rather
+            # than a tiny sample which can be satisfied by socket buffers.
+            native_video = 'h264'
+            video_args = ['-c:v', 'libx264', '-threads', '4', '-preset', 'ultrafast', '-b:v', '64M',
+                          '-minrate', '64M', '-maxrate', '64M', '-bufsize', '64M', '-x264-params', 'nal-hrd=cbr']
+        size = '3840x2160' if high_bitrate else '320x180'
+        qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'testsrc2=size={size}:rate=24', '-f', 'lavfi', '-i',
+            'sine=frequency=440:sample_rate=48000', '-t', '8' if high_bitrate else '4', *video_args, *audio_args, '-y', movie])
         payload = movie.read_bytes()
         qa.run(['podman', 'network', 'create', network])
         servers = []
@@ -56,7 +74,7 @@ def smoke():
             # current receiver against a friend that hasn't updated yet.
             shutil.copy(OLD_SOURCE if (number == 0 and OLD_SOURCE) else qa.REPO / 'bin/Release/net10.0/Jellyfin.Plugin.Federation.dll', plugin)
             created.append(name)
-            qa.run(['podman', 'run', '-d', '--name', name, '--network', network, '--security-opt', 'label=disable', '-e', 'FEDERATION_PLAYERS_REACH_PRIVATE=1',
+            qa.run(['podman', 'run', '-d', '--name', name, '--network', network, '--security-opt', 'label=disable', '-e', 'FEDERATION_PLAYERS_REACH_PRIVATE=' + ('0' if high_bitrate and number == 1 else '1'),
                 '-p', '127.0.0.1::8096', '-v', f'{config}:/config', '-v', f'{media}:/media:ro', qa.JELLYFIN_IMAGE])
             base = 'http://' + qa.run(['podman', 'port', name, '8096/tcp'])
             qa.wait_for(lambda: qa.request(base, '/Startup/User'), 'Jellyfin did not start')
@@ -105,6 +123,52 @@ def smoke():
             qa.request(base, '/Plugins/Federation/Refresh', admin, {})
             return movies(base, admin)
         imported = qa.wait_for(refreshed, 'Friend catalog did not import')[0]; item_id = imported['Id']
+        if high_bitrate:
+            stage = '4K private-peer native transport'
+            profile = {'MaxStreamingBitrate': 180000000,
+                'DirectPlayProfiles': [{'Type':'Video', 'Container':'mkv', 'VideoCodec':native_video, 'AudioCodec':native_audio}],
+                'TranscodingProfiles': [{'Type':'Video', 'Container':'ts', 'Protocol':'hls', 'VideoCodec':'h264', 'AudioCodec':'aac', 'Context':'Streaming'}]}
+            body = {'UserId':viewer_id, 'DeviceProfile':profile, 'EnableDirectPlay':True, 'EnableDirectStream':True, 'EnableTranscoding':True}
+            def fetch_full(url, path, headers, label):
+                start = time.monotonic()
+                _, actual = qa.request(url, path, headers, raw=True)
+                qa.check(actual == payload, f'{label}: full file differs')
+                speed = len(payload) * 8 / (time.monotonic() - start) / 1_000_000
+                print(f'4K TRANSPORT: {label}: {len(payload)/1_000_000:.1f} MB at {speed:.1f} Mbps (local containers, not WAN)', flush=True)
+            stock = f'/Videos/{native["Id"]}/stream?Static=true'
+            fetch_full(source_base, stock, source_admin, 'stock owner')
+            for mode in ('Direct', 'Proxy'):
+                current = qa.request(base, '/Plugins/Federation/Configuration', admin)
+                current['RemoteServers'][0]['StreamingMode'] = mode
+                qa.request(base, '/Plugins/Federation/Configuration', admin, current)
+                refreshed()
+                if mode == 'Direct':
+                    # A public/reachable peer is opened directly by native
+                    # clients. Resolve the same gateway to the source fixture's
+                    # host-mapped address rather than pretending its container
+                    # DNS name is reachable on the test runner.
+                    raw_info = qa.request(base, f'/Items/{item_id}/PlaybackInfo', viewer)
+                    direct = urllib.parse.urlsplit(raw_info['MediaSources'][0]['Path'])
+                    qa.check('/Plugins/Federation/DirectStream/' in direct.path, 'Direct mode did not offer the owner gateway')
+                    fetch_full(source_base, direct.path + '?' + direct.query, {}, 'federation owner gateway')
+                for client in ('Moonfin for Android TV', 'Moonfin for tvOS', 'Findroid'):
+                    login_header = {'Authorization': f'MediaBrowser Client="{client}", Device="Sandbox", DeviceId="4k-{client}", Version="1"'}
+                    login = qa.request(base, '/Users/AuthenticateByName', login_header, {'Username':'qa-viewer','Pw':''})
+                    app = {'Authorization': login_header['Authorization'] + ', Token="' + login['AccessToken'] + '"'}
+                    info = qa.request(base, f'/Items/{item_id}/PlaybackInfo?userId={viewer_id}', app, body)
+                    source = info['MediaSources'][0]
+                    qa.check(source.get('SupportsDirectPlay') and not source.get('TranscodingUrl'), f'{client}/{mode}: not original play')
+                    qa.check(not source.get('IsRemote') and (source.get('Path') or '').startswith(base + '/'), f'{client}/{mode}: unreachable player address')
+                    route = f'/Videos/{item_id}/stream?Static=true&MediaSourceId={source["Id"]}'
+                    fetch_full(base, route, app, client + '/' + mode)
+                    # Range requests must return the precise requested slice,
+                    # including after a long transfer and near the end.
+                    for offset in (0, len(payload)//3, len(payload)*2//3, len(payload)-65536):
+                        last = offset + 65535
+                        status, headers, data = no_redirect(base, route, {**app, 'Range':f'bytes={offset}-{last}'})
+                        qa.check(status == 206 and data == payload[offset:last+1], f'{client}/{mode}: bad seek at {offset}, HTTP {status}')
+            print('4K TRANSPORT PASS: private Direct and Proxy, Moonfin Android TV/tvOS and Findroid, full original file and repeated ranges', flush=True)
+            return
         stage = 'sparse configuration and consent updates'
         before = qa.request(base, '/Plugins/Federation/Configuration', admin)
         qa.request(base, '/Plugins/Federation/Configuration', admin, {})
@@ -373,7 +437,7 @@ def smoke():
                 login_header = {'Authorization': f'MediaBrowser Client="{client}", Device="Sandbox", DeviceId="{device_id}", Version="1"'}
                 login = qa.request(base, '/Users/AuthenticateByName', login_header, {'Username':'qa-viewer','Pw':''})
                 app = {'Authorization': login_header['Authorization'] + ', Token="' + login['AccessToken'] + '"'}
-                profile = {'MaxStreamingBitrate': 120000000, 'DirectPlayProfiles': [{'Type': 'Video'}],
+                profile = {'MaxStreamingBitrate': 120000000, 'DirectPlayProfiles': [{'Type': 'Video', 'Container': 'mkv', 'VideoCodec': native_video, 'AudioCodec': native_audio}],
                     'TranscodingProfiles': [{'Type': 'Video', 'Container': 'ts', 'Protocol': 'hls', 'VideoCodec': 'h264', 'AudioCodec': 'aac', 'Context': 'Streaming'}]}
                 answer = qa.request(base, f'/Items/{item_id}/PlaybackInfo?userId={viewer_id}', app,
                     {'UserId': viewer_id, 'DeviceProfile': profile, 'EnableDirectPlay': True, 'EnableDirectStream': True, 'EnableTranscoding': True})
@@ -398,7 +462,27 @@ def smoke():
             qa.check(phone_source.get('SupportsDirectPlay') is not True, 'Android phone app was offered a raw address its player cannot read')
             qa.check(phone_source.get('TranscodingUrl'), 'Android phone app was left with no way to play')
             set_mode('Proxy')
-            print('PEER PASS: TV app is offered the original as stored; Android phone app keeps the relayed route', flush=True)
+            # Native players can use Path itself, not just /Videos/.../stream.
+            # A server-side loopback address is the TV's own loopback, not ours.
+            for client in ('Moonfin for Android TV', 'Moonfin for Android', 'Jellyfin Android TV', 'Findroid', 'Wholphin', 'Litefin', 'Kodi'):
+                app, native_source = app_source(client, 'peer-qa-proxy-' + client.replace(' ', '-'))
+                qa.check(native_source.get('SupportsDirectPlay') is True, f'{client}: compatible proxy source is not direct playable')
+                qa.check(not native_source.get('TranscodingUrl'), f'{client}: unnecessary conversion')
+                video = next(s for s in native_source['MediaStreams'] if s['Type'] == 'Video')
+                sound = next(s for s in native_source['MediaStreams'] if s['Type'] == 'Audio')
+                qa.check(video['Codec'] == native_video and sound['Codec'] == native_audio, f'{client}: original codecs not advertised')
+                path = native_source.get('Path') or ''
+                qa.check(path.startswith(base + '/Plugins/Federation/Stream?'), f'{client}: proxy path uses a server-only address')
+                _, original = qa.request(*target(path), {'Range': 'bytes=137-648'}, expected=206, raw=True)
+                qa.check(original == payload[137:649], f'{client}: proxy direct-play bytes differ')
+                # Moonfin's native resolver uses this route for same-server
+                # sources (and for remote paths it cannot open).
+                status, headers, static_bytes = no_redirect(base,
+                    f'/Videos/{item_id}/stream?Static=true&MediaSourceId={native_source["Id"]}',
+                    {**app, 'Range': 'bytes=137-648'})
+                qa.check(status == 206, f'{client}: static-file seek answered HTTP {status}, expected 206')
+                qa.check(static_bytes == payload[137:649], f'{client}: static-file seek returned the wrong bytes')
+            print('PEER PASS: TV and native apps get original bytes in Direct and Proxy modes; Android phone app keeps the relayed route', flush=True)
             connection = qa.request(base, '/Plugins/Federation/Playback/Connection', viewer)
             qa.check(connection.get('federated') and connection.get('friend') == settings['RemoteServers'][0]['Name'], f'Playback Info connection wrong: {connection}')
             qa.check(connection.get('route') in ('direct', 'relay') and connection.get('routeText'), 'Playback Info has no route')

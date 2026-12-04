@@ -196,10 +196,16 @@ namespace Jellyfin.Plugin.Federation.Services
                 var deviceAwarePossible = !adaptive && localUserId.HasValue
                     && (selectionConfig?.SmartSourceSelection == true || !TranscodePolicy.MayConvertForOwnViewers(selectionConfig));
                 var deviceAwareWanted = deviceAwarePossible && entrySources.Length > 1;
+                // A native player negotiating playback needs the provider's
+                // original-file capabilities even when a Proxy item's static
+                // path is current. Jellyfin's static HTTP source is not tailored
+                // to the device and can trigger an unnecessary remux.
+                var nativeOriginalWanted = FederationPlaybackProfileFilter.Get(_httpContextAccessor.HttpContext) != null
+                    && NativeClientCapabilities.SupportsRawHttpDirectPlay(_httpContextAccessor.HttpContext?.Request, nativeIdentity.Client, nativeIdentity.Device);
                 var candidates = new List<(int Index, FederatedSource Src, RemoteServer Server, string SourceName)>();
                 for (int i = 0; i < entrySources.Length; i++)
                 {
-                    if (staticSourceCoversPrimary && i == primaryIndex && !adaptive && !deviceAwareWanted && !IsPeerDirect(_federationManager.GetServer(entrySources[i].ServerId)))
+                    if (staticSourceCoversPrimary && i == primaryIndex && !adaptive && !deviceAwareWanted && !nativeOriginalWanted && !IsPeerDirect(_federationManager.GetServer(entrySources[i].ServerId)))
                     {
                         // The item's own Path already IS this source (stamped once
                         // at materialization time, outside any request context - see
@@ -209,6 +215,10 @@ namespace Jellyfin.Plugin.Federation.Services
                         // currently remains allowed; a newly restrictive rule makes
                         // an older path stale immediately and emits a fresh,
                         // user-bound provider source below.
+                        //
+                        // Also never skipped for a native player's PlaybackInfo:
+                        // the provider can describe the original file for that
+                        // device and replace the static source under the same id.
                         //
                         // Never skipped for a Direct-mode peer: the stored Path is
                         // this server's loopback relay, so playing it sends every
@@ -379,7 +389,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             remote.MediaStreams?.Count ?? 0,
                             remote.Bitrate);
 
-                        playable.Add((i, src, server, sourceName, remote, direct ? WithRemoteMediaSourceId(path, remote.Id) : path, remote.Id, direct && remotes.Count > 1));
+                        playable.Add((i, src, server, sourceName, remote, direct ? VersionPath(path, server, remote, entry.ItemType == "Audio") : path, remote.Id, direct && remotes.Count > 1));
                     }
                 }
 
@@ -422,7 +432,9 @@ namespace Jellyfin.Plugin.Federation.Services
                                 RunTimeTicks = FirstPositiveRuntime(src.RunTimeTicks, entry.Metadata.RunTimeTicks, item.RunTimeTicks),
                                 MediaStreams = cachedStreams
                             },
-                            path,
+                            IsPeerDirect(server) && !UsesRemoteTranscode(server)
+                                ? path + _federationManager.BuildDirectStreamCapQuery(server, entry.ItemType == "Audio", src)
+                                : path,
                             null,
                             false));
                     }
@@ -554,6 +566,19 @@ namespace Jellyfin.Plugin.Federation.Services
 
                     var mustConvert = SourceOverageBitrate(candidate.Server, remote) > 0
                         && (handoff || candidate.Server.StreamingMode == StreamingMode.Proxy || candidate.Server.Kind != ServerKind.Jellyfin);
+                    var canOpen = candidate.Server.StreamingMode != StreamingMode.Direct
+                        || PlayerReach.PlayerCanOpen(candidate.Path, _httpContextAccessor.HttpContext?.Connection.RemoteIpAddress);
+                    var staticFallback = !canOpen && !mustConvert && nativeOriginalWanted
+                        // A fixed, capped progressive gateway produces new bytes
+                        // on every encode, not the seekable original file.
+                        && !candidate.Path.Contains("capMbps=", StringComparison.OrdinalIgnoreCase)
+                        && item is Video && localUserId.HasValue
+                        && NativeClientCapabilities.SupportsServerStaticFallback(nativeIdentity.Client);
+                    if (staticFallback && _httpContextAccessor.HttpContext is { } playbackContext)
+                    {
+                        NativeClientPlaybackPath.MarkStaticFallback(playbackContext, sourceId);
+                    }
+
                     var sourceName = candidate.Distinguish
                         ? $"{candidate.SourceName} ({SourceVariantName(remote)})"
                         : candidate.SourceName;
@@ -594,10 +619,9 @@ namespace Jellyfin.Plugin.Federation.Services
                         // the container-aware Direct Stream/transcode route.
                         SupportsDirectPlay = !mustConvert
                             && NativeClientCapabilities.SupportsRawHttpDirectPlay(_httpContextAccessor.HttpContext?.Request, nativeIdentity.Client, nativeIdentity.Device)
-                            // A friend's own address the device cannot open (LAN, Tailscale)
-                            // is not offered to fetch from; the play goes through this server.
-                            && (candidate.Server.StreamingMode != StreamingMode.Direct
-                                || PlayerReach.PlayerCanOpen(candidate.Path, _httpContextAccessor.HttpContext?.Connection.RemoteIpAddress)),
+                            // Keep original-file playback via Jellyfin's normal
+                            // static route when the app understands that fallback.
+                            && (canOpen || staticFallback),
                         SupportsDirectStream = !mustConvert,
 
                         // Enabled so a client that cannot direct-play the remote's
@@ -836,7 +860,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             preferred.Add(sourceId);
                         }
 
-                        var sourcePath = direct ? WithRemoteMediaSourceId(path, remote.Id) : path;
+                        var sourcePath = direct ? VersionPath(path, server, remote, entry.ItemType == "Audio") : path;
                         var advertised = DescribeDeliveredSource(server, sourcePath, remote, entry.ItemType);
                         sources.Add(new MediaSourceInfo
                         {
@@ -1165,10 +1189,19 @@ namespace Jellyfin.Plugin.Federation.Services
             return new Guid(bytes).ToString("N");
         }
 
-        private static string WithRemoteMediaSourceId(string path, string? remoteMediaSourceId)
-            => string.IsNullOrWhiteSpace(remoteMediaSourceId)
+        private string VersionPath(string path, RemoteServer server, MediaSourceInfo version, bool isAudio)
+        {
+            // PlaybackInfo can return several files for one catalog item. Decide
+            // whether to shrink the same file the gateway will actually serve.
+            if (IsPeerDirect(server) && !UsesRemoteTranscode(server))
+            {
+                path += _federationManager.BuildDirectStreamCapQuery(server, isAudio, version.Bitrate, version.MediaStreams);
+            }
+
+            return string.IsNullOrWhiteSpace(version.Id)
                 ? path
-                : path + (path.Contains('?') ? '&' : '?') + "mediaSourceId=" + Uri.EscapeDataString(remoteMediaSourceId);
+                : path + "&mediaSourceId=" + Uri.EscapeDataString(version.Id);
+        }
 
         private static string SourceVariantName(MediaSourceInfo source)
         {
@@ -1371,14 +1404,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
             var directAudioFlag = itemType == "Audio" ? "&audio=true" : string.Empty;
 
-            // With the remote-transcode handoff the friend converts whatever the
-            // device needs, so direct play gets the original file and a source
-            // over the WAN cap is marked transcode-only in GetMediaSources instead
-            // of being pre-shrunk to one fixed progressive MP4 here.
-            var capQuery = UsesRemoteTranscode(server)
-                ? string.Empty
-                : _federationManager.BuildDirectStreamCapQuery(server, itemType == "Audio", src);
-            return $"{RemoteServerClientFactory.EffectiveUrl(server)}/Plugins/Federation/DirectStream/{src.RemoteItemId:N}?token={Uri.EscapeDataString(token)}{directAudioFlag}{capQuery}";
+            return $"{RemoteServerClientFactory.EffectiveUrl(server)}/Plugins/Federation/DirectStream/{src.RemoteItemId:N}?token={Uri.EscapeDataString(token)}{directAudioFlag}";
         }
 
         /// <summary>

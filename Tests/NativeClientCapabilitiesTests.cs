@@ -28,6 +28,10 @@ public class NativeClientCapabilitiesTests
     [InlineData("Jellyfin Android", false)]
     [InlineData("Android", false)]
     [InlineData("Jellyfin Web", false)]
+    [InlineData("Moonfin on Github", false)]
+    [InlineData("Moonfin for Web", false)]
+    [InlineData("Moonfin for Android TV", true)]
+    [InlineData("Moonfin for tvOS", true)]
     [InlineData("Firefox", false)]
     [InlineData("Findroid", true)]
     [InlineData("Swiftfin", true)]
@@ -39,6 +43,18 @@ public class NativeClientCapabilitiesTests
     {
         Assert.Equal(expected, NativeClientCapabilities.SupportsRawHttpDirectPlay(new DefaultHttpContext().Request, client, "device"));
     }
+
+    [Theory]
+    [InlineData("Moonfin for Android TV", true)]
+    [InlineData("Moonfin for Android", true)]
+    [InlineData("Moonfin for tvOS", true)]
+    [InlineData("Findroid", true)]
+    [InlineData("Moonfin for Web", false)]
+    [InlineData("Moonfin on Github", false)]
+    [InlineData("Jellyfin for Android", false)]
+    [InlineData("Jellyfin Web", false)]
+    public void ServerStaticFallback_IsLimitedToKnownNativeTransports(string client, bool expected)
+        => Assert.Equal(expected, NativeClientCapabilities.SupportsServerStaticFallback(client));
 
     [Fact]
     public void BrowserUserAgentCannotUseRawDirectPlayEvenWithNativeClientName()

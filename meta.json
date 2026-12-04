@@ -5,9 +5,9 @@
   "overview": "The Jellyfin Federation Plugin allows you to create a unified media library by aggregating content from multiple remote Jellyfin servers. Stream content from any server without file synchronization.",
   "owner": "Angablade",
   "category": "General",
-  "version": "0.0.233",
-  "changelog": "0.0.233: Flex privacy: always proxy media and artwork, hide source addresses and identities, exclude Flex from discovery, and encrypt saved addresses.",
+  "version": "0.0.234",
+  "changelog": "0.0.234: Improved 4K playback in native TV apps. Compatible players can fetch the original through a reachable address, and media relays can read ahead while sending video. A configured bitrate cap now uses the selected file when a peer offers several versions.",
   "targetAbi": "12.0.0.0",
-  "timestamp": "2026-11-29T20:02:00Z",
+  "timestamp": "2026-12-04T23:13:00Z",
   "imageUrl": "https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/logo.png"
 }

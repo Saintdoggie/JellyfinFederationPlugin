@@ -5,6 +5,12 @@ the rules), then this file (what is going on now), then `TODO.md` (every open it
 newest release first). Keep this file current: update "State right now" whenever a
 release goes out or a piece of work stops half way.
 
+## 0.0.234 native TV playback
+
+Compatible native clients receive the signed proxy playback address on the receiving server's public-facing request origin. Moonfin and Findroid can use the authenticated static video endpoint for a private peer. The relay overlaps a blocked write with one read of up to 256 KiB. Slow upstream reads now produce rate-limited timing events.
+
+The two-server fixture covers HEVC with TrueHD and DTS, 4K original-file delivery, nonzero byte ranges and Moonfin Android TV and tvOS request patterns. Re-run the high-bitrate path with `FEDERATION_QA_4K_TRANSPORT=1 FEDERATION_QA_NATIVE_AUDIO=truehd python3 scripts/federation_peer_smoke.py`. Actual living-room playback and WAN buffering still need verification.
+
 ## State right now (2026-11-29)
 
 - 0.0.233 adds private Flex sources to 0.0.232: source addresses are encrypted

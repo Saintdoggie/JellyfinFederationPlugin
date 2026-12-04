@@ -35,12 +35,32 @@ namespace Jellyfin.Plugin.Federation.Services
                 || app.Contains("chrome", StringComparison.Ordinal)
                 || app.Contains("firefox", StringComparison.Ordinal)
                 || app == "android"
+                || app == "moonfin on github"
                 || IsAndroidPhoneApp(app))
             {
                 return false;
             }
 
             return true;
+        }
+
+        /// <summary>
+        /// Clients whose native resolver opens Jellyfin's authenticated static
+        /// video endpoint when a remote HTTP address cannot be reached. This is
+        /// a transport feature, not a claim about HDR or audio support.
+        /// </summary>
+        internal static bool SupportsServerStaticFallback(string? client)
+        {
+            var app = client?.Trim() ?? string.Empty;
+            return app.Equals("Findroid", StringComparison.OrdinalIgnoreCase)
+                || app.Equals("Moonfin", StringComparison.OrdinalIgnoreCase)
+                || app.Equals("Moonfin for Android TV", StringComparison.OrdinalIgnoreCase)
+                || app.Equals("Moonfin for Android", StringComparison.OrdinalIgnoreCase)
+                || app.Equals("Moonfin for tvOS", StringComparison.OrdinalIgnoreCase)
+                || app.Equals("Moonfin for iOS", StringComparison.OrdinalIgnoreCase)
+                || app.Equals("Moonfin for macOS", StringComparison.OrdinalIgnoreCase)
+                || app.Equals("Moonfin for Windows", StringComparison.OrdinalIgnoreCase)
+                || app.Equals("Moonfin for Linux", StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>

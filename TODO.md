@@ -2,6 +2,14 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 0.0.234 native app 4K delivery
+
+- [x] Correct Proxy-mode native PlaybackInfo URLs without changing ffmpeg's internal path.
+- [x] Preserve original-file static playback for known native clients when the friend address is private; leave browser and official Android phone fallback intact.
+- [x] Evaluate a capped direct gateway against the selected file when a peer offers multiple versions.
+- [x] Pipeline relay reads/writes under backpressure, preserving byte-exact range resume and cancellation.
+- [ ] Run real affected 4K title on Moonfin (Fire Cube, Sony Android/Google TV, Apple TV); confirm original video/audio delivered, no hidden conversion, actual route and sustained WAN throughput. Compare direct owner vs federation; look for `Upstream data gap` and `stalled/dropped` log events. Dolby Vision metadata/HDMI output need physical verification.
+
 ## Queue (owner's request of 2026-11-15, after 0.0.227)
 
 Hardest and most useful first. Each is its own release.

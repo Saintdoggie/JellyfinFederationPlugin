@@ -1206,8 +1206,10 @@ public class FederationStreamPathTests : IDisposable
         Assert.Equal(localUserId.ToString("N"), handler.LastRemoteUserId);
     }
 
-    [Fact]
-    public async Task GetMediaSources_DirectMode_EmitsEveryRemoteEncodingWithExactIdsAndPaths()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetMediaSources_DirectMode_EmitsEveryRemoteEncodingWithExactIdsAndPaths(bool limited)
     {
         var serverId = "direct-multiple-" + Guid.NewGuid().ToString("N");
         var remoteId = Guid.NewGuid();
@@ -1220,7 +1222,10 @@ public class FederationStreamPathTests : IDisposable
             Url = "http://friend.example:8096",
             ApiKey = "secret-key",
             Enabled = true,
-            StreamingMode = StreamingMode.Direct
+            StreamingMode = StreamingMode.Direct,
+            WanCapMode = limited ? WanCapMode.Manual : WanCapMode.Off,
+            WanMaxBitrateMbps = 20,
+            WanMaxHeight = 2160
         };
         _plugin.Configuration.RemoteServers.Add(server);
         _cache.UpsertRaw(
@@ -1258,10 +1263,14 @@ public class FederationStreamPathTests : IDisposable
         Assert.Equal(2, sources.Count);
         Assert.Equal(2, sources.Select(source => source.Id).Distinct().Count());
         Assert.Single(sources, source => source.Id == item.Id.ToString("N"));
-        Assert.Contains(sources, source => source.Path.Contains("mediaSourceId=" + hevcId, StringComparison.Ordinal) && source.MediaStreams[0].Codec == "hevc");
-        Assert.Contains(sources, source => source.Path.Contains("mediaSourceId=" + h264Id, StringComparison.Ordinal) && source.MediaStreams[0].Codec == "h264");
+        var big = sources.Single(source => source.Path.Contains("mediaSourceId=" + hevcId, StringComparison.Ordinal));
+        var small = sources.Single(source => source.Path.Contains("mediaSourceId=" + h264Id, StringComparison.Ordinal));
+        Assert.DoesNotContain("capMbps=", small.Path);
+        Assert.Equal("h264", small.MediaStreams[0].Codec);
+        Assert.Equal(limited, big.Path.Contains("capMbps=20", StringComparison.Ordinal));
+        Assert.Equal(limited ? "h264" : "hevc", big.MediaStreams[0].Codec);
         var alternate = sources.Single(source => source.Id != item.Id.ToString("N"));
-        Assert.Equal(FederationMediaSourceProvider.BuildSourceId(entry.GetPrimarySource()!, alternate.MediaStreams[0].Codec == "hevc" ? hevcId : h264Id), alternate.Id);
+        Assert.Equal(FederationMediaSourceProvider.BuildSourceId(entry.GetPrimarySource()!, alternate == big ? hevcId : h264Id), alternate.Id);
         Assert.All(sources, source => Assert.Contains("p", source.Name, StringComparison.Ordinal));
     }
 

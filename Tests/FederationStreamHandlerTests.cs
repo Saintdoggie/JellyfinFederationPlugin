@@ -489,6 +489,107 @@ public class FederationStreamHandlerTests : IDisposable
         Assert.DoesNotContain(relayKey, string.Join(" ", response.Headers));
     }
 
+    [Fact]
+    public async Task SlowDownstreamWrite_OverlapsTheNextUpstreamRead_AndKeepsEveryByte()
+    {
+        // A deterministic stand-in for two bandwidth-limited network hops.
+        // The first downstream write cannot finish until the upstream starts
+        // its next read. A serial relay stalls; a bounded pipelined one flows.
+        var expected = Enumerable.Range(0, 700_123).Select(i => (byte)(i * 37)).ToArray();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var nextRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var upstream = new SignallingReadStream(expected, nextRead);
+        using var downstream = new WaitingWriteStream(nextRead.Task);
+        FederationStreamHandler.HttpClientOverride = new HttpClient(new FakeHandler(_ =>
+        {
+            var content = new StreamContent(upstream);
+            content.Headers.ContentLength = expected.Length;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+        }));
+        var context = new DefaultHttpContext();
+        context.Request.Method = HttpMethods.Get;
+        context.Response.Body = downstream;
+
+        await _handler.HandleDirectGatewayAsync("http://127.0.0.1/relay", context.Request,
+            context.Response, timeout.Token);
+
+        Assert.False(timeout.IsCancellationRequested);
+        Assert.Equal(expected, downstream.ToArray());
+        Assert.Equal(expected.Length, context.Response.ContentLength);
+    }
+
+    [Fact]
+    public async Task ReadAheadFailure_ResumesAfterTheCompletedWrite_NotAfterThePrefetchedBytes()
+    {
+        var expected = Enumerable.Range(0, 700_123).Select(i => (byte)(i * 37)).ToArray();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var nextRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var downstream = new WaitingWriteStream(nextRead.Task);
+        var requests = 0;
+        const int chunk = 262144;
+        FederationStreamHandler.HttpClientOverride = new HttpClient(new FakeHandler(request =>
+        {
+            if (++requests == 1)
+            {
+                var content = new StreamContent(new SignallingReadStream(expected, nextRead, failSecond: true));
+                content.Headers.ContentLength = expected.Length;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+            }
+
+            Assert.Equal("bytes=262144-", request.Headers.Range?.ToString());
+            var resumed = new ByteArrayContent(expected[chunk..]);
+            resumed.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(chunk, expected.Length - 1, expected.Length);
+            return new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = resumed };
+        }));
+        var context = new DefaultHttpContext();
+        context.Request.Method = HttpMethods.Get;
+        context.Response.Body = downstream;
+
+        await _handler.HandleDirectGatewayAsync("http://127.0.0.1/relay", context.Request,
+            context.Response, timeout.Token);
+
+        Assert.False(timeout.IsCancellationRequested);
+        Assert.Equal(2, requests);
+        Assert.Equal(expected, downstream.ToArray());
+    }
+
+    private sealed class SignallingReadStream : MemoryStream
+    {
+        private readonly TaskCompletionSource _secondRead;
+        private readonly bool _failSecond;
+        private int _calls;
+
+        public SignallingReadStream(byte[] bytes, TaskCompletionSource secondRead, bool failSecond = false) : base(bytes)
+        {
+            _secondRead = secondRead;
+            _failSecond = failSecond;
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (++_calls == 2)
+            {
+                _secondRead.TrySetResult();
+                if (_failSecond) return ValueTask.FromException<int>(new IOException("Simulated read-ahead stall"));
+            }
+            return base.ReadAsync(buffer, cancellationToken);
+        }
+    }
+
+    private sealed class WaitingWriteStream : MemoryStream
+    {
+        private readonly Task _nextRead;
+        private int _calls;
+
+        public WaitingWriteStream(Task nextRead) => _nextRead = nextRead;
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (++_calls == 1) await _nextRead.WaitAsync(cancellationToken);
+            await base.WriteAsync(buffer, cancellationToken);
+        }
+    }
+
     [Theory]
     [InlineData(1, false)]
     [InlineData(4, false)]

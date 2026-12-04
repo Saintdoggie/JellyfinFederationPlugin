@@ -683,6 +683,7 @@ namespace Jellyfin.Plugin.Federation.Services
             var upstreamLabel = privateFlex ? flex!.Name : GetSafeUpstreamHost(url);
             var rangeStart = 0L;
             byte[]? buffer = null;
+            byte[]? lookaheadBuffer = null;
             var startupTimer = Stopwatch.StartNew();
             var firstByteWritten = false;
             try
@@ -727,6 +728,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 long bytesRelayed = 0;
                 long observedBytes = 0;
                 var observedReadTime = TimeSpan.Zero;
+                var lastSlowReadLog = TimeSpan.MinValue;
 
                 while (true)
                 {
@@ -922,20 +924,38 @@ namespace Jellyfin.Plugin.Federation.Services
                         var expectedAttemptBytes = remoteResp.Content.Headers.ContentLength;
                         long attemptBytesRead = 0;
                         buffer ??= ArrayPool<byte>.Shared.Rent(bufferSize);
+                        async Task<(int Read, TimeSpan Elapsed)> ReadChunkAsync(byte[] target, CancellationToken token)
+                        {
+                            using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                            idleCts.CancelAfter(IdleReadTimeout);
+                            var beforeRead = Stopwatch.GetTimestamp();
+                            try
+                            {
+                                var count = await remoteStream.ReadAsync(target.AsMemory(0, bufferSize), idleCts.Token).ConfigureAwait(false);
+                                return (count, Stopwatch.GetElapsedTime(beforeRead));
+                            }
+                            catch (Exception) when (!token.IsCancellationRequested)
+                            {
+                                if (observationServerId != null) _ranking.ObserveStall(observationServerId);
+                                throw;
+                            }
+                        }
+
+                        var nextChunk = await ReadChunkAsync(buffer, cancellationToken).ConfigureAwait(false);
                         while (true)
                         {
-                            int read;
-                            using (var idleCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                            var (read, readTime) = nextChunk;
+                            observedReadTime += readTime;
+                            // A read can recover before the 20-second retry timer
+                            // yet still drain a 4K player's buffer. Distinguish an
+                            // upstream data gap from downstream backpressure; only
+                            // log actual waits for bytes, rate-limited per request.
+                            if (readTime.TotalMilliseconds >= SlowStartLogThresholdMs
+                                && (lastSlowReadLog == TimeSpan.MinValue || startupTimer.Elapsed - lastSlowReadLog >= TimeSpan.FromSeconds(10)))
                             {
-                                idleCts.CancelAfter(IdleReadTimeout);
-                                var beforeRead = Stopwatch.GetTimestamp();
-                                try { read = await remoteStream.ReadAsync(buffer.AsMemory(0, bufferSize), idleCts.Token).ConfigureAwait(false); }
-                                catch (Exception) when (!cancellationToken.IsCancellationRequested)
-                                {
-                                    if (observationServerId != null) _ranking.ObserveStall(observationServerId);
-                                    throw;
-                                }
-                                observedReadTime += Stopwatch.GetElapsedTime(beforeRead);
+                                lastSlowReadLog = startupTimer.Elapsed;
+                                _logger.LogInformation("[Federation][timing] Upstream data gap from {UpstreamHost} at byte {Offset}: {WaitMs} ms",
+                                    upstreamLabel, rangeStart, (long)readTime.TotalMilliseconds);
                             }
 
                             if (!firstByteLogged)
@@ -968,11 +988,52 @@ namespace Jellyfin.Plugin.Federation.Services
                                 observedBytes = 0; observedReadTime = TimeSpan.Zero;
                             }
 
-                            // No per-chunk FlushAsync: Kestrel already sends each
-                            // WriteAsync over the wire immediately for a streamed
-                            // response, so the extra flush was just per-chunk syscall
-                            // overhead on the hot path of every byte relayed.
-                            await response.Body.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                            // Keep the upstream read in flight while Kestrel is
+                            // applying downstream backpressure. Serial reads/writes
+                            // can make two individually fast hops alternate rather
+                            // than run together, starving a high-bitrate player.
+                            // At most one additional 256 KiB chunk is ever in flight;
+                            // a fast downstream allocates no second buffer. No
+                            // speculative read is performed on a paced response.
+                            Task<(int Read, TimeSpan Elapsed)>? ahead = null;
+                            CancellationTokenSource? aheadCancellation = null;
+                            try
+                            {
+                                var write = response.Body.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                                if (!write.IsCompletedSuccessfully && !capBytesPerSecond.HasValue)
+                                {
+                                    lookaheadBuffer ??= ArrayPool<byte>.Shared.Rent(bufferSize);
+                                    aheadCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                                    ahead = ReadChunkAsync(lookaheadBuffer, aheadCancellation.Token);
+                                }
+
+                                await write.ConfigureAwait(false);
+                            }
+                            catch (Exception ex)
+                            {
+                                // A downstream write can have transmitted a partial
+                                // chunk before failing. Do not resume it or retry at
+                                // an uncertain offset. Cancel and observe the
+                                // upstream read before recycling either buffer.
+                                if (ahead != null)
+                                {
+                                    aheadCancellation!.Cancel();
+                                    try { await ahead.ConfigureAwait(false); } catch (Exception) { }
+                                }
+
+                                aheadCancellation?.Dispose();
+                                if (cancellationToken.IsCancellationRequested)
+                                {
+                                    _logger.LogDebug("[Federation] Relayed stream cancelled during a downstream write");
+                                }
+                                else
+                                {
+                                    _logger.LogWarning("[Federation] Downstream stream write failed ({ErrorType}); closing without an unsafe retry", ex.GetType().Name);
+                                }
+
+                                response.HttpContext.Abort();
+                                return null;
+                            }
                             if (!firstByteWritten)
                             {
                                 firstByteWritten = true;
@@ -990,6 +1051,26 @@ namespace Jellyfin.Plugin.Federation.Services
                                 {
                                     await Task.Delay(targetElapsed - actualElapsed, cancellationToken).ConfigureAwait(false);
                                 }
+                            }
+
+                            // The cursor above advances only after the write
+                            // completed, so an upstream read failure resumes from
+                            // exactly the bytes the player actually received.
+                            if (ahead != null)
+                            {
+                                try
+                                {
+                                    nextChunk = await ahead.ConfigureAwait(false);
+                                    (buffer, lookaheadBuffer) = (lookaheadBuffer!, buffer);
+                                }
+                                finally
+                                {
+                                    aheadCancellation!.Dispose();
+                                }
+                            }
+                            else
+                            {
+                                nextChunk = await ReadChunkAsync(buffer, cancellationToken).ConfigureAwait(false);
                             }
                         }
                     }
@@ -1073,6 +1154,10 @@ namespace Jellyfin.Plugin.Federation.Services
                 if (buffer != null)
                 {
                     ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+                }
+                if (lookaheadBuffer != null)
+                {
+                    ArrayPool<byte>.Shared.Return(lookaheadBuffer, clearArray: true);
                 }
             }
         }
