@@ -2,6 +2,10 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 0.0.235 direct playback from original-only peers
+
+- [x] Honor a peer's explicit conversion refusal and the receiver's setting to disable use of friends' transcoders when building a capped direct playback URL. Check the owner's current policy before starting a capped progressive encode.
+
 ## 0.0.234 native app 4K delivery
 
 - [x] Correct Proxy-mode native PlaybackInfo URLs without changing ffmpeg's internal path.

@@ -1207,9 +1207,10 @@ public class FederationStreamPathTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task GetMediaSources_DirectMode_EmitsEveryRemoteEncodingWithExactIdsAndPaths(bool limited)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task GetMediaSources_DirectMode_EmitsEveryRemoteEncodingWithExactIdsAndPaths(bool limited, bool ownerDeclinesConversion)
     {
         var serverId = "direct-multiple-" + Guid.NewGuid().ToString("N");
         var remoteId = Guid.NewGuid();
@@ -1241,6 +1242,7 @@ public class FederationStreamPathTests : IDisposable
 
         var handler = new DirectPathTokenHandler
         {
+            DeclineConversion = ownerDeclinesConversion,
             PlaybackInfoJson = "{\"MediaSources\":[" +
                 "{\"Id\":\"" + hevcId + "\",\"Container\":\"mkv\",\"Bitrate\":59000000,\"MediaStreams\":[{\"Type\":1,\"Index\":0,\"Codec\":\"hevc\",\"Height\":2160}]}," +
                 "{\"Id\":\"" + h264Id + "\",\"Container\":\"mp4\",\"Bitrate\":8000000,\"MediaStreams\":[{\"Type\":1,\"Index\":0,\"Codec\":\"h264\",\"Height\":1080}]}]}"
@@ -1267,8 +1269,9 @@ public class FederationStreamPathTests : IDisposable
         var small = sources.Single(source => source.Path.Contains("mediaSourceId=" + h264Id, StringComparison.Ordinal));
         Assert.DoesNotContain("capMbps=", small.Path);
         Assert.Equal("h264", small.MediaStreams[0].Codec);
-        Assert.Equal(limited, big.Path.Contains("capMbps=20", StringComparison.Ordinal));
-        Assert.Equal(limited ? "h264" : "hevc", big.MediaStreams[0].Codec);
+        var capped = limited && !ownerDeclinesConversion;
+        Assert.Equal(capped, big.Path.Contains("capMbps=20", StringComparison.Ordinal));
+        Assert.Equal(capped ? "h264" : "hevc", big.MediaStreams[0].Codec);
         var alternate = sources.Single(source => source.Id != item.Id.ToString("N"));
         Assert.Equal(FederationMediaSourceProvider.BuildSourceId(entry.GetPrimarySource()!, alternate == big ? hevcId : h264Id), alternate.Id);
         Assert.All(sources, source => Assert.Contains("p", source.Name, StringComparison.Ordinal));
@@ -1724,6 +1727,8 @@ public class FederationStreamPathTests : IDisposable
 
     private sealed class DirectPathTokenHandler : HttpMessageHandler
     {
+        public bool DeclineConversion { get; init; }
+
         public int PlaybackTokenCalls { get; private set; }
 
         public int RegisterUserSessionCalls { get; private set; }
@@ -1747,7 +1752,9 @@ public class FederationStreamPathTests : IDisposable
                 LastPlaybackTokenBody = request.Content == null
                     ? string.Empty
                     : await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                return Json("{\"token\":\"item-tok-123\",\"purpose\":\"Playback\"}");
+                return Json(DeclineConversion
+                    ? "{\"token\":\"item-tok-123\",\"purpose\":\"Playback\",\"remoteTranscode\":false}"
+                    : "{\"token\":\"item-tok-123\",\"purpose\":\"Playback\"}");
             }
 
             if (path.Equals("/Plugins/Federation/RegisterUserSession", StringComparison.OrdinalIgnoreCase))

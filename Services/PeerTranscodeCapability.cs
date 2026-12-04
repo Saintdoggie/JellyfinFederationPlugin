@@ -16,7 +16,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <summary>How long a gateway refusal keeps the handoff off for that friend.</summary>
         internal static readonly TimeSpan RefusalBackoff = TimeSpan.FromMinutes(2);
 
-        private static readonly ConcurrentDictionary<string, (bool Supported, DateTime? RefusedUntil)> State = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, (bool? Supported, DateTime? RefusedUntil)> State = new(StringComparer.OrdinalIgnoreCase);
 
         private static readonly ConcurrentDictionary<string, bool> SharedSegments = new(StringComparer.OrdinalIgnoreCase);
 
@@ -31,7 +31,9 @@ namespace Jellyfin.Plugin.Federation.Services
         internal static Func<DateTime> UtcNow { get; set; } = () => DateTime.UtcNow;
 
         /// <summary>Records what a fresh token said.</summary>
-        public static void Record(string? serverId, bool supported)
+        public static void Record(string? serverId, bool supported) => RecordPlaybackToken(serverId, supported);
+
+        internal static void RecordPlaybackToken(string? serverId, bool? supported)
         {
             if (string.IsNullOrEmpty(serverId))
             {
@@ -57,12 +59,18 @@ namespace Jellyfin.Plugin.Federation.Services
         public static bool IsAvailable(string? serverId)
             => !string.IsNullOrEmpty(serverId)
                 && State.TryGetValue(serverId, out var state)
-                && state.Supported
+                && state.Supported == true
                 && (state.RefusedUntil == null || state.RefusedUntil <= UtcNow());
 
         /// <summary>True when a negative answer must be refreshed rather than reused from a token cache.</summary>
         public static bool NeedsRefresh(string? serverId)
-            => !string.IsNullOrEmpty(serverId) && State.TryGetValue(serverId, out var state) && !state.Supported;
+            => !string.IsNullOrEmpty(serverId) && State.TryGetValue(serverId, out var state) && state.Supported != true;
+
+        // Legacy peers omitted the permission field and supported the progressive
+        // gateway before HLS handoff existed. An explicit refusal covers both.
+        internal static bool DeclinesConversion(string serverId)
+            => State.TryGetValue(serverId, out var state)
+                && (state.Supported == false || state.RefusedUntil > UtcNow());
 
         /// <summary>Records whether the friend shares repeated segment requests (see <see cref="PlaybackTokenResponse.SharedSegments"/>).</summary>
         public static void RecordSharedSegments(string? serverId, bool shared)

@@ -5,6 +5,10 @@ the rules), then this file (what is going on now), then `TODO.md` (every open it
 newest release first). Keep this file current: update "State right now" whenever a
 release goes out or a piece of work stops half way.
 
+## 0.0.235 original-only peers
+
+Direct playback respects the owning peer's conversion policy when a WAN limit applies. The 4K transport fixture now sets a 4 Mbps limit toward a peer that has disabled conversion for this friend and verifies the complete original and seek ranges.
+
 ## 0.0.234 native TV playback
 
 Compatible native clients receive the signed proxy playback address on the receiving server's public-facing request origin. Moonfin and Findroid can use the authenticated static video endpoint for a private peer. The relay overlaps a blocked write with one read of up to 256 KiB. Slow upstream reads now produce rate-limited timing events.

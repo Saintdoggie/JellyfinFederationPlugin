@@ -1276,7 +1276,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 if (purpose == FederationTokenPurpose.Playback)
                 {
-                    PeerTranscodeCapability.Record(_server.Id, result.RemoteTranscode == true);
+                    PeerTranscodeCapability.RecordPlaybackToken(_server.Id, result.RemoteTranscode);
                     PeerTranscodeCapability.RecordSharedSegments(_server.Id, result.SharedSegments == true);
                     PeerTranscodeCapability.RecordQualityLadder(_server.Id, result.QualityLadder == true);
                     PeerTranscodeCapability.RecordSubtitles(_server.Id, result.Subtitles == true);

@@ -4072,13 +4072,17 @@ namespace Jellyfin.Plugin.Federation.Api
                 }
             }
 
+            var appliedCap = audio || download ? null : capMbps;
+            if (appliedCap is > 0 && (limited?.AllowRemoteTranscode != true
+                || !Services.TranscodePolicy.FriendsMayConvertHere(Plugin.Instance?.Configuration)))
+            {
+                // An older receiver may still expect a capped H.264 representation.
+                // Serving the original under that description can break its player.
+                return Conflict("Conversion is disabled for this friend. Request the original file.");
+            }
+
             var internalRelayKey = await _friends.GetOrCreateInternalRelayApiKeyAsync().ConfigureAwait(false);
             var localUrl = _federationManager.GetInternalPlaybackBaseUrl();
-            // Downloads and audio stay raw. Video uses the viewing peer's WAN cap
-            // (capMbps/maxHeight on the DirectStream URL) so LAN Direct is unchanged
-            // and a classified WAN link gets a lower-bitrate transcode instead of
-            // Static=true.
-            var appliedCap = audio || download ? null : capMbps;
             var loopbackUrl = FederationLibraryManager.BuildDirectGatewayLoopbackUrl(localUrl, itemGuid, audio, appliedCap, maxHeight, mediaSourceId);
 
             await RelayWithDataLimitAsync(limited, cancellationToken, ct => _streamHandler.HandleDirectGatewayAsync(loopbackUrl, Request, Response, ct, internalRelayKey)).ConfigureAwait(false);

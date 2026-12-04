@@ -135,11 +135,17 @@ def smoke():
                 qa.check(actual == payload, f'{label}: full file differs')
                 speed = len(payload) * 8 / (time.monotonic() - start) / 1_000_000
                 print(f'4K TRANSPORT: {label}: {len(payload)/1_000_000:.1f} MB at {speed:.1f} Mbps (local containers, not WAN)', flush=True)
+            # This owner serves originals only. A cap below the file's bitrate
+            # must never turn this 4K test into an encoder speed test.
+            qa.request(source_base, f'/Plugins/Federation/Friends/{source_friend}/RemoteTranscode',
+                source_admin, {'Allow':False})
             stock = f'/Videos/{native["Id"]}/stream?Static=true'
             fetch_full(source_base, stock, source_admin, 'stock owner')
             for mode in ('Direct', 'Proxy'):
                 current = qa.request(base, '/Plugins/Federation/Configuration', admin)
                 current['RemoteServers'][0]['StreamingMode'] = mode
+                current['RemoteServers'][0]['WanCapMode'] = 'Manual' if mode == 'Direct' else 'Off'
+                current['RemoteServers'][0]['WanMaxBitrateMbps'] = 4
                 qa.request(base, '/Plugins/Federation/Configuration', admin, current)
                 refreshed()
                 if mode == 'Direct':
@@ -150,6 +156,7 @@ def smoke():
                     raw_info = qa.request(base, f'/Items/{item_id}/PlaybackInfo', viewer)
                     direct = urllib.parse.urlsplit(raw_info['MediaSources'][0]['Path'])
                     qa.check('/Plugins/Federation/DirectStream/' in direct.path, 'Direct mode did not offer the owner gateway')
+                    qa.check('capMbps' not in urllib.parse.parse_qs(direct.query), 'Original-only peer was asked to convert')
                     fetch_full(source_base, direct.path + '?' + direct.query, {}, 'federation owner gateway')
                 for client in ('Moonfin for Android TV', 'Moonfin for tvOS', 'Findroid'):
                     login_header = {'Authorization': f'MediaBrowser Client="{client}", Device="Sandbox", DeviceId="4k-{client}", Version="1"'}

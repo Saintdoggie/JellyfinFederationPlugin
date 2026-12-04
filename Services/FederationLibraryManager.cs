@@ -857,7 +857,8 @@ namespace Jellyfin.Plugin.Federation.Services
 
         internal string BuildDirectStreamCapQuery(RemoteServer server, bool isAudio, int? bitrate, IReadOnlyList<MediaStream>? streams)
         {
-            if (isAudio)
+            if (isAudio || Plugin.Instance?.Configuration.UseFriendsTranscoders == false
+                || PeerTranscodeCapability.DeclinesConversion(server.Id))
             {
                 return string.Empty;
             }

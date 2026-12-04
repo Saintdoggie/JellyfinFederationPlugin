@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.0.235.0",
+        "changelog": "0.0.235: Direct playback keeps the original file when a peer declines conversion, even with a WAN bitrate cap. The owning server checks its conversion settings before starting a capped stream.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-04T23:23:00Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/0.0.235/Jellyfin.Federation.zip",
+        "checksum": "e8be27cf4e867601a345106b5620181c"
+      },
+      {
         "version": "0.0.234.0",
         "changelog": "0.0.234: Improved 4K playback in native TV apps. Compatible players can fetch the original through a reachable address, and media relays can read ahead while sending video. A configured bitrate cap now uses the selected file when a peer offers several versions.",
         "targetAbi": "12.0.0.0",
