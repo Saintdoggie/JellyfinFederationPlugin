@@ -12,7 +12,7 @@ namespace Jellyfin.Plugin.Federation.Services;
 internal sealed class OriginalVideoReadAhead : IAsyncDisposable
 {
     internal const int MinimumBytes = 1024 * 1024;
-    internal const int MaximumBytes = 32 * MinimumBytes;
+    internal const int MaximumBytes = 64 * MinimumBytes;
     private const int ChunkBytes = 64 * 1024;
 
     // Busy servers keep serving additional plays with the ordinary streaming relay.
@@ -28,10 +28,13 @@ internal sealed class OriginalVideoReadAhead : IAsyncDisposable
     private long _uploaded;
     private long _sampleBytes;
     private long _sampleStart;
-    private int _target = MinimumBytes;
+    private readonly int _mediaReserve;
+    private int _target;
 
-    private OriginalVideoReadAhead(Stream source, CancellationToken token)
+    private OriginalVideoReadAhead(Stream source, CancellationToken token, int? mediaBitrate)
     {
+        _mediaReserve = MediaReserve(mediaBitrate);
+        _target = Math.Max(MinimumBytes, _mediaReserve);
         _stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         Reader = _pipe.Reader.AsStream(leaveOpen: true);
         _producer = Task.Run(() => FillAsync(source, _stop.Token));
@@ -39,14 +42,20 @@ internal sealed class OriginalVideoReadAhead : IAsyncDisposable
 
     internal Stream Reader { get; }
 
-    internal static OriginalVideoReadAhead? TryStart(Stream source, long? remainingBytes, CancellationToken token)
-        => remainingBytes >= MinimumBytes && Slots.Wait(0) ? new OriginalVideoReadAhead(source, token) : null;
+    internal static OriginalVideoReadAhead? TryStart(Stream source, long? remainingBytes, CancellationToken token, int? mediaBitrate = null)
+        => remainingBytes >= MinimumBytes && Slots.Wait(0) ? new OriginalVideoReadAhead(source, token, mediaBitrate) : null;
 
-    // Estimate four seconds at the rate the response actually accepts bytes.
-    // Smooth changes so a socket-buffer burst or a single late write has less influence.
-    internal static int NextTarget(int previous, long delivered, TimeSpan elapsed)
+    // Two seconds of the selected file, using its total bitrate in bits per second.
+    internal static int MediaReserve(int? mediaBitrate)
+        => mediaBitrate is > 0 ? Math.Min(MaximumBytes, mediaBitrate.Value / 4) : 0;
+
+    // Keep the media reserve and add two seconds of observed upload. Without a
+    // known bitrate, keep the previous four-second upload-only estimate.
+    internal static int NextTarget(int previous, long delivered, TimeSpan elapsed, int mediaReserve = 0)
     {
-        var desired = Math.Clamp(4d * delivered / elapsed.TotalSeconds, MinimumBytes, MaximumBytes);
+        var uploadBytesPerSecond = delivered / elapsed.TotalSeconds;
+        var wanted = mediaReserve > 0 ? mediaReserve + 2 * uploadBytesPerSecond : 4 * uploadBytesPerSecond;
+        var desired = Math.Clamp(wanted, MinimumBytes, MaximumBytes);
         return (previous + (int)desired) / 2;
     }
 
@@ -63,7 +72,7 @@ internal sealed class OriginalVideoReadAhead : IAsyncDisposable
         var elapsed = Stopwatch.GetElapsedTime(_sampleStart, now);
         if (elapsed >= TimeSpan.FromSeconds(1))
         {
-            Volatile.Write(ref _target, NextTarget(_target, total - _sampleBytes, elapsed));
+            Volatile.Write(ref _target, NextTarget(_target, total - _sampleBytes, elapsed, _mediaReserve));
             _sampleBytes = total;
             _sampleStart = now;
         }

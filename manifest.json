@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.0.237.0",
+        "changelog": "0.0.237: Original-video read-ahead starts from the selected file bitrate and adjusts to the serving upload, including high-bitrate 4K copies.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-04T23:50:00Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/0.0.237/Jellyfin.Federation.zip",
+        "checksum": "e34bd7098159bcef2c8f4df49f3917ec"
+      },
+      {
         "version": "0.0.236.0",
         "changelog": "0.0.236: Adaptive read-ahead on the owning server helps original-file TV playback through short storage stalls. The reserve grows or shrinks with the measured HTTP upload and releases memory at the end of each request.",
         "targetAbi": "12.0.0.0",

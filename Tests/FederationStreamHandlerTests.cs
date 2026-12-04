@@ -634,13 +634,28 @@ public class FederationStreamHandlerTests : IDisposable
         Assert.Equal(206, response.StatusCode);
     }
 
+    [Theory]
+    [InlineData(120_000_000, 30_000_000)]
+    [InlineData(8_000_000, 2_000_000)]
+    [InlineData(null, 0)]
+    public void OriginalVideo_StartsWithSelectedFileThenAdaptsToUpload(int? bitrate, int expectedReserve)
+    {
+        var reserve = OriginalVideoReadAhead.MediaReserve(bitrate);
+        Assert.Equal(expectedReserve, reserve);
+        var start = Math.Max(OriginalVideoReadAhead.MinimumBytes, reserve);
+        var fast = OriginalVideoReadAhead.NextTarget(start, 20_000_000, TimeSpan.FromSeconds(1), reserve);
+        var slow = OriginalVideoReadAhead.NextTarget(fast, 250_000, TimeSpan.FromSeconds(1), reserve);
+        Assert.InRange(slow, start, fast - 1);
+        Assert.True(fast <= OriginalVideoReadAhead.MaximumBytes);
+    }
+
     [Fact]
     public void OriginalVideo_SizesReserveFromCompletedUploadRateWithinLimits()
     {
         const int mib = OriginalVideoReadAhead.MinimumBytes;
         Assert.Equal(5 * mib, OriginalVideoReadAhead.NextTarget(2 * mib, 4 * mib, TimeSpan.FromSeconds(2)));
         Assert.Equal(3 * mib, OriginalVideoReadAhead.NextTarget(5 * mib, 32_000, TimeSpan.FromSeconds(2)));
-        Assert.Equal(32 * mib, OriginalVideoReadAhead.NextTarget(32 * mib, 125_000_000, TimeSpan.FromSeconds(1)));
+        Assert.Equal(64 * mib, OriginalVideoReadAhead.NextTarget(64 * mib, 125_000_000, TimeSpan.FromSeconds(1)));
     }
 
     [Fact]

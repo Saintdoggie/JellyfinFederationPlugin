@@ -59,8 +59,8 @@ def smoke():
             # Constant high bitrate makes the test a substantial transfer rather
             # than a tiny sample which can be satisfied by socket buffers.
             native_video = 'h264'
-            video_args = ['-c:v', 'libx264', '-threads', '4', '-preset', 'ultrafast', '-b:v', '64M',
-                          '-minrate', '64M', '-maxrate', '64M', '-bufsize', '64M', '-x264-params', 'nal-hrd=cbr']
+            video_args = ['-c:v', 'libx264', '-threads', '4', '-preset', 'ultrafast', '-b:v', '120M',
+                          '-minrate', '120M', '-maxrate', '120M', '-bufsize', '120M', '-x264-params', 'nal-hrd=cbr']
         size = '3840x2160' if high_bitrate else '320x180'
         qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'testsrc2=size={size}:rate=24', '-f', 'lavfi', '-i',
             'sine=frequency=440:sample_rate=48000', '-t', '8' if high_bitrate else '4', *video_args, *audio_args, '-y', movie])

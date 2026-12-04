@@ -5,6 +5,10 @@ the rules), then this file (what is going on now), then `TODO.md` (every open it
 newest release first). Keep this file current: update "State right now" whenever a
 release goes out or a piece of work stops half way.
 
+## 0.0.237 bitrate-aware server read-ahead
+
+On original video the owner starts with two seconds of the selected file’s bitrate, then adds two seconds of observed upload within the per-request 1–64 MiB bounds. The high-bitrate fixture now uses a 120 Mbps video encoder target.
+
 ## 0.0.236 adaptive server read-ahead
 
 The owning server can keep original video bytes ready while it uploads a large DirectStream response. The reserve follows completed HTTP response writes. New plays start with 1 MiB and can grow to 32 MiB. Four large responses can use the expanded reserve concurrently. Smaller requests and additional concurrent plays use the existing relay. The owning server must run this release for its direct streams to use the new reserve.

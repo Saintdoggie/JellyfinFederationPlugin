@@ -2,6 +2,10 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 0.0.237 bitrate-aware read-ahead
+
+- [x] Size the initial reserve from the selected file and adjust it using observed upload. Check original-file delivery at a 120 Mbps video encoder target.
+
 ## 0.0.236 server read-ahead
 
 - [x] Buffer a bounded number of original bytes on the serving peer, estimate the target from completed upload bytes per second, and release the reserve on seek, disconnect or retry.

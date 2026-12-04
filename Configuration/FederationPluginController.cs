@@ -4087,9 +4087,19 @@ namespace Jellyfin.Plugin.Federation.Api
 
             await RelayWithDataLimitAsync(limited, cancellationToken, ct =>
                 !audio && !download && appliedCap is not > 0
-                    ? _streamHandler.HandleOriginalVideoGatewayAsync(loopbackUrl, Request, Response, ct, internalRelayKey)
+                    ? _streamHandler.HandleOriginalVideoGatewayAsync(loopbackUrl, Request, Response, ct, internalRelayKey, OriginalFileBitrate(itemGuid, mediaSourceId))
                     : _streamHandler.HandleDirectGatewayAsync(loopbackUrl, Request, Response, ct, internalRelayKey)).ConfigureAwait(false);
             return new EmptyResult();
+        }
+
+        private int? OriginalFileBitrate(Guid itemId, string? mediaSourceId)
+        {
+            // A selected alternate edition has its own Jellyfin item and bitrate.
+            // Non-library media-source IDs use the upload-only estimate.
+            if (!string.IsNullOrWhiteSpace(mediaSourceId) && !Guid.TryParse(mediaSourceId, out itemId))
+                return null;
+
+            return _libraryManager.GetItemById(itemId)?.TotalBitrate;
         }
 
         /// <summary>
