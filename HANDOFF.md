@@ -5,6 +5,10 @@ the rules), then this file (what is going on now), then `TODO.md` (every open it
 newest release first). Keep this file current: update "State right now" whenever a
 release goes out or a piece of work stops half way.
 
+## 0.0.236 adaptive server read-ahead
+
+The owning server can keep original video bytes ready while it uploads a large DirectStream response. The reserve follows completed HTTP response writes. New plays start with 1 MiB and can grow to 32 MiB. Four large responses can use the expanded reserve concurrently. Smaller requests and additional concurrent plays use the existing relay. The owning server must run this release for its direct streams to use the new reserve.
+
 ## 0.0.235 original-only peers
 
 Direct playback respects the owning peer's conversion policy when a WAN limit applies. The 4K transport fixture now sets a 4 Mbps limit toward a peer that has disabled conversion for this friend and verifies the complete original and seek ranges.

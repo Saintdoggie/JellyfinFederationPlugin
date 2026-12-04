@@ -5,9 +5,9 @@
   "overview": "The Jellyfin Federation Plugin allows you to create a unified media library by aggregating content from multiple remote Jellyfin servers. Stream content from any server without file synchronization.",
   "owner": "Angablade",
   "category": "General",
-  "version": "0.0.235",
-  "changelog": "0.0.235: Direct playback keeps the original file when a peer declines conversion, even with a WAN bitrate cap. The owning server checks its conversion settings before starting a capped stream.",
+  "version": "0.0.236",
+  "changelog": "0.0.236: Adaptive read-ahead on the owning server helps original-file TV playback through short storage stalls. The reserve grows or shrinks with the measured HTTP upload and releases memory at the end of each request.",
   "targetAbi": "12.0.0.0",
-  "timestamp": "2026-12-04T23:23:00Z",
+  "timestamp": "2026-12-04T23:43:00Z",
   "imageUrl": "https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/logo.png"
 }

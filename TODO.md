@@ -2,6 +2,11 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 0.0.236 server read-ahead
+
+- [x] Buffer a bounded number of original bytes on the serving peer, estimate the target from completed upload bytes per second, and release the reserve on seek, disconnect or retry.
+- [ ] Compare buffer depletion on an affected TV before and after the owning server update.
+
 ## 0.0.235 direct playback from original-only peers
 
 - [x] Honor a peer's explicit conversion refusal and the receiver's setting to disable use of friends' transcoders when building a capped direct playback URL. Check the owner's current policy before starting a capped progressive encode.

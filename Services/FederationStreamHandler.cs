@@ -620,6 +620,10 @@ namespace Jellyfin.Plugin.Federation.Services
             await RelayAsync(loopbackUrl, request, response, cancellationToken, internalRelayKey: internalRelayKey).ConfigureAwait(false);
         }
 
+        internal Task<int?> HandleOriginalVideoGatewayAsync(string url, HttpRequest request,
+            HttpResponse response, CancellationToken token, string relayKey)
+            => RelayAsync(url, request, response, token, internalRelayKey: relayKey, originalVideo: true);
+
         /// <summary>
         /// Shared relay core used by both <see cref="HandleProxyAsync"/> (Proxy mode,
         /// fetching from a friend's remote server) and <see cref="HandleDirectGatewayAsync"/>
@@ -676,7 +680,7 @@ namespace Jellyfin.Plugin.Federation.Services
             HttpResponse response,
             CancellationToken cancellationToken,
             int? capMbps = null,
-            string? internalRelayKey = null, string? observationServerId = null)
+            string? internalRelayKey = null, string? observationServerId = null, bool originalVideo = false)
         {
             var flex = FlexPrivacy.FindUpstream(url, Plugin.Instance?.Configuration?.RemoteServers);
             var privateFlex = flex != null;
@@ -922,6 +926,10 @@ namespace Jellyfin.Plugin.Federation.Services
 
                         await using var remoteStream = await remoteResp.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
                         var expectedAttemptBytes = remoteResp.Content.Headers.ContentLength;
+                        await using var readAhead = originalVideo
+                            ? OriginalVideoReadAhead.TryStart(remoteStream, expectedAttemptBytes, cancellationToken)
+                            : null;
+                        var input = readAhead?.Reader ?? remoteStream;
                         long attemptBytesRead = 0;
                         buffer ??= ArrayPool<byte>.Shared.Rent(bufferSize);
                         async Task<(int Read, TimeSpan Elapsed)> ReadChunkAsync(byte[] target, CancellationToken token)
@@ -931,7 +939,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             var beforeRead = Stopwatch.GetTimestamp();
                             try
                             {
-                                var count = await remoteStream.ReadAsync(target.AsMemory(0, bufferSize), idleCts.Token).ConfigureAwait(false);
+                                var count = await input.ReadAsync(target.AsMemory(0, bufferSize), idleCts.Token).ConfigureAwait(false);
                                 return (count, Stopwatch.GetElapsedTime(beforeRead));
                             }
                             catch (Exception) when (!token.IsCancellationRequested)
@@ -1000,7 +1008,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             try
                             {
                                 var write = response.Body.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-                                if (!write.IsCompletedSuccessfully && !capBytesPerSecond.HasValue)
+                                if (!write.IsCompletedSuccessfully && readAhead == null && !capBytesPerSecond.HasValue)
                                 {
                                     lookaheadBuffer ??= ArrayPool<byte>.Shared.Rent(bufferSize);
                                     aheadCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1039,6 +1047,7 @@ namespace Jellyfin.Plugin.Federation.Services
                                 firstByteWritten = true;
                                 _logger.LogDebug("[Federation] Relay first body write completed in {ElapsedMs} ms", startupTimer.Elapsed.TotalMilliseconds);
                             }
+                            readAhead?.Uploaded(read);
                             rangeStart += read;
                             consecutiveFailures = 0;
 
