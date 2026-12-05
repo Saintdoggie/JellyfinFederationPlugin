@@ -8,11 +8,15 @@ using System.Threading.Tasks;
 
 namespace Jellyfin.Plugin.Federation.Services;
 
+internal enum OriginalMediaKind { Video, Audio }
+
 /// <summary>A bounded reserve between the owner's file read and its HTTP upload.</summary>
-internal sealed class OriginalVideoReadAhead : IAsyncDisposable
+internal sealed class OriginalMediaReadAhead : IAsyncDisposable
 {
     internal const int MinimumBytes = 1024 * 1024;
     internal const int MaximumBytes = 64 * MinimumBytes;
+    private const int AudioMinimumBytes = 64 * 1024;
+    private const int AudioMaximumBytes = 2 * MinimumBytes;
     private const int ChunkBytes = 64 * 1024;
 
     // Busy servers keep serving additional plays with the ordinary streaming relay.
@@ -28,13 +32,15 @@ internal sealed class OriginalVideoReadAhead : IAsyncDisposable
     private long _uploaded;
     private long _sampleBytes;
     private long _sampleStart;
+    private readonly OriginalMediaKind _kind;
     private readonly int _mediaReserve;
     private int _target;
 
-    private OriginalVideoReadAhead(Stream source, CancellationToken token, int? mediaBitrate)
+    private OriginalMediaReadAhead(Stream source, CancellationToken token, int? mediaBitrate, OriginalMediaKind kind)
     {
-        _mediaReserve = MediaReserve(mediaBitrate);
-        _target = Math.Max(MinimumBytes, _mediaReserve);
+        _kind = kind;
+        _mediaReserve = MediaReserve(mediaBitrate, kind);
+        _target = Math.Max(MinimumFor(kind), _mediaReserve);
         _stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         Reader = _pipe.Reader.AsStream(leaveOpen: true);
         _producer = Task.Run(() => FillAsync(source, _stop.Token));
@@ -42,20 +48,25 @@ internal sealed class OriginalVideoReadAhead : IAsyncDisposable
 
     internal Stream Reader { get; }
 
-    internal static OriginalVideoReadAhead? TryStart(Stream source, long? remainingBytes, CancellationToken token, int? mediaBitrate = null)
-        => remainingBytes >= MinimumBytes && Slots.Wait(0) ? new OriginalVideoReadAhead(source, token, mediaBitrate) : null;
+    internal static OriginalMediaReadAhead? TryStart(Stream source, long? remainingBytes, CancellationToken token, int? mediaBitrate = null, OriginalMediaKind kind = OriginalMediaKind.Video)
+        => remainingBytes >= (kind == OriginalMediaKind.Audio ? 256 * 1024 : MinimumBytes) && Slots.Wait(0)
+            ? new OriginalMediaReadAhead(source, token, mediaBitrate, kind)
+            : null;
+
+    private static int MinimumFor(OriginalMediaKind kind) => kind == OriginalMediaKind.Audio ? AudioMinimumBytes : MinimumBytes;
+    private static int MaximumFor(OriginalMediaKind kind) => kind == OriginalMediaKind.Audio ? AudioMaximumBytes : MaximumBytes;
 
     // Two seconds of the selected file, using its total bitrate in bits per second.
-    internal static int MediaReserve(int? mediaBitrate)
-        => mediaBitrate is > 0 ? Math.Min(MaximumBytes, mediaBitrate.Value / 4) : 0;
+    internal static int MediaReserve(int? mediaBitrate, OriginalMediaKind kind = OriginalMediaKind.Video)
+        => mediaBitrate is > 0 ? Math.Min(MaximumFor(kind), mediaBitrate.Value / 4) : 0;
 
     // Keep the media reserve and add two seconds of observed upload. Without a
     // known bitrate, keep the previous four-second upload-only estimate.
-    internal static int NextTarget(int previous, long delivered, TimeSpan elapsed, int mediaReserve = 0)
+    internal static int NextTarget(int previous, long delivered, TimeSpan elapsed, int mediaReserve = 0, OriginalMediaKind kind = OriginalMediaKind.Video)
     {
         var uploadBytesPerSecond = delivered / elapsed.TotalSeconds;
         var wanted = mediaReserve > 0 ? mediaReserve + 2 * uploadBytesPerSecond : 4 * uploadBytesPerSecond;
-        var desired = Math.Clamp(wanted, MinimumBytes, MaximumBytes);
+        var desired = Math.Clamp(wanted, MinimumFor(kind), MaximumFor(kind));
         return (previous + (int)desired) / 2;
     }
 
@@ -72,7 +83,7 @@ internal sealed class OriginalVideoReadAhead : IAsyncDisposable
         var elapsed = Stopwatch.GetElapsedTime(_sampleStart, now);
         if (elapsed >= TimeSpan.FromSeconds(1))
         {
-            Volatile.Write(ref _target, NextTarget(_target, total - _sampleBytes, elapsed, _mediaReserve));
+            Volatile.Write(ref _target, NextTarget(_target, total - _sampleBytes, elapsed, _mediaReserve, _kind));
             _sampleBytes = total;
             _sampleStart = now;
         }

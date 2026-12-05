@@ -620,9 +620,9 @@ namespace Jellyfin.Plugin.Federation.Services
             await RelayAsync(loopbackUrl, request, response, cancellationToken, internalRelayKey: internalRelayKey).ConfigureAwait(false);
         }
 
-        internal Task<int?> HandleOriginalVideoGatewayAsync(string url, HttpRequest request,
-            HttpResponse response, CancellationToken token, string relayKey, int? mediaBitrate = null)
-            => RelayAsync(url, request, response, token, internalRelayKey: relayKey, originalVideo: true, mediaBitrate: mediaBitrate);
+        internal Task<int?> HandleOriginalMediaGatewayAsync(string url, HttpRequest request,
+            HttpResponse response, CancellationToken token, string relayKey, int? mediaBitrate = null, OriginalMediaKind kind = OriginalMediaKind.Video)
+            => RelayAsync(url, request, response, token, internalRelayKey: relayKey, originalMedia: kind, mediaBitrate: mediaBitrate);
 
         /// <summary>
         /// Shared relay core used by both <see cref="HandleProxyAsync"/> (Proxy mode,
@@ -680,7 +680,7 @@ namespace Jellyfin.Plugin.Federation.Services
             HttpResponse response,
             CancellationToken cancellationToken,
             int? capMbps = null,
-            string? internalRelayKey = null, string? observationServerId = null, bool originalVideo = false, int? mediaBitrate = null)
+            string? internalRelayKey = null, string? observationServerId = null, OriginalMediaKind? originalMedia = null, int? mediaBitrate = null)
         {
             var flex = FlexPrivacy.FindUpstream(url, Plugin.Instance?.Configuration?.RemoteServers);
             var privateFlex = flex != null;
@@ -926,8 +926,8 @@ namespace Jellyfin.Plugin.Federation.Services
 
                         await using var remoteStream = await remoteResp.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
                         var expectedAttemptBytes = remoteResp.Content.Headers.ContentLength;
-                        await using var readAhead = originalVideo
-                            ? OriginalVideoReadAhead.TryStart(remoteStream, expectedAttemptBytes, cancellationToken, mediaBitrate)
+                        await using var readAhead = originalMedia is { } kind
+                            ? OriginalMediaReadAhead.TryStart(remoteStream, expectedAttemptBytes, cancellationToken, mediaBitrate, kind)
                             : null;
                         var input = readAhead?.Reader ?? remoteStream;
                         long attemptBytesRead = 0;

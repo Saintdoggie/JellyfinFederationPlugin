@@ -523,7 +523,7 @@ public class FederationStreamHandlerTests : IDisposable
     [InlineData(768 * 1024)]
     public async Task OriginalVideo_DrainsTheReserveWhileTheSourceIsStalled(int stallAt)
     {
-        var expected = new byte[2 * OriginalVideoReadAhead.MinimumBytes];
+        var expected = new byte[2 * OriginalMediaReadAhead.MinimumBytes];
         new Random(76).NextBytes(expected);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var stalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -541,7 +541,7 @@ public class FederationStreamHandlerTests : IDisposable
         var context = new DefaultHttpContext();
         context.Request.Method = HttpMethods.Get;
         context.Response.Body = downstream;
-        await _handler.HandleOriginalVideoGatewayAsync("http://localhost/Videos/item/stream?Static=true",
+        await _handler.HandleOriginalMediaGatewayAsync("http://localhost/Videos/item/stream?Static=true",
             context.Request, context.Response, timeout.Token, "test");
         Assert.False(timeout.IsCancellationRequested);
         Assert.True(recovered.Task.IsCompletedSuccessfully);
@@ -576,30 +576,30 @@ public class FederationStreamHandlerTests : IDisposable
     [Fact]
     public async Task OriginalVideo_BoundsSpeculativeReadsAndReturnsSlotsOnSeek()
     {
-        var data = new byte[2 * OriginalVideoReadAhead.MinimumBytes];
+        var data = new byte[2 * OriginalMediaReadAhead.MinimumBytes];
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        var active = new System.Collections.Generic.List<OriginalVideoReadAhead>();
+        var active = new System.Collections.Generic.List<OriginalMediaReadAhead>();
         using var source = new MemoryStream(data);
-        Assert.Null(OriginalVideoReadAhead.TryStart(source, 65536, deadline.Token));
+        Assert.Null(OriginalMediaReadAhead.TryStart(source, 65536, deadline.Token));
         try
         {
             for (var i = 0; i < 4; i++)
             {
-                var play = OriginalVideoReadAhead.TryStart(i == 0 ? source : new MemoryStream(data), data.Length, deadline.Token);
-                active.Add(Assert.IsType<OriginalVideoReadAhead>(play));
+                var play = OriginalMediaReadAhead.TryStart(i == 0 ? source : new MemoryStream(data), data.Length, deadline.Token);
+                active.Add(Assert.IsType<OriginalMediaReadAhead>(play));
             }
-            Assert.Null(OriginalVideoReadAhead.TryStart(source, data.Length, deadline.Token));
+            Assert.Null(OriginalMediaReadAhead.TryStart(source, data.Length, deadline.Token));
             // Reading from the reserve without completing any HTTP writes must
             // not release further source reads.
-            var first = new byte[OriginalVideoReadAhead.MinimumBytes];
+            var first = new byte[OriginalMediaReadAhead.MinimumBytes];
             await active[0].Reader.ReadExactlyAsync(first, deadline.Token);
-            Assert.Equal(OriginalVideoReadAhead.MinimumBytes, source.Position);
+            Assert.Equal(OriginalMediaReadAhead.MinimumBytes, source.Position);
         }
         finally
         {
             foreach (var play in active) await play.DisposeAsync();
         }
-        await using var reopened = OriginalVideoReadAhead.TryStart(source, data.Length, deadline.Token);
+        await using var reopened = OriginalMediaReadAhead.TryStart(source, data.Length, deadline.Token);
         Assert.NotNull(reopened);
     }
 
@@ -608,7 +608,7 @@ public class FederationStreamHandlerTests : IDisposable
     {
         const int offset = 311;
         const int cut = 123456;
-        var expected = new byte[2 * OriginalVideoReadAhead.MinimumBytes];
+        var expected = new byte[2 * OriginalMediaReadAhead.MinimumBytes];
         new Random(36).NextBytes(expected);
         var calls = 0;
         var upper = offset + expected.Length - 1;
@@ -627,7 +627,7 @@ public class FederationStreamHandlerTests : IDisposable
         var (request, response, body) = MakeContext($"bytes={offset}-{upper}");
         request.Method = HttpMethods.Get;
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        await _handler.HandleOriginalVideoGatewayAsync("http://localhost/Videos/item/stream?Static=true",
+        await _handler.HandleOriginalMediaGatewayAsync("http://localhost/Videos/item/stream?Static=true",
             request, response, deadline.Token, "test");
         Assert.Equal(2, calls);
         Assert.Equal(expected, body.ToArray());
@@ -640,22 +640,42 @@ public class FederationStreamHandlerTests : IDisposable
     [InlineData(null, 0)]
     public void OriginalVideo_StartsWithSelectedFileThenAdaptsToUpload(int? bitrate, int expectedReserve)
     {
-        var reserve = OriginalVideoReadAhead.MediaReserve(bitrate);
+        var reserve = OriginalMediaReadAhead.MediaReserve(bitrate);
         Assert.Equal(expectedReserve, reserve);
-        var start = Math.Max(OriginalVideoReadAhead.MinimumBytes, reserve);
-        var fast = OriginalVideoReadAhead.NextTarget(start, 20_000_000, TimeSpan.FromSeconds(1), reserve);
-        var slow = OriginalVideoReadAhead.NextTarget(fast, 250_000, TimeSpan.FromSeconds(1), reserve);
+        var start = Math.Max(OriginalMediaReadAhead.MinimumBytes, reserve);
+        var fast = OriginalMediaReadAhead.NextTarget(start, 20_000_000, TimeSpan.FromSeconds(1), reserve);
+        var slow = OriginalMediaReadAhead.NextTarget(fast, 250_000, TimeSpan.FromSeconds(1), reserve);
         Assert.InRange(slow, start, fast - 1);
-        Assert.True(fast <= OriginalVideoReadAhead.MaximumBytes);
+        Assert.True(fast <= OriginalMediaReadAhead.MaximumBytes);
+    }
+
+    [Fact]
+    public async Task OriginalAudio_UsesSmallReserveAndSkipsProbeRequests()
+    {
+        const int bitrate = 320_000;
+        var data = new byte[768 * 1024];
+        using var source = new MemoryStream(data);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        const OriginalMediaKind kind = OriginalMediaKind.Audio;
+        Assert.Null(OriginalMediaReadAhead.TryStart(source, 32 * 1024, deadline.Token, bitrate, kind));
+        await using var play = OriginalMediaReadAhead.TryStart(source, data.Length, deadline.Token, bitrate, kind);
+        Assert.NotNull(play);
+        var reserve = OriginalMediaReadAhead.MediaReserve(bitrate, kind);
+        Assert.Equal(80_000, reserve);
+        await play.Reader.ReadExactlyAsync(new byte[reserve], deadline.Token);
+        Assert.Equal(reserve, source.Position);
+        Assert.Equal(2 * 1024 * 1024, OriginalMediaReadAhead.NextTarget(2 * 1024 * 1024,
+            125_000_000, TimeSpan.FromSeconds(1), reserve, kind));
+        Assert.Equal(64 * 1024, OriginalMediaReadAhead.NextTarget(64 * 1024, 0, TimeSpan.FromSeconds(1), 0, kind));
     }
 
     [Fact]
     public void OriginalVideo_SizesReserveFromCompletedUploadRateWithinLimits()
     {
-        const int mib = OriginalVideoReadAhead.MinimumBytes;
-        Assert.Equal(5 * mib, OriginalVideoReadAhead.NextTarget(2 * mib, 4 * mib, TimeSpan.FromSeconds(2)));
-        Assert.Equal(3 * mib, OriginalVideoReadAhead.NextTarget(5 * mib, 32_000, TimeSpan.FromSeconds(2)));
-        Assert.Equal(64 * mib, OriginalVideoReadAhead.NextTarget(64 * mib, 125_000_000, TimeSpan.FromSeconds(1)));
+        const int mib = OriginalMediaReadAhead.MinimumBytes;
+        Assert.Equal(5 * mib, OriginalMediaReadAhead.NextTarget(2 * mib, 4 * mib, TimeSpan.FromSeconds(2)));
+        Assert.Equal(3 * mib, OriginalMediaReadAhead.NextTarget(5 * mib, 32_000, TimeSpan.FromSeconds(2)));
+        Assert.Equal(64 * mib, OriginalMediaReadAhead.NextTarget(64 * mib, 125_000_000, TimeSpan.FromSeconds(1)));
     }
 
     [Fact]

@@ -4086,8 +4086,9 @@ namespace Jellyfin.Plugin.Federation.Api
             var loopbackUrl = FederationLibraryManager.BuildDirectGatewayLoopbackUrl(localUrl, itemGuid, audio, appliedCap, maxHeight, mediaSourceId);
 
             await RelayWithDataLimitAsync(limited, cancellationToken, ct =>
-                !audio && !download && appliedCap is not > 0
-                    ? _streamHandler.HandleOriginalVideoGatewayAsync(loopbackUrl, Request, Response, ct, internalRelayKey, OriginalFileBitrate(itemGuid, mediaSourceId))
+                !download && appliedCap is not > 0
+                    ? _streamHandler.HandleOriginalMediaGatewayAsync(loopbackUrl, Request, Response, ct, internalRelayKey,
+                        OriginalFileBitrate(itemGuid, mediaSourceId), audio ? OriginalMediaKind.Audio : OriginalMediaKind.Video)
                     : _streamHandler.HandleDirectGatewayAsync(loopbackUrl, Request, Response, ct, internalRelayKey)).ConfigureAwait(false);
             return new EmptyResult();
         }

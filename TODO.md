@@ -2,6 +2,10 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 0.0.238 original audio
+
+- [x] Extend adaptive read-ahead to original audio with smaller memory bounds and preserve byte-range seeks.
+
 ## 0.0.237 bitrate-aware read-ahead
 
 - [x] Size the initial reserve from the selected file and adjust it using observed upload. Check original-file delivery at a 120 Mbps video encoder target.

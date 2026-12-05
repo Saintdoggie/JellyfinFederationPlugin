@@ -64,6 +64,17 @@ def smoke():
         size = '3840x2160' if high_bitrate else '320x180'
         qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'testsrc2=size={size}:rate=24', '-f', 'lavfi', '-i',
             'sine=frequency=440:sample_rate=48000', '-t', '8' if high_bitrate else '4', *video_args, *audio_args, '-y', movie])
+        audio_check = os.environ.get('FEDERATION_QA_ORIGINAL_AUDIO') == '1'
+        music_mount = []
+        if audio_check:
+            music = work / 'music'
+            album = music / 'QA Artist' / 'QA Album'
+            album.mkdir(parents=True)
+            track = album / '01 - Original tone.mp3'
+            qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
+                    '-t', '24', '-c:a', 'libmp3lame', '-b:a', '320k', '-metadata', 'title=Original tone',
+                    '-metadata', 'artist=QA Artist', '-metadata', 'album=QA Album', '-y', track])
+            music_mount = ['-v', f'{music}:/music:ro']
         payload = movie.read_bytes()
         qa.run(['podman', 'network', 'create', network])
         servers = []
@@ -75,7 +86,7 @@ def smoke():
             shutil.copy(OLD_SOURCE if (number == 0 and OLD_SOURCE) else qa.REPO / 'bin/Release/net10.0/Jellyfin.Plugin.Federation.dll', plugin)
             created.append(name)
             qa.run(['podman', 'run', '-d', '--name', name, '--network', network, '--security-opt', 'label=disable', '-e', 'FEDERATION_PLAYERS_REACH_PRIVATE=' + ('0' if high_bitrate and number == 1 else '1'),
-                '-p', '127.0.0.1::8096', '-v', f'{config}:/config', '-v', f'{media}:/media:ro', qa.JELLYFIN_IMAGE])
+                '-p', '127.0.0.1::8096', '-v', f'{config}:/config', '-v', f'{media}:/media:ro', *music_mount, qa.JELLYFIN_IMAGE])
             base = 'http://' + qa.run(['podman', 'port', name, '8096/tcp'])
             qa.wait_for(lambda: qa.request(base, '/Startup/User'), 'Jellyfin did not start')
             qa.request(base, '/Startup/Configuration', data={'UICulture':'en-US','MetadataCountryCode':'US','PreferredMetadataLanguage':'en'}, expected=204)
@@ -99,6 +110,19 @@ def smoke():
         base, admin, viewer, viewer_id, config = receiver
         qa.request(source_base, '/Library/VirtualFolders?name=QA%20Native&collectionType=movies&refreshLibrary=true', source_admin,
             {'LibraryOptions':{'PathInfos':[{'Path':'/media'}],'EnableRealtimeMonitor':False,'EnableInternetProviders':False}}, expected=204)
+        if audio_check:
+            qa.wait_for(lambda: qa.request(source_base, '/Items?Recursive=true&IncludeItemTypes=Movie', source_admin)['Items'],
+                'Source did not scan movie before adding music library')
+            qa.request(source_base, '/Library/VirtualFolders?name=QA%20Audio&collectionType=music&refreshLibrary=true', source_admin,
+                {'LibraryOptions':{'PathInfos':[{'Path':'/music'}],'EnableRealtimeMonitor':False,'EnableInternetProviders':False}}, expected=204)
+            def scanned_tracks():
+                tracks = qa.request(source_base, '/Items?Recursive=true&IncludeItemTypes=Audio', source_admin)['Items']
+                if not tracks:
+                    # A scan already running for the movie library may have taken
+                    # its directory snapshot before the music library was added.
+                    qa.request(source_base, '/Library/Refresh', source_admin, {}, expected=204)
+                return tracks
+            qa.wait_for(scanned_tracks, 'Source did not scan audio track')
         def movies(url, headers):
             return qa.request(url, '/Items?Recursive=true&IncludeItemTypes=Movie&Fields=MediaSources,MediaStreams', headers)['Items']
         native = qa.wait_for(lambda: movies(source_base, source_admin), 'Source did not scan media')[0]
@@ -116,6 +140,11 @@ def smoke():
         library_id = next(l['ItemId'] for l in libraries if l['Name']=='QA Native')
         settings['LibraryMappings'] = [{'LocalLibraryName':'QA Federated','MediaType':'Movie','Enabled':True,'AutoProvision':True,
             'RemoteLibrarySources':[{'ServerId':friend,'RemoteLibraryId':library_id}]}]
+        if audio_check:
+            music_id = next(lib['ItemId'] for lib in libraries if lib['Name'] == 'QA Audio')
+            settings['LibraryMappings'].append({'LocalLibraryName':'Federated audio', 'MediaType':'Audio', 'Enabled':True,
+                'AutoProvision':True, 'RemoteLibrarySources':[{'ServerId':friend,'RemoteLibraryId':music_id}]})
+            settings['RemoteServers'][0]['StreamingMode'] = 'Direct'
         settings['RemoteServers'][0]['WanCapMode'] = 'Off'
         qa.request(base, '/Plugins/Federation/Configuration', admin, settings)
         qa.request(base, '/Plugins/Federation/ProvisionLibraries', admin, {})
@@ -123,6 +152,24 @@ def smoke():
             qa.request(base, '/Plugins/Federation/Refresh', admin, {})
             return movies(base, admin)
         imported = qa.wait_for(refreshed, 'Friend catalog did not import')[0]; item_id = imported['Id']
+        if audio_check:
+            stage = 'original audio delivery and seek'
+            def songs():
+                refreshed()
+                return qa.request(base, '/Items?Recursive=true&IncludeItemTypes=Audio', viewer)['Items']
+            song_id = qa.wait_for(songs, 'Audio did not import')[0]['Id']
+            info = qa.request(base, f'/Items/{song_id}/PlaybackInfo?userId={viewer_id}', viewer)
+            path = urllib.parse.urlsplit(info['MediaSources'][0]['Path'])
+            qa.check('/Plugins/Federation/DirectStream/' in path.path and
+                     urllib.parse.parse_qs(path.query).get('audio') == ['true'], 'Missing original audio gateway')
+            route = path.path + '?' + path.query
+            expected = track.read_bytes()
+            status, _, full = no_redirect(source_base, route, {})
+            qa.check(status == 200 and full == expected, 'Original audio bytes differ')
+            status, _, part = no_redirect(source_base, route, {'Range':'bytes=310000-650000'})
+            qa.check(status == 206 and part == expected[310000:650001], 'Audio seek returned wrong bytes')
+            print('AUDIO PASS: ordinary viewer received complete original MP3 and exact seek bytes', flush=True)
+            return
         if high_bitrate:
             stage = '4K private-peer native transport'
             profile = {'MaxStreamingBitrate': 180000000,

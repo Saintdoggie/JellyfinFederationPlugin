@@ -5,6 +5,10 @@ the rules), then this file (what is going on now), then `TODO.md` (every open it
 newest release first). Keep this file current: update "State right now" whenever a
 release goes out or a piece of work stops half way.
 
+## 0.0.238 original audio playback
+
+Original audio through the owner gateway now uses a 64 KiB–2 MiB reserve. Audio responses below 256 KiB follow the existing lightweight relay. Audio and video share four read-ahead slots. Run the two-server music check with FEDERATION_QA_ORIGINAL_AUDIO=1.
+
 ## 0.0.237 bitrate-aware server read-ahead
 
 On original video the owner starts with two seconds of the selected file’s bitrate, then adds two seconds of observed upload within the per-request 1–64 MiB bounds. The high-bitrate fixture now uses a 120 Mbps video encoder target.
