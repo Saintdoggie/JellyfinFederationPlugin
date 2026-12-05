@@ -62,6 +62,27 @@ public class DevicePlayFitTests
     };
 
     [Fact]
+    public void TrueHdCopyWithCompatibleDolbyDigitalTrackRanksAsDirectPlay()
+    {
+        var streams = TrueHdBesideAc3();
+        Assert.Equal(PlayFit.Direct, DevicePlayFit.Evaluate(TvWithoutTrueHd(), "mkv", streams, "eng").Fit);
+        Assert.Equal(2, DevicePlayFit.PlayableAudioIndex(TvWithoutTrueHd(), streams, "eng", "mkv"));
+        Assert.Equal("truehd", streams[1].Codec);
+    }
+
+    [Fact]
+    public void AudioFallbackMustFitTheActualContainerAndVideo()
+    {
+        var profile = TvWithoutTrueHd();
+        profile.DirectPlayProfiles![0].Container = "mp4";
+        Assert.Null(DevicePlayFit.PlayableAudioIndex(profile, TrueHdBesideAc3(), "eng", "mkv"));
+        Assert.Equal(PlayFit.AudioOnly, DevicePlayFit.Evaluate(profile, "mkv", TrueHdBesideAc3(), "eng").Fit);
+        profile.DirectPlayProfiles[0].Container = "mkv";
+        profile.DirectPlayProfiles[0].VideoCodec = "h264";
+        Assert.Null(DevicePlayFit.PlayableAlternativeTo(profile, TrueHdBesideAc3(), 1, "mkv"));
+    }
+
+    [Fact]
     public void A_remembered_or_default_track_the_device_cannot_play_is_replaced_by_one_it_can()
     {
         // Godzilla vs. Kong: Jellyfin offers track 1 (TrueHD 7.1) because it was used last time.

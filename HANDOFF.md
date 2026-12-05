@@ -5,6 +5,10 @@ the rules), then this file (what is going on now), then `TODO.md` (every open it
 newest release first). Keep this file current: update "State right now" whenever a
 release goes out or a piece of work stops half way.
 
+## 0.0.239 compatible audio copy ranking
+
+Rank a file with a compatible same-language audio track as directly playable. Both original tracks remain available, and the fallback must fit the file container and video profile. The two-server TrueHD/AC3 fixture uses Moonfin Android TV request profiles with and without TrueHD. Run it with FEDERATION_QA_TRUEHD_FALLBACK=1. Real HDMI passthrough still needs a physical player.
+
 ## 0.0.238 original audio playback
 
 Original audio through the owner gateway now uses a 64 KiB–2 MiB reserve. Audio responses below 256 KiB follow the existing lightweight relay. Audio and video share four read-ahead slots. Run the two-server music check with FEDERATION_QA_ORIGINAL_AUDIO=1.

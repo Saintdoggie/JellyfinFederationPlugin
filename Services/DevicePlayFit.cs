@@ -72,6 +72,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 return new DevicePlayFitResult(PlayFit.Convert, hasLanguage, $"the device does not play {Name(video.Codec)} video like this");
             }
 
+            if (audio != null && PlayableSameLanguage(profile!, streams!, audioStreams, playProfiles, audio, container) is int alternative)
+            {
+                audio = audioStreams.First(track => track.Index == alternative);
+            }
+
             var whole = playProfiles.Any(p =>
                 ContainerMatches(p.Container, container)
                 && Lists(p.VideoCodec, video.Codec)
@@ -149,7 +154,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <param name="profile">What the player said it plays.</param>
         /// <param name="streams">The copy's streams.</param>
         /// <param name="preferredLanguage">The viewer's sound language.</param>
-        internal static int? PlayableAudioIndex(DeviceProfile? profile, IReadOnlyList<MediaStream>? streams, string? preferredLanguage)
+        internal static int? PlayableAudioIndex(DeviceProfile? profile, IReadOnlyList<MediaStream>? streams, string? preferredLanguage, string? container = null)
         {
             var audioStreams = streams?.Where(s => s.Type == MediaStreamType.Audio).ToList() ?? new List<MediaStream>();
             var playProfiles = profile?.DirectPlayProfiles?.Where(p => p != null && p.Type == DlnaProfileType.Video).ToList();
@@ -160,7 +165,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
             var language = string.IsNullOrWhiteSpace(preferredLanguage) ? DefaultLanguage : preferredLanguage!;
             var usual = PickAudio(audioStreams, language).Stream;
-            return usual == null ? null : PlayableSameLanguage(profile!, streams!, audioStreams, playProfiles, usual);
+            return usual == null ? null : PlayableSameLanguage(profile!, streams!, audioStreams, playProfiles, usual, container);
         }
 
         /// <summary>
@@ -175,7 +180,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <param name="profile">What the player said it plays.</param>
         /// <param name="streams">The copy's streams.</param>
         /// <param name="currentIndex">The default sound track Jellyfin chose.</param>
-        internal static int? PlayableAlternativeTo(DeviceProfile? profile, IReadOnlyList<MediaStream>? streams, int? currentIndex)
+        internal static int? PlayableAlternativeTo(DeviceProfile? profile, IReadOnlyList<MediaStream>? streams, int? currentIndex, string? container = null)
         {
             var audioStreams = streams?.Where(s => s.Type == MediaStreamType.Audio).ToList() ?? new List<MediaStream>();
             var playProfiles = profile?.DirectPlayProfiles?.Where(p => p != null && p.Type == DlnaProfileType.Video).ToList();
@@ -185,23 +190,25 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var current = audioStreams.FirstOrDefault(s => s.Index == currentIndex.Value);
-            return current == null ? null : PlayableSameLanguage(profile!, streams!, audioStreams, playProfiles, current);
+            return current == null ? null : PlayableSameLanguage(profile!, streams!, audioStreams, playProfiles, current, container);
         }
 
         // The best track in the same language as "usual" that this device plays,
         // or null when "usual" plays itself (or nothing else does). Commentary
         // tracks are never chosen; more channels first, then the file's order.
-        private static int? PlayableSameLanguage(DeviceProfile profile, IReadOnlyList<MediaStream> streams, List<MediaStream> audioStreams, List<DirectPlayProfile> playProfiles, MediaStream usual)
+        private static int? PlayableSameLanguage(DeviceProfile profile, IReadOnlyList<MediaStream> streams, List<MediaStream> audioStreams, List<DirectPlayProfile> playProfiles, MediaStream usual, string? container)
         {
             var video = streams.FirstOrDefault(s => s.Type == MediaStreamType.Video);
             bool Plays(MediaStream track)
                 => !string.IsNullOrWhiteSpace(track.Codec)
                     && playProfiles.Any(p => !string.IsNullOrWhiteSpace(p.AudioCodec)
+                        && ContainerMatches(p.Container, container)
                         && (video == null || Lists(p.VideoCodec, video.Codec))
                         && Lists(p.AudioCodec, track.Codec))
                     && AudioConditionsPass(profile, track);
 
-            if (string.IsNullOrWhiteSpace(usual.Codec) || Plays(usual))
+            if (string.IsNullOrWhiteSpace(usual.Codec) || Plays(usual)
+                || (video != null && !VideoConditionsPass(profile, video)))
             {
                 return null;
             }
@@ -229,9 +236,9 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <param name="profile">What the player said it plays.</param>
         /// <param name="streams">The copy's streams.</param>
         /// <param name="preferredLanguage">The viewer's sound language.</param>
-        internal static IReadOnlyList<MediaStream> WithPlayableAudioFirst(DeviceProfile? profile, IReadOnlyList<MediaStream> streams, string? preferredLanguage)
+        internal static IReadOnlyList<MediaStream> WithPlayableAudioFirst(DeviceProfile? profile, IReadOnlyList<MediaStream> streams, string? preferredLanguage, string? container = null)
         {
-            var index = PlayableAudioIndex(profile, streams, preferredLanguage);
+            var index = PlayableAudioIndex(profile, streams, preferredLanguage, container);
             if (index == null)
             {
                 return streams;

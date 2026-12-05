@@ -46,7 +46,8 @@ def smoke():
             '--entrypoint', '/usr/lib/jellyfin-ffmpeg/ffmpeg', qa.JELLYFIN_IMAGE]
         # Optional native-codec fixture: generated HEVC Main10 HDR signalling
         # and TrueHD or DTS audio; does not require third-party movie files.
-        native_audio = os.environ.get('FEDERATION_QA_NATIVE_AUDIO', 'aac')
+        truehd_fallback = os.environ.get('FEDERATION_QA_TRUEHD_FALLBACK') == '1'
+        native_audio = 'truehd' if truehd_fallback else os.environ.get('FEDERATION_QA_NATIVE_AUDIO', 'aac')
         high_bitrate = os.environ.get('FEDERATION_QA_4K_TRANSPORT') == '1'
         if native_audio not in ('aac', 'truehd', 'dts'):
             raise ValueError('FEDERATION_QA_NATIVE_AUDIO must be aac, truehd or dts')
@@ -55,6 +56,11 @@ def smoke():
             '-c:v', 'libx265', '-pix_fmt', 'yuv420p10le', '-x265-params', 'pools=1:frame-threads=1:log-level=error',
             '-color_primaries', 'bt2020', '-color_trc', 'smpte2084', '-colorspace', 'bt2020nc']
         audio_args = ['-c:a', 'dca' if native_audio == 'dts' else native_audio, '-strict', '-2']
+        if truehd_fallback:
+            audio_args = ['-map', '0:v:0', '-map', '1:a:0', '-map', '1:a:0',
+                '-c:a:0', 'truehd', '-c:a:1', 'ac3', '-strict', '-2',
+                '-metadata:s:a:0', 'language=eng', '-metadata:s:a:1', 'language=eng',
+                '-disposition:a:0', 'default', '-disposition:a:1', '0']
         if high_bitrate:
             # Constant high bitrate makes the test a substantial transfer rather
             # than a tiny sample which can be satisfied by socket buffers.
@@ -152,6 +158,39 @@ def smoke():
             qa.request(base, '/Plugins/Federation/Refresh', admin, {})
             return movies(base, admin)
         imported = qa.wait_for(refreshed, 'Friend catalog did not import')[0]; item_id = imported['Id']
+        if truehd_fallback:
+            stage = 'Moonfin TrueHD capability change'
+            qa.request(source_base, f'/Plugins/Federation/Friends/{source_friend}/RemoteTranscode',
+                source_admin, {'Allow':False})
+            login_header = {'Authorization':'MediaBrowser Client="Moonfin for Android TV", Device="Sandbox Fire TV", DeviceId="qa-fire-tv", Version="1"'}
+            login = qa.request(base, '/Users/AuthenticateByName', login_header, {'Username':'qa-viewer','Pw':''})
+            app = {'Authorization': login_header['Authorization'] + ', Token="' + login['AccessToken'] + '"'}
+            for mode in ('Direct', 'Proxy'):
+                current = qa.request(base, '/Plugins/Federation/Configuration', admin)
+                current['RemoteServers'][0]['StreamingMode'] = mode
+                qa.request(base, '/Plugins/Federation/Configuration', admin, current)
+                refreshed()
+                for supports_hd in (True, False):
+                    profile = {'MaxStreamingBitrate':120000000,
+                        'DirectPlayProfiles':[{'Type':'Video','Container':'mkv','VideoCodec':native_video,
+                            'AudioCodec':'truehd,ac3' if supports_hd else 'ac3'}],
+                        'TranscodingProfiles':[{'Type':'Video','Container':'ts','Protocol':'hls','VideoCodec':'h264','AudioCodec':'aac','Context':'Streaming'}]}
+                    info = qa.request(base, f'/Items/{item_id}/PlaybackInfo?userId={viewer_id}', app,
+                        {'UserId':viewer_id,'DeviceProfile':profile,'EnableDirectPlay':True,'EnableDirectStream':True,'EnableTranscoding':True})
+                    src = info['MediaSources'][0]
+                    tracks = [s for s in src['MediaStreams'] if s['Type']=='Audio']
+                    selected = next((s['Codec'] for s in tracks if s['Index']==src.get('DefaultAudioStreamIndex')), None)
+                    qa.check(src.get('SupportsDirectPlay') and not src.get('TranscodingUrl'), f'{mode}: original playback denied')
+                    qa.check(selected == ('truehd' if supports_hd else 'ac3'), f'{mode}: selected {selected} hd={supports_hd}')
+                    qa.check({t['Codec'] for t in tracks} == {'truehd','ac3'}, 'Original tracks changed')
+                    if mode == 'Direct':
+                        direct = urllib.parse.urlsplit(src['Path'])
+                        status, _, data = no_redirect(source_base, direct.path + '?' + direct.query, {'Range':'bytes=100-16383'})
+                    else:
+                        status, _, data = no_redirect(base, f'/Videos/{item_id}/stream?Static=true&MediaSourceId={src["Id"]}', {**app,'Range':'bytes=100-16383'})
+                    qa.check(status==206 and data==payload[100:16384], f'{mode}: wrong original bytes')
+            print('TRUEHD PASS: Fire TV profile switches between TrueHD and AC3 without converting or modifying either track', flush=True)
+            return
         if audio_check:
             stage = 'original audio delivery and seek'
             def songs():

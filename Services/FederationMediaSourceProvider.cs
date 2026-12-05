@@ -613,7 +613,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         MediaStreams = DevicePlayFit.WithPlayableAudioFirst(
                             FederationPlaybackProfileFilter.Get(_httpContextAccessor.HttpContext),
                             advertised.MediaStreams ?? new List<MediaStream>(),
-                            authorization?.User?.AudioLanguagePreference).ToList(),
+                            authorization?.User?.AudioLanguagePreference, advertised.Container).ToList(),
                         // Native apps that can fetch the original directly avoid a
                         // conversion; browser and known Android raw-HTTP paths keep
                         // the container-aware Direct Stream/transcode route.
@@ -875,7 +875,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             MediaStreams = DevicePlayFit.WithPlayableAudioFirst(
                                 FederationPlaybackProfileFilter.Get(context),
                                 advertised.MediaStreams ?? new List<MediaStream>(),
-                                authorization?.User?.AudioLanguagePreference).ToList(),
+                                authorization?.User?.AudioLanguagePreference, advertised.Container).ToList(),
                             SupportsDirectPlay = NativeClientCapabilities.SupportsRawHttpDirectPlay(context.Request, nativeIdentity.Client, nativeIdentity.Device)
                                 && (!direct || PlayerReach.PlayerCanOpen(sourcePath, context.Connection.RemoteIpAddress)),
                             SupportsDirectStream = true,

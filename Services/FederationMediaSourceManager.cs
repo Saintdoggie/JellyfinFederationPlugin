@@ -76,7 +76,7 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 foreach (var source in sources)
                 {
-                    var better = DevicePlayFit.PlayableAlternativeTo(profile, source?.MediaStreams, source?.DefaultAudioStreamIndex);
+                    var better = DevicePlayFit.PlayableAlternativeTo(profile, source?.MediaStreams, source?.DefaultAudioStreamIndex, source?.Container);
                     if (better != null)
                     {
                         source.DefaultAudioStreamIndex = better;

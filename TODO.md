@@ -2,6 +2,11 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 0.0.239 compatible audio
+
+- [x] Match copy ranking to the compatible audio default and check the actual container.
+- [ ] Verify physical TrueHD passthrough on an affected Fire TV.
+
 ## 0.0.238 original audio
 
 - [x] Extend adaptive read-ahead to original audio with smaller memory bounds and preserve byte-range seeks.
