@@ -24,7 +24,8 @@ namespace Jellyfin.Plugin.Federation.Services
 
             if (string.IsNullOrWhiteSpace(client)
                 || request?.Headers.Origin.Count > 0
-                || request?.Headers.UserAgent.ToString().StartsWith("Mozilla/", StringComparison.Ordinal) == true)
+                || (request?.Headers.UserAgent.ToString().StartsWith("Mozilla/", StringComparison.Ordinal) == true
+                    && !IsMoonfinNativeAgent(request, client)))
             {
                 return false;
             }
@@ -42,6 +43,19 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             return true;
+        }
+
+        // Moonfin uses this compatibility agent for native API traffic, including
+        // TV playback. Match both its declared native client and its exact agent
+        // form; browser requests with an Origin still take the browser path.
+        internal static bool IsMoonfinNativeAgent(HttpRequest? request, string? client)
+        {
+            var app = client?.Trim() ?? string.Empty;
+            return app.StartsWith("Moonfin", StringComparison.OrdinalIgnoreCase)
+                && SupportsServerStaticFallback(app)
+                && request?.Headers.Origin.Count == 0
+                && System.Text.RegularExpressions.Regex.IsMatch(request.Headers.UserAgent.ToString(),
+                    @"^Mozilla/5\.0 \(compatible; Moonfin/[A-Za-z0-9.\-+_]{1,32}\)$");
         }
 
         /// <summary>

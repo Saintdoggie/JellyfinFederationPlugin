@@ -164,7 +164,8 @@ def smoke():
                 source_admin, {'Allow':False})
             login_header = {'Authorization':'MediaBrowser Client="Moonfin for Android TV", Device="Sandbox Fire TV", DeviceId="qa-fire-tv", Version="1"'}
             login = qa.request(base, '/Users/AuthenticateByName', login_header, {'Username':'qa-viewer','Pw':''})
-            app = {'Authorization': login_header['Authorization'] + ', Token="' + login['AccessToken'] + '"'}
+            app = {'Authorization': login_header['Authorization'] + ', Token="' + login['AccessToken'] + '"',
+                'User-Agent':'Mozilla/5.0 (compatible; Moonfin/3.1.1)'}
             for mode in ('Direct', 'Proxy'):
                 current = qa.request(base, '/Plugins/Federation/Configuration', admin)
                 current['RemoteServers'][0]['StreamingMode'] = mode

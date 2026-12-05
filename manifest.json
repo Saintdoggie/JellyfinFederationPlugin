@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "0.0.240.0",
+        "changelog": "0.0.240: Fix native Moonfin playback negotiation when the app uses its Mozilla-compatible user agent. Original TrueHD and video can remain Direct Play when supported by the client.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-05T20:54:00Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/0.0.240/Jellyfin.Federation.zip",
+        "checksum": "6bb88dc350f39bc718855eb4726fa77f"
+      },
+      {
         "version": "0.0.239.0",
         "changelog": "0.0.239: Rank an original movie as directly playable when it has compatible same-language audio alongside TrueHD or another unsupported default track.",
         "targetAbi": "12.0.0.0",

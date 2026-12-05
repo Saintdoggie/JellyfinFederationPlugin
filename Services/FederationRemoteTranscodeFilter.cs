@@ -1017,7 +1017,8 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         internal static bool IsBrowser(HttpRequest request)
             => request.Headers.Origin.Count > 0
-                || request.Headers.UserAgent.ToString().StartsWith("Mozilla/", StringComparison.Ordinal);
+                || (request.Headers.UserAgent.ToString().StartsWith("Mozilla/", StringComparison.Ordinal)
+                    && !NativeClientCapabilities.IsMoonfinNativeAgent(request, NativeClientCapabilities.Identify(request, null).Client));
 
         /// <summary>
         /// The source a request addresses: the item's own id is the primary source

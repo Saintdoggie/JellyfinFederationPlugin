@@ -65,6 +65,23 @@ public class NativeClientCapabilitiesTests
     }
 
     [Theory]
+    [InlineData("Moonfin for Android TV", false, true)]
+    [InlineData("Moonfin for Android", false, true)]
+    [InlineData("Moonfin for tvOS", false, true)]
+    [InlineData("Moonfin for Web", false, false)]
+    [InlineData("Moonfin for Android TV", true, false)]
+    [InlineData("Jellyfin Web", false, false)]
+    public void MoonfinCompatibilityUserAgentUsesNativePlayback(string client, bool origin, bool expected)
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Headers.UserAgent = "Mozilla/5.0 (compatible; Moonfin/3.1.1)";
+        context.Request.Headers["X-Emby-Client"] = client;
+        if (origin) context.Request.Headers.Origin = "https://media.example.com";
+        Assert.Equal(expected, NativeClientCapabilities.SupportsRawHttpDirectPlay(context.Request, client, "Fire TV"));
+        Assert.Equal(!expected, FederationRemoteTranscodeFilter.IsBrowser(context.Request));
+    }
+
+    [Theory]
     [InlineData("Jellyfin Desktop")]
     [InlineData("Jellyfin Media Player")]
     public void TheDesktopApp_GetsOriginalsDirectly_ThoughItSendsABrowsersHeaders(string client)

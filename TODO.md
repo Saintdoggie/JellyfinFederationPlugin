@@ -2,6 +2,11 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 0.0.240 Moonfin client identity
+
+- [x] Recognize Moonfin native compatibility user agent during playback negotiation.
+- [ ] Verify the updated release on the affected Fire Cube.
+
 ## 0.0.239 compatible audio
 
 - [x] Match copy ranking to the compatible audio default and check the actual container.
