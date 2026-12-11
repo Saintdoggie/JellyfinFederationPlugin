@@ -65,7 +65,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             if (item.ProviderIds == null || item.ProviderIds.Count == 0)
             {
-                return null;
+                return FindEntryByTitle(cache, config, item);
             }
 
             var kind = item.GetBaseItemKind().ToString();
@@ -91,7 +91,104 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
             }
 
+            return FindEntryByTitle(cache, config, item);
+        }
+
+        /// <summary>
+        /// Fallback for a copy the sync could never merge on provider ids: a friend
+        /// catalogues a raw MakeMKV name ("Bumblebee_t00", year taken from the scrape
+        /// date) which carries no provider id, so it stays a separate item and the
+        /// own card never listed that copy. Normalised title plus runtime identifies
+        /// the same film without trusting that year: two different films would have to
+        /// share both the title and a runtime within ~2% (a remake does not - Alien
+        /// 117 min vs Alien3 114 min, Godzilla 123 vs 139, RoboCop 102 vs 117).
+        /// </summary>
+        private static FederatedCacheEntry? FindEntryByTitle(FederationItemCache cache, PluginConfiguration config, MediaBrowser.Controller.Entities.BaseItem item)
+        {
+            if (item is not MediaBrowser.Controller.Entities.Video
+                || string.IsNullOrWhiteSpace(item.Name)
+                || item.RunTimeTicks is not > 0)
+            {
+                return null;
+            }
+
+            var kind = item.GetBaseItemKind().ToString();
+            var wantedTitle = NormaliseTitle(item.Name);
+            if (wantedTitle.Length == 0)
+            {
+                return null;
+            }
+
+            var wantedRuntime = item.RunTimeTicks.Value;
+            var tolerance = Math.Max(TimeSpan.TicksPerMinute * 2, (long)(wantedRuntime * 0.02));
+
+            foreach (var mapping in config.LibraryMappings ?? new List<LibraryMapping>())
+            {
+                if (!mapping.Enabled || string.IsNullOrEmpty(mapping.LocalLibraryName))
+                {
+                    continue;
+                }
+
+                foreach (var entry in cache.GetEntriesForMapping(mapping.LocalLibraryName))
+                {
+                    if (!string.Equals(entry.ItemType, kind, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (!string.Equals(NormaliseTitle(entry.Metadata?.Name), wantedTitle, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    var entryRuntime = entry.Metadata?.RunTimeTicks ?? 0;
+                    if (entryRuntime <= 0 || Math.Abs(entryRuntime - wantedRuntime) > tolerance)
+                    {
+                        continue;
+                    }
+
+                    return entry;
+                }
+            }
+
             return null;
+        }
+
+        /// <summary>
+        /// Lowercase letters and digits only, with raw-release noise removed so a
+        /// friend's "White Chicks-B1 T00" and an own "White Chicks" compare equal.
+        /// </summary>
+        private static string NormaliseTitle(string? name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                return string.Empty;
+            }
+
+            var flat = name.Normalize(System.Text.NormalizationForm.FormD);
+            var words = new List<string>();
+            var current = new System.Text.StringBuilder();
+            foreach (var ch in flat)
+            {
+                if (char.IsLetterOrDigit(ch))
+                {
+                    current.Append(char.ToLowerInvariant(ch));
+                }
+                else if (current.Length > 0)
+                {
+                    words.Add(current.ToString());
+                    current.Clear();
+                }
+            }
+
+            if (current.Length > 0)
+            {
+                words.Add(current.ToString());
+            }
+
+            // "t00", "b1", "md1" - a disc/title token MakeMKV appends, never a word.
+            words.RemoveAll(w => w.Length <= 3 && char.IsLetter(w[0]) && w.Skip(1).All(char.IsDigit));
+            return string.Join(' ', words);
         }
 
         /// <summary>

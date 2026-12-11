@@ -5,7 +5,7 @@
   "overview": "The Jellyfin Federation Plugin allows you to create a unified media library by aggregating content from multiple remote Jellyfin servers. Stream content from any server without file synchronization.",
   "owner": "Angablade",
   "category": "General",
-  "version": "0.0.240",
+  "version": "0.0.241",
   "changelog": "0.0.240: Fix native Moonfin playback negotiation when the app uses its Mozilla-compatible user agent. Original TrueHD and video can remain Direct Play when supported by the client.",
   "targetAbi": "12.0.0.0",
   "timestamp": "2026-12-05T20:54:00Z",
