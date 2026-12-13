@@ -83,6 +83,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 return;
             }
 
+            var args = context.ActionArguments;
+            var originalIds = args.TryGetValue("ids", out var idsArg) ? idsArg as Guid[] : null;
+            var originalExclusions = args.TryGetValue("excludeItemIds", out var excludedArg) ? excludedArg as Guid[] : null;
             if (origin != null && IsItemsQuery(context) && context.ActionArguments.ContainsKey("ids"))
             {
                 try
@@ -145,7 +148,17 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
             }
 
+            var residual = IsItemsQuery(context) ? BoundLibraryFilter(args, originalIds, originalExclusions) : null;
             var executed = await next().ConfigureAwait(false);
+
+            // When neither side fits, only filter Jellyfin's authorized response.
+            if (residual != null && executed.Result is Microsoft.AspNetCore.Mvc.ObjectResult
+                { Value: MediaBrowser.Model.Querying.QueryResult<BaseItemDto> page } filtered)
+            {
+                var kept = page.Items.Where(i => residual(i.Id)).ToList();
+                filtered.Value = new MediaBrowser.Model.Querying.QueryResult<BaseItemDto>(
+                    page.StartIndex, Math.Max(0, page.TotalRecordCount - (page.Items.Count - kept.Count)), kept);
+            }
 
             // A search does not honour the id list (Jellyfin answers it from the
             // search index), so a server tab's search is narrowed in the answer.
@@ -166,6 +179,68 @@ namespace Jellyfin.Plugin.Federation.Services
                     _logger.LogDebug(ex, "[Federation] Could not narrow a search for the server tab");
                 }
             }
+        }
+
+        // Jellyfin 12 binds one SQLite variable per ID, with padding. Leave
+        // room for Jellyfin's own permissions, parent IDs and other predicates.
+        private const int FilterBudget = 12000;
+
+        internal Func<Guid, bool>? BoundLibraryFilter(IDictionary<string, object?> args, Guid[]? originalIds, Guid[]? originalExclusions)
+        {
+            var ids = args.TryGetValue("ids", out var include) ? include as Guid[] : null;
+            var excluded = args.TryGetValue("excludeItemIds", out var exclude) ? exclude as Guid[] : null;
+            if ((ids?.Length ?? 0) + (excluded?.Length ?? 0) <= FilterBudget
+                || (ReferenceEquals(ids, originalIds) && ReferenceEquals(excluded, originalExclusions))) return null;
+
+            // Never pass an oversized plugin predicate through on a failed lookup.
+            if (args.ContainsKey("ids")) args["ids"] = originalIds ?? Array.Empty<Guid>();
+            if (args.ContainsKey("excludeItemIds")) args["excludeItemIds"] = originalExclusions ?? Array.Empty<Guid>();
+            var deny = (excluded ?? Array.Empty<Guid>()).ToHashSet();
+            var allow = ids is { Length: > 0 } ? ids.ToHashSet() : null;
+            bool Keep(Guid id) => (allow == null || allow.Contains(id)) && !deny.Contains(id);
+            var remaining = FilterBudget - (originalExclusions?.Length ?? 0);
+            if (remaining <= 0) return Keep;
+            if (allow != null)
+            {
+                allow.ExceptWith(deny);
+                if (allow.Count <= remaining)
+                {
+                    args["ids"] = allow.Count == 0 ? new[] { NoMatch } : allow.ToArray();
+                    return Keep;
+                }
+            }
+
+            try
+            {
+                var kinds = args.TryGetValue("includeItemTypes", out var types) ? types as BaseItemKind[] : null;
+                var scope = _library.GetItemIds(new InternalItemsQuery
+                {
+                    Recursive = true, IncludeItemTypes = kinds ?? Array.Empty<BaseItemKind>()
+                });
+                // Unlike the inclusion branch, this branch retains the caller's IDs.
+                var remainingForExclusions = remaining - (originalIds?.Length ?? 0);
+                if (remainingForExclusions > 0 && args.ContainsKey("excludeItemIds"))
+                {
+                    var rejected = scope.Where(id => !Keep(id)).Take(remainingForExclusions + 1).ToArray();
+                    if (rejected.Length <= remainingForExclusions)
+                    {
+                        args["excludeItemIds"] = MergeExcluded(originalExclusions, rejected);
+                        // A new item outside the snapshot must not leak into an origin tab.
+                        return Keep;
+                    }
+                }
+                var accepted = scope.Where(Keep).Take(remaining + 1).ToArray();
+                if (args.ContainsKey("ids") && accepted.Length <= remaining)
+                {
+                    args["ids"] = accepted.Length == 0 ? new[] { NoMatch } : accepted;
+                    return Keep;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "[Federation] Falling back to response filtering for a large library");
+            }
+            return Keep;
         }
 
         /// <summary>Test seam: whether a server is known to be offline.</summary>

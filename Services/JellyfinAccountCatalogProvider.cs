@@ -86,14 +86,20 @@ public sealed class JellyfinAccountCatalogProvider : IExternalCatalogProvider
         var start = 0;
         for (var pageNumber = 0; pageNumber < maxPages; pageNumber++)
         {
+            // Counting a large library can take longer than downloading the page.
+            // Always confirm the total on both boundaries, even with short pages.
+            bool skipCount = expectedTotal.HasValue && start + pageSize < expectedTotal.Value;
             var page = await GetAsync<ItemPage>(server,
                 $"/Items?UserId={server.UserId}&ParentId={parent:N}&Recursive=true&IncludeItemTypes=Movie,Series,Season,Episode"
-                + $"&EnableUserData=false&Fields=Overview,ProviderIds,Genres,Studios,Tags,MediaStreams,DateCreated,ParentId&SortBy=SortName&StartIndex={start}&Limit={pageSize}",
+                + $"&EnableUserData=false&Fields=Overview,ProviderIds,Genres,Studios,Tags,MediaStreams,DateCreated,ParentId&SortBy=SortName&StartIndex={start}&Limit={pageSize}"
+                + (skipCount ? "&EnableTotalRecordCount=false" : string.Empty),
                 ct, catalogPage: true).ConfigureAwait(false);
             if (page?.Items is not { } rows || page.TotalRecordCount is not int total
                 || total is < 0 or > maxItems || rows.Length > pageSize) return null;
             // Null means the snapshot could not be completed; the sync must not prune from it.
             expectedTotal ??= total;
+            // When counting is off Jellyfin can report the page length, zero or the real total.
+            if (skipCount && (total == rows.Length || total == 0)) total = expectedTotal.Value;
             var end = start + rows.Length;
             if (total != expectedTotal || end > total || (end < total && rows.Length == 0)) return null;
             foreach (var item in rows)
@@ -185,7 +191,9 @@ public sealed class JellyfinAccountCatalogProvider : IExternalCatalogProvider
         var catalogPage = retryCatalogPage != null;
         // One wall-clock budget covers headers, body, and any retry for this page.
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(TimeSpan.FromSeconds(catalogPage ? 90 : 25));
+        // Large remote libraries can spend over a minute calculating a total.
+        // Allow one such read and a bounded retry, never on the playback path.
+        deadline.CancelAfter(TimeSpan.FromSeconds(catalogPage ? 210 : 25));
         try
         {
             var maxAttempts = catalogPage ? 2 : 1;
@@ -194,7 +202,7 @@ public sealed class JellyfinAccountCatalogProvider : IExternalCatalogProvider
                 deadline.Token.ThrowIfCancellationRequested();
                 using var retry = attempt == 0 ? null : retryCatalogPage!();
                 using var attemptLimit = catalogPage ? CancellationTokenSource.CreateLinkedTokenSource(deadline.Token) : null;
-                attemptLimit?.CancelAfter(TimeSpan.FromSeconds(60));
+                attemptLimit?.CancelAfter(TimeSpan.FromSeconds(120));
                 var token = attemptLimit?.Token ?? deadline.Token;
                 var retryDelay = TimeSpan.FromMilliseconds(250);
                 var canRetry = attempt + 1 < maxAttempts;

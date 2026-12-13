@@ -58,6 +58,102 @@ public class FederationLocalOnlyItemsFilterTests
     }
 
     [Fact]
+    public async Task LargeLocalTab_OnlyExcludesMatchingKinds_AndKeepsCallerFilters()
+    {
+        var movie = Guid.NewGuid();
+        var original = Guid.NewGuid();
+        var tagged = Enumerable.Range(0, 37000).Select(_ => Guid.NewGuid()).Append(movie).ToList();
+        var library = new Mock<ILibraryManager>();
+        library.Setup(l => l.GetItemIds(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery q) =>
+            q.IncludeItemTypes.Contains(Jellyfin.Data.Enums.BaseItemKind.Movie)
+                ? new List<Guid> { movie, original, Guid.NewGuid() } : tagged);
+        var args = new Dictionary<string, object?> { ["excludeItemIds"] = new[] { original }, ["ids"] = Array.Empty<Guid>(),
+            ["includeItemTypes"] = new[] { Jellyfin.Data.Enums.BaseItemKind.Movie } };
+        await RunAsync("GetItems", "?ExcludeItemTags=Federated", Array.Empty<Guid>(), library, args);
+        Assert.Equal(2, ((Guid[])args["excludeItemIds"]!).Length);
+        Assert.Equal(new[] { original, movie }, (Guid[])args["excludeItemIds"]!);
+    }
+
+    [Fact]
+    public async Task LargeLocalTab_UsesSmallComplementForEpisodes_OrNarrowsExplicitIds()
+    {
+        var local = Guid.NewGuid();
+        var tagged = Enumerable.Range(0, 37000).Select(_ => Guid.NewGuid()).ToList();
+        var library = new Mock<ILibraryManager>();
+        library.Setup(l => l.GetItemIds(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery q) =>
+            q.Tags.Contains("Federated") ? tagged : tagged.Append(local).ToList());
+        foreach (var ids in new[] { Array.Empty<Guid>(), new[] { tagged[0], local }, new[] { tagged[1] } })
+        {
+            var args = new Dictionary<string, object?> { ["excludeItemIds"] = Array.Empty<Guid>(), ["ids"] = ids,
+                ["includeItemTypes"] = new[] { Jellyfin.Data.Enums.BaseItemKind.Episode } };
+            await RunAsync("GetItemsByUserIdLegacy", "?ExcludeItemTags=Federated", Array.Empty<Guid>(), library, args);
+            Assert.Empty((Guid[])args["excludeItemIds"]!);
+            Assert.Equal(ids.Length == 1 ? FederationLocalOnlyItemsFilter.NoMatch : local, Assert.Single((Guid[])args["ids"]!));
+        }
+    }
+
+    [Fact]
+    public void LargeOfflineList_StaysBoundedAndFiltersBothSidesWithoutLosingCallerExclusions()
+    {
+        var all = Enumerable.Range(0, 75000).Select(_ => Guid.NewGuid()).ToList();
+        var ownExclusion = new[] { all[^1] };
+        var library = new Mock<ILibraryManager>();
+        library.Setup(l => l.GetItemIds(It.IsAny<InternalItemsQuery>())).Returns(all);
+        var filter = new FederationLocalOnlyItemsFilter(library.Object, NullLogger<FederationLocalOnlyItemsFilter>.Instance);
+        var args = new Dictionary<string, object?> { ["ids"] = Array.Empty<Guid>(), ["excludeItemIds"] = all.Take(37000).Concat(ownExclusion).ToArray() };
+        var keep = filter.BoundLibraryFilter(args, null, ownExclusion);
+        Assert.NotNull(keep);
+        Assert.False(keep(all[0]));
+        Assert.False(keep(all[^1]));
+        Assert.True(keep(all[37000]));
+        Assert.Same(ownExclusion, args["excludeItemIds"]);
+        Assert.Empty((Guid[])args["ids"]!);
+    }
+
+    [Fact]
+    public void LargeOriginList_UsesSmallExclusionAndChecksOriginInResponse()
+    {
+        var all = Enumerable.Range(0, 33000).Select(_ => Guid.NewGuid()).ToList();
+        var library = new Mock<ILibraryManager>();
+        library.Setup(l => l.GetItemIds(It.IsAny<InternalItemsQuery>())).Returns(all);
+        var filter = new FederationLocalOnlyItemsFilter(library.Object, NullLogger<FederationLocalOnlyItemsFilter>.Instance);
+        var args = new Dictionary<string, object?> { ["ids"] = all.Skip(1).ToArray(), ["excludeItemIds"] = Array.Empty<Guid>() };
+        var keep = filter.BoundLibraryFilter(args, null, null);
+        Assert.Equal(new[] { all[0] }, (Guid[])args["excludeItemIds"]!);
+        Assert.Empty((Guid[])args["ids"]!);
+        Assert.NotNull(keep);
+        Assert.False(keep(Guid.NewGuid()));
+        Assert.True(keep(all[1]));
+    }
+
+    [Fact]
+    public void LargeCallerSelection_SkipsComplementThatDoesNotFitAlongsideCallerIds()
+    {
+        var all = Enumerable.Range(0, 33000).Select(_ => Guid.NewGuid()).ToList();
+        var callerIds = all.Take(22000).ToArray();
+        var callerExclusions = new[] { callerIds[0] };
+        var pluginExclusion = callerIds[1];
+        var library = new Mock<ILibraryManager>();
+        library.Setup(l => l.GetItemIds(It.IsAny<InternalItemsQuery>())).Returns(all);
+        var filter = new FederationLocalOnlyItemsFilter(library.Object, NullLogger<FederationLocalOnlyItemsFilter>.Instance);
+        var args = new Dictionary<string, object?>
+        {
+            ["ids"] = callerIds,
+            ["excludeItemIds"] = new[] { callerExclusions[0], pluginExclusion }
+        };
+
+        var keep = filter.BoundLibraryFilter(args, callerIds, callerExclusions);
+
+        Assert.Same(callerIds, args["ids"]);
+        Assert.Same(callerExclusions, args["excludeItemIds"]);
+        Assert.NotNull(keep);
+        Assert.False(keep(callerExclusions[0]));
+        Assert.False(keep(pluginExclusion));
+        Assert.False(keep(all[^1]));
+        Assert.True(keep(callerIds[2]));
+    }
+
+    [Fact]
     public async Task OrdinaryQueryOrOtherAction_IsUntouched()
     {
         var federated = new[] { Guid.NewGuid() };

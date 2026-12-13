@@ -126,7 +126,7 @@ public sealed class FlexPagingTests
         using var handler = new SlowHeaderHandler();
         using var client = Client(handler);
         var provider = new JellyfinAccountCatalogProvider(client);
-        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(85));
         var catalog = provider.GetItemsAsync(Server, LibraryId, stop.Token);
         var ordinary = provider.TestConnectionAsync(Server, stop.Token);
 
@@ -172,6 +172,26 @@ public sealed class FlexPagingTests
         Assert.Equal(2, handler.Queries.Count);
     }
 
+    [Theory]
+    [InlineData(2500, true)]
+    [InlineData(2501, false)]
+    public async Task ExpensiveCountsAreOnlyRequiredAtSnapshotBoundaries(int finalTotal, bool complete)
+    {
+        using var handler = new CatalogHandler(query =>
+        {
+            int start = int.Parse(query["StartIndex"]);
+            bool omit = query.GetValueOrDefault("EnableTotalRecordCount") == "false";
+            Assert.Equal(start == 1000, omit);
+            int count = Math.Min(1000, 2500 - start);
+            return Page(omit ? count : start == 0 ? 2500 : finalTotal, Enumerable.Range(start, count)
+                .Select(i => new { Id = new Guid(i + 1, 0, 0, new byte[8]), Type = "Episode" }).ToArray());
+        });
+        using var client = Client(handler);
+        var result = await new JellyfinAccountCatalogProvider(client).GetItemsAsync(Server, LibraryId, CancellationToken.None);
+        if (complete) Assert.Equal(2500, result?.Count); else Assert.Null(result);
+        Assert.Equal(3, handler.Queries.Count);
+    }
+
     [Fact]
     public async Task OversizedCatalogBodyIsRejectedWithoutRetry()
     {
@@ -214,7 +234,8 @@ public sealed class FlexPagingTests
         {
             if (request.RequestUri!.AbsolutePath.EndsWith("/Items", StringComparison.Ordinal))
             {
-                await Task.Delay(TimeSpan.FromSeconds(26), cancellationToken);
+                // The first counted TV page can take 70 seconds before headers.
+                await Task.Delay(TimeSpan.FromSeconds(70), cancellationToken);
                 return Page(0);
             }
             try

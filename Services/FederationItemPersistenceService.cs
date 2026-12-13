@@ -482,6 +482,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 // point over a URL change.
                 var deletedIds = new HashSet<Guid>(toDelete.Select(d => d.Id));
                 var restamped = new List<BaseItem>();
+                var existingSeasonIds = existing.Where(x => !deletedIds.Contains(x.Item.Id)
+                        && x.Item is MediaBrowser.Controller.Entities.TV.Episode { IsVirtualItem: false }
+                        && _federationManager.Cache.GetEntryByKey(x.Key!) is { ItemType: "Episode" } ep
+                        && FirstEnabledSource(ep, config, offlineServerIds) != null)
+                    .Select(x => x.Item.ParentId).ToHashSet();
                 var artworkCandidates = new List<(BaseItem Item, FederatedCacheEntry Entry)>();
                 foreach (var x in existing)
                 {
@@ -512,7 +517,8 @@ namespace Jellyfin.Plugin.Federation.Services
 
                         sourceMetadataChanged = true;
                     }
-                    var playable = FirstEnabledSource(entry, config, offlineServerIds);
+                    var playable = SourceForRestamp(entry, config, offlineServerIds);
+                    sourceMetadataChanged |= RestoreSeason(x.Item, playable, existingSeasonIds);
                     if (playable != null)
                     {
                         var remoteId = playable.RemoteItemId.ToString();
@@ -658,7 +664,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     var cachedStreams = playable?.MediaStreams
                         ?? (ReferenceEquals(playable, entry.GetPrimarySource()) ? entry.Metadata.MediaStreams : null)
                         ?? Array.Empty<MediaBrowser.Model.Entities.MediaStream>();
-                    if (!System.Text.Json.JsonSerializer.Serialize(storedStreams)
+                    if ((playable == null || !offlineServerIds.Contains(playable.ServerId))
+                        && !System.Text.Json.JsonSerializer.Serialize(storedStreams)
                         .Equals(System.Text.Json.JsonSerializer.Serialize(cachedStreams), StringComparison.Ordinal))
                     {
                         _federationManager.TryPersistMediaStreams(x.Item, entry);
@@ -721,15 +728,17 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 if (restamped.Count > 0)
                 {
-                    await _libraryManager.UpdateItemsAsync(
-                        restamped,
-                        itemParent,
-                        ItemUpdateType.MetadataEdit,
-                        cancellationToken).ConfigureAwait(false);
+                    var skipped = await SaveRestampsAsync(restamped, batch => _libraryManager.UpdateItemsAsync(
+                        batch, itemParent, ItemUpdateType.MetadataEdit, cancellationToken), cancellationToken).ConfigureAwait(false);
+                    if (skipped.Count > 0)
+                    {
+                        artworkCandidates.RemoveAll(x => skipped.Contains(x.Item.Id));
+                        _logger.LogWarning("[Federation] Deferred {Count} stale item references until the next reconciliation", skipped.Count);
+                    }
 
                     _logger.LogInformation(
                         "[Federation] Refreshed the stored stream URL and/or duration on {Count} item(s) in {Name}; watch progress preserved",
-                        restamped.Count,
+                        restamped.Count - skipped.Count,
                         mapping.LocalLibraryName);
                 }
 
@@ -935,6 +944,45 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             return PreferFasterStart(playable) ?? playable[0].Source;
+        }
+
+        // Reachability controls which cards are visible and which live copy wins.
+        // An outage must not turn a saved episode into a pathless placeholder.
+        // BuildStaticPath still rechecks access for the selected source below.
+        internal static FederatedSource? SourceForRestamp(FederatedCacheEntry entry, PluginConfiguration? config, HashSet<string> offline)
+            => FirstEnabledSource(entry, config, offline) ?? (offline.Count > 0 ? FirstEnabledSource(entry, config) : null);
+
+        internal static bool RestoreSeason(BaseItem item, FederatedSource? source, HashSet<Guid> populatedSeasons)
+        {
+            if (source == null || item is not MediaBrowser.Controller.Entities.TV.Season { IsVirtualItem: true }
+                || !populatedSeasons.Contains(item.Id)) return false;
+            item.IsVirtualItem = false;
+            return true;
+        }
+
+        // A scan may remove a row or parent after GetRecursiveChildren. Isolate
+        // failed SQLite FK transactions; never retry locks, cancellation or other errors.
+        internal static async Task<HashSet<Guid>> SaveRestampsAsync(IReadOnlyList<BaseItem> items,
+            Func<IReadOnlyList<BaseItem>, Task> save, CancellationToken token)
+        {
+            var skipped = new HashSet<Guid>();
+            async Task Persist(BaseItem[] batch)
+            {
+                token.ThrowIfCancellationRequested();
+                try { await save(batch).ConfigureAwait(false); }
+                catch (Exception ex) when (ex is not OperationCanceledException && skipped.Count < 32
+                    && ex.GetBaseException().Message.Contains("SQLite Error 19: 'FOREIGN KEY constraint failed'", StringComparison.Ordinal))
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (batch.Length == 1) { skipped.Add(batch[0].Id); return; }
+                    var middle = batch.Length / 2;
+                    await Persist(batch[..middle]).ConfigureAwait(false);
+                    await Persist(batch[middle..]).ConfigureAwait(false);
+                }
+            }
+
+            foreach (var batch in items.Chunk(256)) await Persist(batch).ConfigureAwait(false);
+            return skipped;
         }
 
         /// <summary>
