@@ -40,6 +40,8 @@ public sealed class FederationCatalogTests
         var result = FederationController.PrepareLocalCatalog(new[] { oldLocal, federated, newLocal });
 
         Assert.Equal(new[] { newLocal.Id, oldLocal.Id }, result.ConvertAll(item => item.Id));
+        var incoming = FederationController.PrepareLocalCatalog(new[] { oldLocal, federated, newLocal }, incoming: true);
+        Assert.Equal(federated.Id, Assert.Single(incoming).Id);
     }
 
     [Fact]

@@ -989,6 +989,25 @@ public class FederationFriendServiceTests : IDisposable
         Assert.True(posted);
     }
 
+    [Theory]
+    [InlineData(ServerKind.JellyfinAccount)]
+    [InlineData(ServerKind.Plex)]
+    [InlineData(ServerKind.Companion)]
+    public async Task NotifyAndRevokeOnUnfriendAsync_NonJellyfinFriend_DoesNotPost(ServerKind kind)
+    {
+        var requests = 0;
+        UseFakeHttp(_ =>
+        {
+            requests++;
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+        var server = new RemoteServer { Kind = kind, Url = "https://remote.example", ApiKey = "test-native-credential" };
+
+        await _service.NotifyAndRevokeOnUnfriendAsync(server, CancellationToken.None);
+
+        Assert.Equal(0, requests);
+    }
+
     [Fact]
     public async Task NotifyAndRevokeOnUnfriendAsync_NotifyFailure_DoesNotThrow()
     {

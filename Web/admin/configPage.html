@@ -292,7 +292,10 @@
                 #federationConfigPage .fed-onboard-card .fed-muted { opacity: 0.75; margin: 0 0 0.5em; }
                 #federationConfigPage .fed-onboard-card label.fed-onboard-row { display: flex; align-items: center; gap: 0.6em; padding: 0.35em 0; cursor: pointer; }
                 #federationConfigPage .fed-onboard-actions { display: flex; gap: 0.8em; justify-content: flex-end; margin-top: 1.2em; }
-                #federationConfigPage .fed-catalog-actionbar-row { display: flex; align-items: center; gap: 1.2em; }
+                #federationConfigPage .fed-catalog-actionbar-row { display: flex; align-items: center; flex-wrap: wrap; gap: .7em; }
+                #federationConfigPage #fedPanelCatalog [hidden] { display: none !important; }
+                #federationConfigPage .fed-catalog-card-selected .fed-catalog-poster::after { content: '✓'; display: block; width: 1.75em; line-height: 1.75; text-align: center; background: var(--fed-accent); color: #101214; font-weight: bold; }
+                #federationConfigPage .fed-catalog-card:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
                 #federationConfigPage .fed-catalog-actionbar-row a { color: var(--fed-accent); cursor: pointer; text-decoration: none; }
                 #federationConfigPage .fed-catalog-actionbar-row a:hover { text-decoration: underline; }
                 #federationConfigPage .fed-qualitypanel { margin-top:1.1em; padding-top:1em; border-top:1px solid var(--fed-border-soft); }
@@ -644,8 +647,8 @@
             <div id="fedPanelCatalog" aria-labelledby="fedTabCatalog" class="fed-tabpanel" data-tab-panel="catalog" role="tabpanel">
                 <div class="fed-panel-head">
                     <div class="fed-panel-head-text">
-                        <h3 class="sectionTitle">Hide titles from friends</h3>
-                        <p class="fieldDescription">Your own movies and shows, newest first. Select some, then hide them from everyone, one friend, or one of their users.</p>
+                        <h3 class="sectionTitle">Hide titles</h3>
+                        <p class="fieldDescription">Select titles across pages, searches and media types. Each destination keeps its own selection.</p>
                     </div>
                 </div>
 
@@ -653,6 +656,13 @@
                     <div class="inputContainer fed-grow">
                         <label class="inputLabel" for="fedCatalogSearch">Search your library</label>
                         <input type="text" id="fedCatalogSearch" class="emby-input" placeholder="Leave blank to browse everything" autocapitalize="off" autocorrect="off" spellcheck="false" />
+                    </div>
+                    <div class="fed-input-container">
+                        <label class="fed-label" for="fedCatalogScope">Hide from</label>
+                        <select class="emby-select fed-select" id="fedCatalogScope">
+                            <option value="outgoing">Friends</option>
+                            <option value="incoming">This server’s library</option>
+                        </select>
                     </div>
                     <div class="fed-input-container">
                         <label class="fed-label" for="fedCatalogType">Show</label>
@@ -664,37 +674,41 @@
                     <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="catalog-search">Search</button>
                 </div>
 
-                <div id="fedCatalogStatus" class="fed-srvstatus" style="display:none;"></div>
+                <div class="fed-catalog-actionbar" id="fedCatalogActionBar">
+                    <div class="fed-catalog-actionbar-row">
+                        <strong id="fedCatalogSelectedCount" role="status">0 selected</strong>
+                        <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="catalog-clear-selection" disabled>Clear selection</button>
+                        <button is="emby-button" type="button" class="raised emby-button" data-fed-action="catalog-hide-incoming" hidden disabled>Hide on this server</button>
+                    </div>
+                    <p class="fed-hint" id="fedCatalogIncomingHint" hidden>Only friends’ listings are hidden here. No files are deleted. Undo under Libraries → Titles you hid.</p>
+                    <div id="fedCatalogOutgoingActions" hidden>
+                        <div class="fed-inline">
+                            <button is="emby-button" type="button" class="raised emby-button" data-fed-action="catalog-hide-everyone">Hide from everyone</button>
+                        </div>
+                        <div class="fed-inline">
+                            <div class="fed-input-container">
+                                <label class="fed-label" for="fedCatalogFriendPick">Or hide from one friend</label>
+                                <select class="emby-select fed-select" id="fedCatalogFriendPick"></select>
+                            </div>
+                            <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="catalog-hide-friend">Hide</button>
+                        </div>
+                        <div class="fed-inline">
+                            <div class="fed-input-container">
+                                <label class="fed-label" for="fedCatalogUserPick">Or just one of their users</label>
+                                <select class="emby-select fed-select" id="fedCatalogUserPick" disabled>
+                                    <option value="">Pick a friend first</option>
+                                </select>
+                            </div>
+                            <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="catalog-hide-user" disabled id="fedCatalogHideUserBtn">Hide</button>
+                        </div>
+                        <p class="fed-hint">To share a title again: "Share again" on its own page (everyone), or Friends → Manage (one friend or user).</p>
+                    </div>
+                </div>
+                <div id="fedCatalogStatus" role="status" class="fed-srvstatus" style="display:none;"></div>
                 <div id="fedCatalogGrid" class="fed-catalog-grid"></div>
                 <div id="fedCatalogSentinel" class="fed-lazy-sentinel" aria-hidden="true"></div>
                 <button type="button" class="emby-button button-flat" id="fedCatalogRetry" data-fed-action="catalog-retry" style="display:none;">Try again</button>
 
-                <div class="fed-catalog-actionbar" id="fedCatalogActionBar" style="display:none;">
-                    <div class="fed-catalog-actionbar-row">
-                        <strong id="fedCatalogSelectedCount">0 selected</strong>
-                        <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="catalog-clear-selection">Clear</button>
-                    </div>
-                    <div class="fed-inline">
-                        <button is="emby-button" type="button" class="raised emby-button" data-fed-action="catalog-hide-everyone">Hide from everyone</button>
-                    </div>
-                    <div class="fed-inline">
-                        <div class="fed-input-container">
-                            <label class="fed-label" for="fedCatalogFriendPick">Or hide from one friend</label>
-                            <select class="emby-select fed-select" id="fedCatalogFriendPick"></select>
-                        </div>
-                        <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="catalog-hide-friend">Hide</button>
-                    </div>
-                    <div class="fed-inline">
-                        <div class="fed-input-container">
-                            <label class="fed-label" for="fedCatalogUserPick">Or just one of their users</label>
-                            <select class="emby-select fed-select" id="fedCatalogUserPick" disabled>
-                                <option value="">Pick a friend first</option>
-                            </select>
-                        </div>
-                        <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="catalog-hide-user" disabled id="fedCatalogHideUserBtn">Hide</button>
-                    </div>
-                    <p class="fed-hint">To share a title again: "Share again" on its own page (everyone), or Friends → Manage (one friend or user).</p>
-                </div>
             </div>
 
             <div id="fedPanelBrowse" aria-labelledby="fedTabBrowse" class="fed-tabpanel" data-tab-panel="browse" role="tabpanel">
@@ -6176,7 +6190,10 @@
                     var catalogStartIndex = 0;
                     var catalogTotal = 0;
                     var catalogLoaded = false;
-                    var catalogSelected = {};
+                    var catalogScope = 'outgoing';
+                    var catalogSelections = { outgoing: Object.create(null), incoming: Object.create(null) };
+                    var catalogSelected = catalogSelections.outgoing;
+                    var catalogBusy = false;
                     var catalogLoading = false;
                     var catalogSentinelObserver = null;
                     var catalogRequestEpoch = 0;
@@ -6214,6 +6231,7 @@
                     }
 
                     function catalogStateLabel(item) {
+                        if (item.sourceName) { return item.sourceName; }
                         if (item.hiddenFromEveryone) {
                             return 'Hidden from everyone';
                         }
@@ -6240,7 +6258,7 @@
                         catalogItems.forEach(function (item) {
                             var selected = !!catalogSelected[item.id];
                             var state = catalogStateLabel(item);
-                            var accessibleName = (selected ? 'Selected. ' : '') + (item.name || 'Untitled') + (state ? '. ' + state : '') + '. Toggle selection.';
+                            var accessibleName = (item.name || 'Untitled') + (item.year ? ' (' + item.year + ')' : '') + (state ? '. ' + state : '');
                             html += '<button type="button" class="fed-catalog-card' + (selected ? ' fed-catalog-card-selected' : '') + '" data-fed-action="catalog-toggle" data-id="' + escapeHtml(item.id) + '" aria-pressed="' + (selected ? 'true' : 'false') + '" aria-label="' + escapeHtml(accessibleName) + '">';
                             html += '<div class="fed-catalog-poster" style="background-image:url(\'' + escapeHtml(catalogPosterUrl(item.id)) + '\')"></div>';
                             html += '<div class="fed-catalog-name">' + escapeHtml(item.name) + (item.year ? ' (' + item.year + ')' : '') + '</div>';
@@ -6271,9 +6289,10 @@
                         var requestEpoch = catalogRequestEpoch;
                         var start = catalogStartIndex;
                         var url = '/Plugins/Federation/BrowseLocalItems?startIndex=' + start + '&limit=60'
+                            + (catalogScope === 'incoming' ? '&incoming=true' : '')
                             + '&type=' + encodeURIComponent(catalogType)
                             + (catalogQuery ? '&query=' + encodeURIComponent(catalogQuery) : '');
-                        fedFetch(url)
+                        return fedFetch(url)
                         .then(function (r) { return readJson(r); })
                         .then(function (res) {
                             if (requestEpoch !== catalogRequestEpoch) { return; }
@@ -6325,14 +6344,16 @@
                         loadBrowseItems(false);
                     }
 
-                    function toggleCatalogSelect(id) {
+                    function toggleCatalogSelect(id, card) {
+                        if (catalogBusy) { return; }
                         if (catalogSelected[id]) {
                             delete catalogSelected[id];
                         } else {
                             catalogSelected[id] = true;
                         }
 
-                        renderCatalogGrid();
+                        card.classList.toggle('fed-catalog-card-selected', !!catalogSelected[id]);
+                        card.setAttribute('aria-pressed', catalogSelected[id] ? 'true' : 'false');
                         updateCatalogActionBar();
                     }
 
@@ -6347,15 +6368,23 @@
                             return;
                         }
 
-                        bar.style.display = count > 0 ? 'flex' : 'none';
+                        var incoming = catalogScope === 'incoming';
+                        q('#fedCatalogOutgoingActions').hidden = incoming || count === 0;
+                        q('#fedCatalogOutgoingActions').inert = catalogBusy;
+                        q('#fedCatalogIncomingHint').hidden = !incoming;
+                        var localButton = q('[data-fed-action="catalog-hide-incoming"]');
+                        localButton.hidden = !incoming;
+                        localButton.disabled = count === 0 || catalogBusy;
+                        q('[data-fed-action="catalog-clear-selection"]').disabled = count === 0 || catalogBusy;
+                        q('#fedCatalogScope').disabled = catalogBusy;
                         var countEl = q('#fedCatalogSelectedCount');
                         if (countEl) {
-                            countEl.textContent = count + (count === 1 ? ' selected' : ' selected');
+                            countEl.textContent = count + ' selected';
                         }
                     }
 
                     function clearCatalogSelection() {
-                        catalogSelected = {};
+                        catalogSelectedIds().forEach(function (id) { delete catalogSelected[id]; });
                         renderCatalogGrid();
                         updateCatalogActionBar();
                     }
@@ -6415,25 +6444,35 @@
                         });
                     }
 
-                    function applyCatalogHideEveryone() {
+                    function applyCatalogHideBatch(scope) {
                         var ids = catalogSelectedIds();
-                        if (ids.length === 0) {
-                            return;
-                        }
-
-                        setCatalogStatus('Hiding from everyone…', 'info');
-                        Promise.all(ids.map(function (id) {
-                            return fedFetch('/Plugins/Federation/Sharing/Disable', {
-                                method: 'POST',
-                                body: JSON.stringify({ ItemId: id })
+                        if (scope !== catalogScope || catalogBusy || !ids.length) { return; }
+                        catalogBusy = true;
+                        updateCatalogActionBar();
+                        var incoming = scope === 'incoming';
+                        var path = incoming ? '/Plugins/Federation/HiddenItems/Hide' : '/Plugins/Federation/Sharing/Disable';
+                        var hidden = 0;
+                        setCatalogStatus('Hiding ' + ids.length + ' selected…', 'info');
+                        // These endpoints save shared configuration. Serialize writes and retry only failures.
+                        return ids.reduce(function (previous, id) {
+                            return previous.then(function () {
+                                return fedFetch(path, { method: 'POST', body: JSON.stringify({ ItemId: id }) })
+                                    .then(readJson).then(function (result) {
+                                        if (result && result.success === true) {
+                                            delete catalogSelected[id];
+                                            hidden++;
+                                        }
+                                    }).catch(function () { /* Keep selected for retry. */ });
                             });
-                        }))
-                        .then(function () {
-                            setCatalogStatus(ids.length + ' item' + (ids.length === 1 ? '' : 's') + ' hidden from everyone.', 'ok');
-                            clearCatalogSelection();
-                            loadCatalog(true);
-                        })
-                        .catch(function (e) { setCatalogStatus('Failed: ' + e.message, 'err'); });
+                        }, Promise.resolve()).then(function () {
+                            if (incoming && hidden) { loadHiddenItems(); }
+                            return loadCatalog(true);
+                        }).finally(function () {
+                            catalogBusy = false;
+                            updateCatalogActionBar();
+                            var failed = ids.length - hidden;
+                            setCatalogStatus(hidden + ' hidden.' + (failed ? ' ' + failed + ' still selected; retry to hide them.' : ''), failed ? 'err' : 'ok');
+                        });
                     }
 
                     function applyCatalogHideFriend() {
@@ -6441,7 +6480,7 @@
                         var friendSel = q('#fedCatalogFriendPick');
                         var serverId = friendSel ? friendSel.value : '';
                         var server = (currentConfig.RemoteServers || []).filter(function (s) { return s.Id === serverId; })[0];
-                        if (ids.length === 0 || !server) {
+                        if (catalogBusy || catalogScope !== 'outgoing' || ids.length === 0 || !server) {
                             return;
                         }
 
@@ -6452,6 +6491,8 @@
                             }
                         });
 
+                        catalogBusy = true;
+                        updateCatalogActionBar();
                         setCatalogStatus('Hiding from ' + (server.Name || server.Url) + '…', 'info');
                         fedFetch('/Plugins/Federation/Friends/' + encodeURIComponent(server.Id) + '/Sharing', {
                             method: 'POST',
@@ -6470,7 +6511,8 @@
                                 loadConfiguration(true);
                             }
                         })
-                        .catch(function (e) { setCatalogStatus('Failed: ' + e.message, 'err'); });
+                        .catch(function (e) { setCatalogStatus('Failed: ' + e.message, 'err'); })
+                        .finally(function () { catalogBusy = false; updateCatalogActionBar(); });
                     }
 
                     function mergeItemIds(existingIds, addedIds) {
@@ -6492,7 +6534,7 @@
                         var serverId = friendSel ? friendSel.value : '';
                         var remoteUserId = userSel ? userSel.value : '';
                         var server = (currentConfig.RemoteServers || []).filter(function (s) { return s.Id === serverId; })[0];
-                        if (ids.length === 0 || !server || !remoteUserId) {
+                        if (catalogBusy || catalogScope !== 'outgoing' || ids.length === 0 || !server || !remoteUserId) {
                             return;
                         }
 
@@ -6509,6 +6551,8 @@
                             existing.BlockedItemIds = blocked;
                         }
 
+                        catalogBusy = true;
+                        updateCatalogActionBar();
                         setCatalogStatus('Hiding from ' + (remoteUser ? remoteUser.name : 'that user') + '…', 'info');
                         fedFetch('/Plugins/Federation/Friends/' + encodeURIComponent(server.Id) + '/RemoteUserRule', {
                             method: 'POST',
@@ -6532,7 +6576,8 @@
                                 loadConfiguration(true);
                             }
                         })
-                        .catch(function (e) { setCatalogStatus('Failed: ' + e.message, 'err'); });
+                        .catch(function (e) { setCatalogStatus('Failed: ' + e.message, 'err'); })
+                        .finally(function () { catalogBusy = false; updateCatalogActionBar(); });
                     }
 
                     /* ---------------- Custom mappings (advanced) ---------------- */
@@ -8178,13 +8223,16 @@
                                     unexcludeQualityUpgrade(t.getAttribute('data-id'));
                                     break;
                                 case 'catalog-toggle':
-                                    toggleCatalogSelect(t.getAttribute('data-id'));
+                                    toggleCatalogSelect(t.getAttribute('data-id'), t);
                                     break;
                                 case 'catalog-clear-selection':
                                     clearCatalogSelection();
                                     break;
                                 case 'catalog-hide-everyone':
-                                    applyCatalogHideEveryone();
+                                    applyCatalogHideBatch('outgoing');
+                                    break;
+                                case 'catalog-hide-incoming':
+                                    applyCatalogHideBatch('incoming');
                                     break;
                                 case 'catalog-hide-friend':
                                     applyCatalogHideFriend();
@@ -8386,10 +8434,16 @@
                                 return;
                             }
 
+                            if (t.id === 'fedCatalogScope') {
+                                if (catalogBusy) { return; }
+                                catalogScope = t.value === 'incoming' ? 'incoming' : 'outgoing';
+                                catalogSelected = catalogSelections[catalogScope];
+                                updateCatalogActionBar();
+                                loadCatalog(true);
+                                return;
+                            }
                             if (t.id === 'fedCatalogType') {
                                 catalogType = t.value === 'Series' ? 'Series' : 'Movie';
-                                catalogSelected = {};
-                                updateCatalogActionBar();
                                 loadCatalog(true);
                                 return;
                             }

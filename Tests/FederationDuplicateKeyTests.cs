@@ -25,6 +25,50 @@ public class FederationDuplicateKeyTests
     private static FederationItemCache NewCache() => new(NullLogger<FederationItemCache>.Instance);
 
     [Fact]
+    public void UntaggedDiscCopy_JoinsOnlyOneClearMatch_WithoutChangingSourceOwnership()
+    {
+        var cache = NewCache();
+        var film = new BaseItemDto { Name = "Example 2", ProductionYear = 2008, RunTimeTicks = TimeSpan.FromMinutes(101).Ticks };
+        var raw = new BaseItemDto { Name = "Example 2-B1 T00", ProductionYear = 2026, RunTimeTicks = film.RunTimeTicks + TimeSpan.FromSeconds(2).Ticks };
+        var a = cache.UpsertByProviderId("Movies", "imdb", "tt10", film, "a", Guid.NewGuid(), 0, "Movie");
+        var id = Guid.NewGuid();
+        var b = cache.UpsertRaw("Movies", "b", id, raw, 1, "Movie");
+        var hidden = new HashSet<string>();
+        void Group() => cache.GroupMovieCopies("Movies", cache.GetEntriesForMapping("Movies").ToList(), hidden, true);
+        Group();
+        Assert.Contains(b.Key, hidden);
+        Assert.Equal(2, cache.GetEntryByKey(a.Key)!.GetSourcesSnapshot().Length);
+        Assert.Single(a.GetSourcesSnapshot());
+        Assert.Equal(b.Key, cache.TryGetLocalKeyForRemoteItem("b", id));
+        hidden.Clear();
+        hidden.Add(b.Key);
+        Group();
+        Assert.Single(cache.GetEntryByKey(a.Key)!.GetSourcesSnapshot());
+        hidden.Clear();
+        cache.UpsertByProviderId("Movies", "imdb", "tt11", film, "c", Guid.NewGuid(), 0, "Movie");
+        Group();
+        Assert.Empty(hidden);
+        Assert.Single(cache.GetEntryByKey(a.Key)!.GetSourcesSnapshot());
+    }
+
+    [Fact]
+    public void HidingIdentifiedMovie_SuppressesItsUntaggedSiblingOnResync()
+    {
+        var cache = NewCache();
+        var film = new BaseItemDto { Name = "Example", ProductionYear = 2008, RunTimeTicks = TimeSpan.FromMinutes(101).Ticks };
+        var tagged = cache.UpsertByProviderId("Movies", "imdb", "tt10", film, "a", Guid.NewGuid(), 0, "Movie");
+        var raw = cache.UpsertRaw("Movies", "b", Guid.NewGuid(), film, 1, "Movie");
+        var entries = cache.GetEntriesForMapping("Movies").ToList();
+        cache.GroupMovieCopies("Movies", entries, new(), true);
+        var hidden = new HashSet<string> { tagged.Key };
+        cache.GroupMovieCopies("Movies", entries, hidden, true);
+
+        Assert.Contains(raw.Key, hidden);
+        Assert.Single(cache.GetEntryByKey(tagged.Key)!.GetSourcesSnapshot());
+        Assert.Empty(cache.RawMovieMatches("Movies", MovieIdentity.From(raw.Metadata)));
+    }
+
+    [Fact]
     public void ItemThatGainsProviderIds_LeavesExactlyOneEntry_AfterPrune()
     {
         var cache = NewCache();

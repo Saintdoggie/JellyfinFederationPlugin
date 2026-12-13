@@ -50,17 +50,38 @@ namespace Jellyfin.Plugin.Federation.Services
             FederatedCacheEntry entry,
             CancellationToken cancellationToken)
         {
-            // Deduped titles often have a Jellyfin primary and a Plex sibling.
-            // The Plex thumb is the one this plugin can copy locally; using only
-            // GetPrimarySource() skipped every mixed item whose primary was not
-            // Plex, and skipped Plex-only items whose catalog snapshot never
-            // stored a thumb tag.
-            var source = FindExternalArtworkSource(entry);
-            if (source == null)
+            foreach (var source in ArtworkSources(entry))
             {
-                return false;
+                cancellationToken.ThrowIfCancellationRequested();
+                var result = await TryPosterAsync(item, entry, source, cancellationToken).ConfigureAwait(false);
+                if (result.HasValue) return result.Value;
             }
 
+            // A primary prevents the host from extracting an arbitrary video frame.
+            // Never replace existing artwork on a failed fetch. A real poster on a
+            // later sync has a different marker and supersedes this fallback.
+            if (entry.ItemType is not ("Movie" or "Series" or "Season") || item.HasImage(ImageType.Primary, 0)) return false;
+            try
+            {
+                using var resource = typeof(FederationArtworkService).Assembly.GetManifestResourceStream("Federation.CoverUnavailable.png");
+                if (resource == null) return false;
+                using var png = new MemoryStream();
+                await resource.CopyToAsync(png, cancellationToken).ConfigureAwait(false);
+                png.Position = 0;
+                await _providerManager.SaveImage(item, png, "image/png", ImageType.Primary, null, cancellationToken).ConfigureAwait(false);
+                item.SetProviderId(PrimaryImageTagProviderId, "placeholder:1");
+                return true;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning("[Federation] Could not save the local cover placeholder for {ItemId}", item.Id);
+                return false;
+            }
+        }
+
+        // null = no usable poster here; false = the current cached poster is correct.
+        private async Task<bool?> TryPosterAsync(BaseItem item, FederatedCacheEntry entry, FederatedSource source, CancellationToken cancellationToken)
+        {
             var server = _federationManager.GetServer(source.ServerId);
             var provider = server == null ? null : _externalCatalogs.For(server);
             var nativeId = entry.GetNativeId(source);
@@ -68,7 +89,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 || provider == null && server.Kind != ServerKind.Jellyfin
                 || provider != null && string.IsNullOrWhiteSpace(nativeId))
             {
-                return false;
+                return null;
             }
 
             var sourceTag = source.PrimaryImageTag
@@ -82,44 +103,47 @@ namespace Jellyfin.Plugin.Federation.Services
                 return false;
             }
 
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            budget.CancelAfter(TimeSpan.FromSeconds(30));
             try
             {
                 using var response = provider != null
-                    ? await provider.GetPrimaryImageResponseAsync(server, nativeId!, cancellationToken).ConfigureAwait(false)
-                    : await GetJellyfinPosterAsync(source, server.Url, MaxWidthFor(entry.ItemType), cancellationToken).ConfigureAwait(false);
-                if (response == null)
+                    ? await provider.GetPrimaryImageResponseAsync(server, nativeId!, budget.Token).ConfigureAwait(false)
+                    : await GetJellyfinPosterAsync(source, server.Url, MaxWidthFor(entry.ItemType), budget.Token).ConfigureAwait(false);
+                if (response == null || !response.IsSuccessStatusCode)
                 {
-                    return false;
+                    return null;
                 }
 
                 var mimeType = response.Content.Headers.ContentType?.MediaType ?? "application/octet-stream";
-                if (!mimeType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+                if (mimeType.ToLowerInvariant() is not ("image/jpeg" or "image/png" or "image/webp" or "image/jpg" or "image/avif"))
                 {
-                    return false;
+                    return null;
                 }
 
                 if (response.Content.Headers.ContentLength > MaxPosterBytes)
                 {
-                    return false;
+                    return null;
                 }
 
                 // Read at most the cap, so a friend can't stream an endless body into memory.
                 using var stream = new MemoryStream();
-                using (var body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
+                using (var body = await response.Content.ReadAsStreamAsync(budget.Token).ConfigureAwait(false))
                 {
                     var buffer = new byte[81920];
                     int read;
-                    while ((read = await body.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+                    while ((read = await body.ReadAsync(buffer, budget.Token).ConfigureAwait(false)) > 0)
                     {
                         if (stream.Length + read > MaxPosterBytes)
                         {
-                            return false;
+                            return null;
                         }
 
                         stream.Write(buffer, 0, read);
                     }
                 }
 
+                if (stream.Length == 0) return null;
                 stream.Position = 0;
                 // The Plex credential was sent as a server-side request header;
                 // only image bytes cross into Jellyfin's local image cache.
@@ -129,7 +153,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     mimeType,
                     ImageType.Primary,
                     null,
-                    cancellationToken).ConfigureAwait(false);
+                    budget.Token).ConfigureAwait(false);
 
                 item.SetProviderId(PrimaryImageTagProviderId, tag);
                 return true;
@@ -144,7 +168,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     "[Federation] Could not refresh source poster for {ItemName} from {ServerName}",
                     item.Name,
                     server.Name);
-                return false;
+                return null;
             }
         }
 
@@ -189,30 +213,23 @@ namespace Jellyfin.Plugin.Federation.Services
             return null;
         }
 
-        /// <summary>
-        /// First enabled non-Jellyfin source that can identify a native item,
-        /// regardless of which source is currently Primary.
-        /// </summary>
-        internal FederatedSource? FindExternalArtworkSource(FederatedCacheEntry entry)
+        private System.Collections.Generic.IEnumerable<FederatedSource> ArtworkSources(FederatedCacheEntry entry)
         {
             foreach (var source in entry.GetSourcesSnapshot())
             {
                 var server = _federationManager.GetServer(source.ServerId);
                 if (server == null || !server.Enabled
-                    || FederationItemPersistenceService.AvailabilityOverride?.IsOffline(source.ServerId) == true)
-                {
-                    continue;
-                }
-
+                    || FederationItemPersistenceService.AvailabilityOverride?.IsOffline(source.ServerId) == true) continue;
+                if (FlexPrivacy.IsFlex(server) && entry.ItemType == "Episode") continue;
+                var tagged = !string.IsNullOrWhiteSpace(source.PrimaryImageTag)
+                    || (ReferenceEquals(source, entry.GetPrimarySource()) && !string.IsNullOrWhiteSpace(entry.Metadata.PrimaryImageTag));
                 if (_externalCatalogs.For(server) != null
-                    ? !string.IsNullOrWhiteSpace(entry.GetNativeId(source))
-                    : !string.IsNullOrWhiteSpace(source.PrimaryImageTag))
+                    ? !string.IsNullOrWhiteSpace(entry.GetNativeId(source)) && (!FlexPrivacy.IsFlex(server) || tagged)
+                    : tagged)
                 {
-                    return source;
+                    yield return source;
                 }
             }
-
-            return null;
         }
     }
 }

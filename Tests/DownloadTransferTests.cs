@@ -72,8 +72,53 @@ public sealed class DownloadTransferTests
         }
     }
 
+    [Fact]
+    public async Task Restart_RefusesWrongOffsetBeforeChangingThePartialFile()
+    {
+        using var client = new HttpClient(new RangeHandler(new byte[] { 1, 2, 3, 4, 5 }) { WrongOffset = true });
+        var path = Path.GetTempFileName();
+        try
+        {
+            var prefix = new byte[] { 1, 2 };
+            await File.WriteAllBytesAsync(path, prefix);
+            await Assert.ThrowsAsync<HttpRequestException>(() => DownloadTransfer.CopyUrlToFileAsync(
+                client, "http://peer.test/file", path, prefix.Length, null, CancellationToken.None));
+            Assert.Equal(prefix, await File.ReadAllBytesAsync(path));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task Restart_RefusesChangedFileLengthEvenWithCorrectOffset()
+    {
+        using var client = new HttpClient(new RangeHandler(new byte[] { 1, 2, 3, 4, 5 }));
+        var path = Path.GetTempFileName();
+        try
+        {
+            var prefix = new byte[] { 1, 2 };
+            await File.WriteAllBytesAsync(path, prefix);
+            await Assert.ThrowsAsync<HttpRequestException>(() => DownloadTransfer.CopyUrlToFileAsync(
+                client, "http://peer.test/file", path, prefix.Length, null, CancellationToken.None, expectedTotal: 8));
+            Assert.Equal(prefix, await File.ReadAllBytesAsync(path));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void Restart_NeverSplicesAnotherCopyOfTheSameMovie()
+    {
+        var original = new FederatedSource { ServerId = "a", RemoteItemId = Guid.NewGuid() };
+        var entry = new FederatedCacheEntry { Sources = { new FederatedSource { ServerId = "b", RemoteItemId = original.RemoteItemId },
+            new FederatedSource { ServerId = "a", RemoteItemId = Guid.NewGuid() } } };
+        var job = new DownloadJob { ServerId = "a", RemoteItemId = original.RemoteItemId.ToString("N") };
+        Assert.Null(FederationDownloadService.ResumeSource(entry, job));
+        entry.Sources.Add(original);
+        Assert.Same(original, FederationDownloadService.ResumeSource(entry, job));
+    }
+
     private sealed class RangeHandler : HttpMessageHandler
     {
+        public bool WrongOffset { get; init; }
         private readonly byte[] _payload;
 
         public RangeHandler(byte[] payload) => _payload = payload;
@@ -87,7 +132,7 @@ public sealed class DownloadTransferTests
             {
                 Content = new ByteArrayContent(slice)
             };
-            response.Content.Headers.ContentRange = new ContentRangeHeaderValue(from, _payload.Length - 1, _payload.Length);
+            response.Content.Headers.ContentRange = new ContentRangeHeaderValue(WrongOffset ? 0 : from, _payload.Length - 1, _payload.Length);
             response.Headers.AcceptRanges.Add("bytes");
             return Task.FromResult(response);
         }

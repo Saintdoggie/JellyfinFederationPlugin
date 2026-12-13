@@ -204,7 +204,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 .ToDictionary(g => g.Key, g => g.First().Enabled && !IsOffline(g.Key), StringComparer.OrdinalIgnoreCase);
             var ids = servers.Values.All(live => live)
                 ? Array.Empty<Guid>()
-                : cache.GetAllEntries()
+                : cache.GetEntriesForAvailability()
                     .Where(entry => !entry.GetSourcesSnapshot().Any(source => servers.TryGetValue(source.ServerId, out var live) && live))
                     .Select(idOf)
                     .Distinct()

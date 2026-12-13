@@ -430,6 +430,35 @@ public class FederationRemoteUserAccessPushTests : IDisposable
         Assert.Equal("Friend not found.", message);
     }
 
+    [Theory]
+    [InlineData(ServerKind.JellyfinAccount)]
+    [InlineData(ServerKind.Plex)]
+    [InlineData(ServerKind.Companion)]
+    public async Task SetRemoteUserAccessRuleAsync_NonJellyfinFriend_DoesNotSaveOrNotify(ServerKind kind)
+    {
+        var server = new RemoteServer
+        {
+            Kind = kind,
+            Url = "https://remote.example",
+            ApiKey = "test-native-credential"
+        };
+        _plugin.Configuration.RemoteServers.Add(server);
+        var requests = 0;
+        UseFakeHttp(_ =>
+        {
+            requests++;
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+
+        var (success, _) = await _service.SetRemoteUserAccessRuleAsync(
+            server.Id, new RemoteUserAccessRule { RemoteUserId = "viewer", Mode = RemoteUserAccessMode.Blocked },
+            CancellationToken.None);
+
+        Assert.Equal(0, requests);
+        Assert.Empty(server.RemoteUserAccessRules);
+        Assert.False(success);
+    }
+
     [Fact]
     public async Task SetRemoteUserAccessRuleAsync_MissingRemoteUserId_Fails()
     {

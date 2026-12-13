@@ -1809,13 +1809,23 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <param name="cancellationToken">Cancellation token.</param>
         /// <param name="bulk">Whether this is part of a bulk download grant.</param>
         /// <param name="resumeFrom">Existing byte count on disk to resume from.</param>
-        public async Task DownloadToFileAsync(
+        public Task DownloadToFileAsync(
             string itemId,
             string destinationPath,
             IProgress<(long BytesRead, long? TotalBytes)>? progress,
             CancellationToken cancellationToken,
             bool bulk = false,
             long resumeFrom = 0)
+            => DownloadToFileAsync(itemId, destinationPath, progress, cancellationToken, bulk, resumeFrom, null);
+
+        internal async Task DownloadToFileAsync(
+            string itemId,
+            string destinationPath,
+            IProgress<(long BytesRead, long? TotalBytes)>? progress,
+            CancellationToken cancellationToken,
+            bool bulk,
+            long resumeFrom,
+            long? expectedTotal)
         {
             var item = await GetItemAsync(itemId, cancellationToken: cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
@@ -1850,7 +1860,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 destinationPath,
                 resumeFrom,
                 progress,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                expectedTotal).ConfigureAwait(false);
         }
 
         /// <summary>

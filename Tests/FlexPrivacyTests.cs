@@ -8,6 +8,36 @@ namespace Jellyfin.Plugin.Federation.Tests;
 
 public sealed class FlexPrivacyTests
 {
+    [Fact]
+    public async System.Threading.Tasks.Task ProtectedFlex_DeniesPlaintextAndInvalidProxyInsteadOfFallingBack()
+    {
+        using var invalid = FlexTransport.Create("not a URL");
+        await Assert.ThrowsAsync<System.Net.Http.HttpRequestException>(() => invalid.GetAsync("https://fixture.invalid/"));
+        using var restricted = FlexTransport.Create("http://127.0.0.1:1");
+        var denied = await Assert.ThrowsAsync<System.Net.Http.HttpRequestException>(() => restricted.GetAsync("http://127.0.0.1/"));
+        Assert.Contains("HTTPS", denied.Message);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task ProtectedFlex_ApiAndMediaUseConnectWithoutUserHeaders()
+    {
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        using var client = FlexTransport.Create("http://" + listener.LocalEndpoint);
+        using var timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var request = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, "https://media.invalid/Videos/sample/stream");
+        request.Headers.TryAddWithoutValidation("Authorization", "fixture-private-value");
+        var pending = client.SendAsync(request, timeout.Token);
+        using var connection = await listener.AcceptTcpClientAsync(timeout.Token);
+        using var stream = connection.GetStream();
+        using var reader = new System.IO.StreamReader(stream);
+        Assert.Equal("CONNECT media.invalid:443 HTTP/1.1", await reader.ReadLineAsync(timeout.Token));
+        while (await reader.ReadLineAsync(timeout.Token) is { Length: > 0 } line)
+            Assert.DoesNotContain("fixture-private-value", line);
+        await stream.WriteAsync("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"u8.ToArray(), timeout.Token);
+        await Assert.ThrowsAsync<System.Net.Http.HttpRequestException>(() => pending);
+    }
+
     private static RemoteServer Source() => new()
     {
         Id = "01234567-89ab-cdef-0123-456789abcdef", Kind = ServerKind.JellyfinAccount,

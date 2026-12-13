@@ -102,8 +102,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
             if (!_federationManager.IsFederatedItem(item))
             {
-                // A title this server owns: nothing, unless the device cannot play
-                // the own file as stored and a friend holds a copy it can.
+                // Jellyfin already provides the local file. Only resolve eligible alternatives.
                 return await FriendCopiesForOwnedTitleAsync(item, cancellationToken).ConfigureAwait(false);
             }
 
@@ -675,12 +674,9 @@ namespace Jellyfin.Plugin.Federation.Services
         internal Func<BaseItem, IReadOnlyList<MediaStream>> OwnStreams { get; set; } = item => item.GetMediaStreams();
 
         /// <summary>
-        /// Friends' copies of a title this server owns, offered beside the own file
-        /// only when the device cannot play the own file as stored and can play the
-        /// friend's copy as stored (see <see cref="OwnedTitleFriendCopies"/>). Never
-        /// offered for conversion: converting stays with the own file. Costs nothing
-        /// for a play whose device plays the own file, and nothing at all when the
-        /// automatic choice is off.
+        /// Resolve manual picks, playable fallbacks and linked upgrades for a
+        /// locally owned title (see <see cref="OwnedTitleFriendCopies"/>).
+        /// Only the local file may be offered for conversion.
         /// </summary>
         private async Task<IEnumerable<MediaSourceInfo>> FriendCopiesForOwnedTitleAsync(BaseItem item, CancellationToken cancellationToken)
         {
@@ -720,23 +716,16 @@ namespace Jellyfin.Plugin.Federation.Services
                 // server holds a clearly better copy. Everything else returns
                 // before any other server is asked.
                 var pick = context.Items.TryGetValue(OwnedTitleFriendCopies.PickKey, out var rawPick) ? rawPick as string : null;
-                var named = pick == null ? FederationPlaybackProfileFilter.GetRequestedMediaSourceId(context) : null;
-                var ownNeedsHelp = false;
-                IReadOnlyList<MediaStream>? ownStreams = null;
-                if (profile != null)
+                var named = pick == null ? RequestedMediaSourceId() : null;
+                if (named != null && offered?.Contains(named) != true)
                 {
-                    if (named != null && offered?.Contains(named) != true)
-                    {
-                        // The player named a copy that is not one of these (usually
-                        // the own file): Jellyfin answers with that copy alone.
-                        return Enumerable.Empty<MediaSourceInfo>();
-                    }
-
-                    ownStreams = OwnStreams(item);
-                    ownNeedsHelp = OwnedTitleFriendCopies.Wanted(config)
-                        && OwnedTitleFriendCopies.OwnFileNeedsHelp(DevicePlayFit.Evaluate(profile, item.Container, ownStreams, language));
+                    // Jellyfin answers a named source alone. A local stream or seek
+                    // can name it in the query or route without a device profile;
+                    // an earlier offer is no reason to preflight the peers again.
+                    return Enumerable.Empty<MediaSourceInfo>();
                 }
-                else if (offered == null || offered.Count == 0)
+
+                if (profile == null && (offered == null || offered.Count == 0))
                 {
                     return Enumerable.Empty<MediaSourceInfo>();
                 }
@@ -752,10 +741,31 @@ namespace Jellyfin.Plugin.Federation.Services
                     return Enumerable.Empty<MediaSourceInfo>();
                 }
 
+                var ownStreams = profile == null ? null : OwnStreams(item);
+                var ownFit = profile == null ? null : DevicePlayFit.Evaluate(profile, item.Container, ownStreams, language);
+                var ownNeedsHelp = ownFit != null && OwnedTitleFriendCopies.Wanted(config)
+                    && OwnedTitleFriendCopies.OwnFileNeedsHelp(ownFit);
+
+                // A version-list pick still needs alternatives if the own file
+                // might not play. Otherwise resolve only the selected peer, or
+                // the previous offers for a follow-up without a source id.
+                var selectedId = named ?? (ownFit?.Fit == PlayFit.Direct ? pick : null);
+                var requested = selectedId != null
+                    ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) { selectedId }
+                    : profile == null ? offered : null;
+                var snapshot = entry.GetSourcesSnapshot().Select(src => (Src: src, Id: BuildSourceId(src))).ToArray();
+                // Version-specific hashes require live metadata. Only prune when
+                // every requested id matches a plain catalogue source.
+                var knownPeers = requested != null && requested.IsSubsetOf(snapshot.Select(s => s.Id)) ? requested : null;
                 var better = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var candidates = new List<(FederatedSource Src, RemoteServer Server)>();
-                foreach (var src in entry.GetSourcesSnapshot())
+                foreach (var (src, baseId) in snapshot)
                 {
+                    if (knownPeers != null && !knownPeers.Contains(baseId))
+                    {
+                        continue;
+                    }
+
                     var server = _federationManager.GetServer(src.ServerId);
                     if (server is not { Enabled: true, Kind: ServerKind.Jellyfin }
                         || LinkCatalog.IsHiddenLinkedSource(server)
@@ -765,7 +775,6 @@ namespace Jellyfin.Plugin.Federation.Services
                         continue;
                     }
 
-                    var baseId = BuildSourceId(src);
                     if (profile != null
                         && server.Linked
                         && OwnedTitleFriendCopies.IsBetterCopy(ownStreams, item.TotalBitrate, src.MediaStreams, src.Bitrate))
@@ -793,10 +802,12 @@ namespace Jellyfin.Plugin.Federation.Services
                     return Enumerable.Empty<MediaSourceInfo>();
                 }
 
-                // The own file can always still be converted, so a slow friend is
-                // not worth holding up the play for.
+                // When the local file already plays as stored, allow half a
+                // second for an optional linked upgrade. Keep the full window
+                // for explicit choices, follow-ups, and possible playback help.
+                var upgradeOnly = ownFit?.Fit == PlayFit.Direct && pick == null && named == null;
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeout.CancelAfter(TimeSpan.FromSeconds(6));
+                timeout.CancelAfter(upgradeOnly ? TimeSpan.FromMilliseconds(500) : TimeSpan.FromSeconds(6));
                 var fetches = candidates.Select(c => FetchRemoteSourceAsync(c.Server, c.Src, userId, timeout.Token)).ToArray();
                 var paths = candidates.Select(c => BuildPlaybackPathAsync(c.Server, c.Src, entry.ItemType, userId, timeout.Token)).ToArray();
                 await Task.WhenAll(Task.WhenAll(fetches), Task.WhenAll(paths)).ConfigureAwait(false);
@@ -833,7 +844,8 @@ namespace Jellyfin.Plugin.Federation.Services
                         bool wanted;
                         if (profile == null)
                         {
-                            wanted = offered!.Contains(sourceId);
+                            wanted = offered!.Contains(sourceId)
+                                && (named == null || string.Equals(sourceId, named, StringComparison.OrdinalIgnoreCase));
                         }
                         else if (isPick)
                         {

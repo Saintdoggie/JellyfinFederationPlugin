@@ -79,15 +79,93 @@ namespace Jellyfin.Plugin.Federation.Services
         /// Used to look entries back up from a <c>FederationKey</c> provider id
         /// stamped on a materialized <see cref="MediaBrowser.Controller.Entities.BaseItem"/>.
         /// </summary>
-        public FederatedCacheEntry? GetEntryByKey(string key)
+        public FederatedCacheEntry? GetEntryByKey(string key) => GetEntryByKey(key, null);
+
+        internal FederatedCacheEntry? GetEntryByKey(string key, Func<FederatedCacheEntry, bool>? includeRaw)
         {
             if (string.IsNullOrEmpty(key))
             {
                 return null;
             }
 
-            _entries.TryGetValue(key, out var entry);
-            return entry;
+            return _entries.TryGetValue(key, out var entry) ? WithMovieCopies(entry, includeRaw) : null;
+        }
+
+        internal IEnumerable<FederatedCacheEntry> GetEntriesForAvailability() => _entries.Values.Select(e => WithMovieCopies(e, null));
+
+        private FederatedCacheEntry WithMovieCopies(FederatedCacheEntry entry, Func<FederatedCacheEntry, bool>? includeRaw)
+        {
+            if (!_movieCopies.TryGetValue(entry.MappingName, out var copies)
+                || !copies.TryGetValue(entry.Key, out var extra)) return entry;
+
+            var view = entry.Snapshot();
+            foreach (var rawKey in extra)
+            {
+                if (_entries.TryGetValue(rawKey, out var raw) && MovieIdentity.Untagged(raw)
+                    && MovieIdentity.From(raw.Metadata).Matches(MovieIdentity.From(entry.Metadata))
+                    && (includeRaw == null || includeRaw(raw)))
+                {
+                    view.Sources.AddRange(raw.GetSourcesSnapshot());
+                }
+            }
+
+            return view;
+        }
+
+        // Presentation only: the stored entries and source indexes are still independent.
+        // A new scrape, pruning a friend or switching dedup off can undo the grouping.
+        private readonly ConcurrentDictionary<string, Dictionary<string, List<string>>> _movieCopies = new(StringComparer.OrdinalIgnoreCase);
+
+        internal void GroupMovieCopies(string mapping, List<FederatedCacheEntry> entries, HashSet<string> hidden, bool enabled)
+        {
+            var groups = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            if (enabled)
+            {
+                var identified = entries.Where(e => e.ItemType == "Movie" && !IsRawKey(e.Key)).ToLookup(e => MovieIdentity.From(e.Metadata).Title);
+                foreach (var raw in entries.Where(MovieIdentity.Untagged))
+                {
+                    if (hidden.Contains(raw.Key)) continue;
+                    var id = MovieIdentity.From(raw.Metadata);
+                    var matches = identified[id.Title].Where(e => id.Matches(MovieIdentity.From(e.Metadata))).Take(2).ToArray();
+                    if (matches.Length != 1) continue;
+                    var target = matches[0];
+                    var source = raw.GetPrimarySource();
+                    if (source == null || target.GetSourcesSnapshot().Any(s => s.ServerId == source.ServerId)) continue;
+                    if (hidden.Contains(target.Key))
+                    {
+                        hidden.Add(raw.Key);
+                        continue;
+                    }
+
+                    if (!groups.TryGetValue(target.Key, out var keys)) groups[target.Key] = keys = new();
+                    keys.Add(raw.Key);
+                }
+            }
+
+            _movieCopies[mapping] = groups;
+            _rawMovies[mapping] = entries.Where(e => MovieIdentity.Untagged(e) && !hidden.Contains(e.Key))
+                .ToLookup(e => MovieIdentity.From(e.Metadata).Title, e => e.Key);
+            // Visible versions are hidden as standalone rows only, not from owned-title offers.
+            hidden.UnionWith(groups.Values.SelectMany(keys => keys));
+        }
+
+        private readonly ConcurrentDictionary<string, ILookup<string, string>> _rawMovies = new(StringComparer.OrdinalIgnoreCase);
+        internal volatile LocalMovieMatches LocalMovies = new();
+
+        internal IEnumerable<FederatedCacheEntry> RawMovieMatches(string mapping, MovieIdentity wanted, List<string>? hidden = null)
+        {
+            var keys = _rawMovies.TryGetValue(mapping, out var index) ? index[wanted.Title]
+                : GetEntriesForMapping(mapping).Where(MovieIdentity.Untagged).Select(e => e.Key);
+            foreach (var key in keys)
+            {
+                if (!_entries.TryGetValue(key, out var entry) || !MovieIdentity.Untagged(entry)
+                    || !wanted.Matches(MovieIdentity.From(entry.Metadata))) continue;
+
+                // A group can be hidden after the last sync, before its index is rebuilt.
+                if (hidden is { Count: > 0 } && _movieCopies.TryGetValue(mapping, out var groups)
+                    && hidden.Any(target => target != null && groups.TryGetValue(target, out var copies) && copies.Contains(key))) continue;
+                yield return entry;
+            }
         }
 
         /// <summary>

@@ -37,6 +37,35 @@ public sealed class JellyfinAccountCatalogProviderTests
         private static HttpResponseMessage Reply(string text) => new(HttpStatusCode.OK) { Content = new StringContent(text) };
     }
 
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void Restart_PreservesUnrestrictedVersusExplicitlyDeniedLibraryAccess(int count)
+    {
+        var server = new RemoteServer { Kind = ServerKind.JellyfinAccount, AllowedExternalLibraryIds = count switch
+        {
+            -1 => null, 0 => new(), _ => new() { Id }
+        } };
+        var xml = new System.Xml.Serialization.XmlSerializer(typeof(RemoteServer));
+        using var stream = new System.IO.MemoryStream();
+        xml.Serialize(stream, server);
+        stream.Position = 0;
+        var restored = (RemoteServer)xml.Deserialize(stream)!;
+        Assert.Equal(server.AllowedExternalLibraryIds, restored.AllowedExternalLibraryIds);
+    }
+
+    [Fact]
+    public async Task MissingFlexPoster_NeverRequestsAnUntaggedFrame()
+    {
+        var stub = new Stub();
+        var provider = new JellyfinAccountCatalogProvider(new HttpClient(stub));
+        var server = await provider.LoginAsync("https://fixture.invalid", "viewer", "", CancellationToken.None);
+        using var response = await provider.GetPrimaryImageResponseAsync(server!, Id, CancellationToken.None);
+        Assert.Null(response);
+        Assert.Equal(3, stub.Calls);
+    }
+
     [Fact]
     public async Task BlankPasswordUsesOrdinaryLoginAndOneWayProxy()
     {

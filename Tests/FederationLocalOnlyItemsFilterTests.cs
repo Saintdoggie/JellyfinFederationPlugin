@@ -192,9 +192,13 @@ public class FederationLocalOnlyItemsFilterTests
         cache.UpsertByProviderId("Movies", "imdb", "tt2", Dto("On both", "tt2"), "up", Guid.NewGuid(), 1, "Movie");
         var onlyOff = cache.UpsertByProviderId("Movies", "imdb", "tt3", Dto("On the switched-off one", "tt3"), "off", Guid.NewGuid(), 0, "Movie");
         var unchecked_ = cache.UpsertByProviderId("Movies", "imdb", "tt4", Dto("Not checked yet", "tt4"), "new", Guid.NewGuid(), 0, "Movie");
+        var movie = new MediaBrowser.Model.Dto.BaseItemDto { Name = "Grouped", ProductionYear = 2010, RunTimeTicks = TimeSpan.FromMinutes(90).Ticks };
+        var grouped = cache.UpsertByProviderId("Movies", "imdb", "tt5", movie, "down", Guid.NewGuid(), 0, "Movie");
+        cache.UpsertRaw("Movies", "up", Guid.NewGuid(), movie, 1, "Movie");
+        cache.GroupMovieCopies("Movies", cache.GetEntriesForMapping("Movies").ToList(), new(), true);
         var ids = new Dictionary<FederatedCacheEntry, Guid>
         {
-            [onlyOffline] = Guid.NewGuid(), [both] = Guid.NewGuid(), [onlyOff] = Guid.NewGuid(), [unchecked_] = Guid.NewGuid()
+            [onlyOffline] = Guid.NewGuid(), [both] = Guid.NewGuid(), [onlyOff] = Guid.NewGuid(), [unchecked_] = Guid.NewGuid(), [grouped] = Guid.NewGuid()
         };
         var config = new Jellyfin.Plugin.Federation.Configuration.PluginConfiguration
         {

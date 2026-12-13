@@ -753,7 +753,7 @@ namespace Jellyfin.Plugin.Federation.Api
             // information and what makes showing a badge worth the pixels.
             var items = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var unavailableIds = new List<string>();
-            foreach (var entry in _federationManager.GetAllEntries())
+            foreach (var entry in _federationManager.Cache.GetEntriesForAvailability())
             {
                 var id = _federationManager.ComputeItemId(entry).ToString("N");
                 if (items.ContainsKey(id))
@@ -2748,7 +2748,8 @@ namespace Jellyfin.Plugin.Federation.Api
         }
 
         /// <summary>
-        /// Admin-triggered: pages through this server's own local, non-federated
+        /// Incoming mode lists only federated items for local hiding. By default,
+        /// pages through this server's own local, non-federated
         /// catalog with cover art, for the settings page's "Catalog" picker - the
         /// one place an admin can browse everything they own by cover art and pick
         /// what to stop sharing, rather than knowing an exact name to type into
@@ -2761,7 +2762,7 @@ namespace Jellyfin.Plugin.Federation.Api
         /// </summary>
         [HttpGet("BrowseLocalItems")]
         [Authorize(Policy = "RequiresElevation")]
-        public IActionResult BrowseLocalItems([FromQuery] string? query, [FromQuery] string? type, [FromQuery] int startIndex = 0, [FromQuery] int limit = 60)
+        public IActionResult BrowseLocalItems([FromQuery] string? query, [FromQuery] string? type, [FromQuery] int startIndex = 0, [FromQuery] int limit = 60, [FromQuery] bool incoming = false)
         {
             try
             {
@@ -2795,7 +2796,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 itemQuery.Limit = 5000;
 
                 var result = _libraryManager.GetItemsResult(itemQuery);
-                var localOnly = PrepareLocalCatalog(result.Items);
+                var localOnly = PrepareLocalCatalog(result.Items, incoming);
 
                 var config = Plugin.Instance?.Configuration;
                 var globallyExcluded = config?.GloballyExcludedItemIds ?? new List<string>();
@@ -2814,7 +2815,8 @@ namespace Jellyfin.Plugin.Federation.Api
                         type = i.GetType().Name,
                         year = i.ProductionYear,
                         dateCreated = i.DateCreated,
-                        hiddenFromEveryone = globallyExcluded.Any(x => string.Equals(x, idString, StringComparison.OrdinalIgnoreCase)),
+                        sourceName = incoming ? FederationLibraryManager.GetServerNameFromTags(i.Tags) : null,
+                        hiddenFromEveryone = !incoming && globallyExcluded.Any(x => string.Equals(x, idString, StringComparison.OrdinalIgnoreCase)),
                         excludedFriendNames = excludedFriends
                     };
                 }).ToList();
@@ -3440,7 +3442,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 return BadRequest(new { error = $"This server kind ({server.Kind}) isn't supported." });
             }
 
-            var libraries = await provider.GetLibrariesAsync(server, cancellationToken).ConfigureAwait(false);
+            var libraries = await provider.GetAllLibrariesAsync(server, cancellationToken).ConfigureAwait(false);
             var allowed = server.AllowedExternalLibraryIds;
             var result = libraries.Select(lib => new
             {
@@ -6646,14 +6648,16 @@ namespace Jellyfin.Plugin.Federation.Api
                 {
                     using var request = new HttpRequestMessage(HttpMethod.Get, url);
                     if (FlexPrivacy.IsFlex(server)) JellyfinAccountCatalogProvider.Authorize(request, server);
-                    using var response = await BrowseImageHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+                    using var imageDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    imageDeadline.CancelAfter(TimeSpan.FromSeconds(15));
+                    using var response = await (FlexPrivacy.IsFlex(server) ? FlexTransport.Client : BrowseImageHttpClient).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, imageDeadline.Token).ConfigureAwait(false);
                     if (!response.IsSuccessStatusCode
                         || !BrowseImagePolicy.TryGetContentType(response.Content.Headers.ContentType?.MediaType, out var contentType))
                     {
                         return (rawId, (string?)null, false);
                     }
 
-                    var bytes = await HttpContentReader.ReadBytesAsync(response.Content, BrowseImagePolicy.MaximumBytes, cancellationToken).ConfigureAwait(false);
+                    var bytes = await HttpContentReader.ReadBytesAsync(response.Content, BrowseImagePolicy.MaximumBytes, imageDeadline.Token).ConfigureAwait(false);
                     if (bytes.Length == 0)
                     {
                         return (rawId, (string?)null, false);
@@ -6769,14 +6773,16 @@ namespace Jellyfin.Plugin.Federation.Api
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, imageUrl);
                 if (FlexPrivacy.IsFlex(server)) JellyfinAccountCatalogProvider.Authorize(request, server);
-                using var response = await BrowseImageHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+                using var imageDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                imageDeadline.CancelAfter(TimeSpan.FromSeconds(15));
+                using var response = await (FlexPrivacy.IsFlex(server) ? FlexTransport.Client : BrowseImageHttpClient).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, imageDeadline.Token).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode
                     || !BrowseImagePolicy.TryGetContentType(response.Content.Headers.ContentType?.MediaType, out var contentType))
                 {
                     return NotFound();
                 }
 
-                var bytes = await HttpContentReader.ReadBytesAsync(response.Content, BrowseImagePolicy.MaximumBytes, cancellationToken).ConfigureAwait(false);
+                var bytes = await HttpContentReader.ReadBytesAsync(response.Content, BrowseImagePolicy.MaximumBytes, imageDeadline.Token).ConfigureAwait(false);
                 return bytes.Length == 0 ? NotFound() : File(bytes, contentType);
             }
             catch (Exception ex)
@@ -7166,11 +7172,12 @@ namespace Jellyfin.Plugin.Federation.Api
         #endregion
 
         internal static List<MediaBrowser.Controller.Entities.BaseItem> PrepareLocalCatalog(
-            IEnumerable<MediaBrowser.Controller.Entities.BaseItem> items)
+            IEnumerable<MediaBrowser.Controller.Entities.BaseItem> items, bool incoming = false)
             => items
-                .Where(i => FederationLibraryManager.GetFederationKey(i) == null)
+                .Where(i => (FederationLibraryManager.GetFederationKey(i) != null) == incoming)
                 .OrderByDescending(i => i.DateCreated)
                 .ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(i => i.Id)
                 .ToList();
 
         internal static bool HasEquivalentLocalCopy(

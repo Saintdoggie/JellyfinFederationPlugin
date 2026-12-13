@@ -853,7 +853,20 @@ namespace Jellyfin.Plugin.Federation.Configuration
         /// before this field existed would silently lose access to content it
         /// already had a working sync for.
         /// </summary>
+        [System.Xml.Serialization.XmlIgnore]
         public List<string>? AllowedExternalLibraryIds { get; set; }
+
+        // XmlSerializer initializes an omitted List<T> to an empty list on load.
+        // An array preserves the distinction between never restricted and explicitly
+        // deny-all, while retaining the legacy XML element and JSON API contract.
+        [System.Text.Json.Serialization.JsonIgnore]
+        [System.Xml.Serialization.XmlArray("AllowedExternalLibraryIds")]
+        [System.Xml.Serialization.XmlArrayItem("string")]
+        public string[]? ExternalLibraryIdsXml
+        {
+            get => AllowedExternalLibraryIds?.ToArray();
+            set => AllowedExternalLibraryIds = value == null ? null : new List<string>(value);
+        }
 
         /// <summary>
         /// Gets or sets the friendly name for this server.

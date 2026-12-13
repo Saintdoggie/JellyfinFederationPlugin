@@ -332,6 +332,13 @@ def smoke():
             # host-mapped port. Everything else is a receiver path.
             host = urllib.parse.urlsplit(url).netloc
             return (source_base if host == f'{names[0]}:8096' else base), path_only(url)
+        def proxy_path(url):
+            parts = urllib.parse.urlsplit(url)
+            # Generic PlaybackInfo can return the receiver's persisted loopback Path.
+            receiver_hosts = ('', urllib.parse.urlsplit(base).netloc, '127.0.0.1:8096', f'{names[1]}:8096')
+            qa.check(parts.netloc in receiver_hosts
+                and parts.path == '/Plugins/Federation/Stream', 'Proxy playback did not use the receiver gateway')
+            return path_only(url)
         for mode in ('Direct','Proxy'):
             settings = qa.request(base, '/Plugins/Federation/Configuration', admin)
             settings['RemoteServers'][0]['StreamingMode'] = mode
@@ -350,13 +357,14 @@ def smoke():
                 qa.check(not body and int(head['Content-Length'])==len(payload), 'HEAD differs')
                 _, ranged = qa.request(host, stream, {**headers,'Range':'bytes=137-648'}, expected=206, raw=True)
                 qa.check(ranged==payload[137:649], 'Seek range differs')
-            old_host, old_path = host, stream
+            if mode == 'Proxy':
+                old_proxy_path = proxy_path(playable['Path'])  # Last PlaybackInfo above is the viewer's.
             print(f'PEER PASS: {mode} native metadata, admin/viewer full playback, HEAD and seek ranges', flush=True)
         stage = 'viewer rule and old-capability revocation'
         result = qa.request(source_base, f'/Plugins/Federation/Friends/{source_friend}/RemoteUserRule', source_admin,
             {'RemoteUserId':viewer_id,'RemoteUserName':'qa-viewer','Mode':'Blocked'})
         qa.check(result['success'], 'Viewer revocation failed')
-        qa.request(old_host, old_path, viewer, expected=403, raw=True)
+        qa.request(base, old_proxy_path, viewer, expected=403, raw=True)
         info = qa.request(base, f'/Items/{item_id}/PlaybackInfo', admin)
         qa.check(qa.request(*target(info['MediaSources'][0]['Path']), admin, raw=True)[1]==payload, 'Viewer revocation blocked admin')
         stage = 'viewer rule hides titles, not just playback'
@@ -612,18 +620,42 @@ def smoke():
             qa.request(base, '/Sessions/Playing/Stopped', viewer, {**play, 'PlaySessionId': 'qa-play-3'}, expected=204)
             qa.request(source_base, '/Plugins/Federation/Settings/Viewers', source_admin, {'ShareViewersWithFriends': True, 'ShowFriendsViewers': True})
             print('PEER PASS: friends\' viewers show on the owner\'s dashboard (name (friend), position, pause, stop), not for blocked viewers or with the owner\'s switch off; Playback Info connection; hardware shared', flush=True)
-        stage = 'disable, outage, cache retention and stable recovery'
+        stage = 'disable source'
         settings = qa.request(base, '/Plugins/Federation/Configuration', admin)
         settings['RemoteServers'][0]['Enabled'] = False
         qa.request(base, '/Plugins/Federation/Configuration', admin, settings)
-        qa.request(old_host, old_path, viewer, expected=403, raw=True)
+        qa.request(base, old_proxy_path, viewer, expected=403, raw=True)
         refreshed()
         qa.check(not movies(base, admin) and not movies(base, viewer), 'Disabled source remains visible')
         settings['RemoteServers'][0]['Enabled'] = True
         qa.request(base, '/Plugins/Federation/Configuration', admin, settings)
         qa.wait_for(refreshed, 'Reenabled source did not return')
+        resume_path = None
+        if not OLD_SOURCE:
+            stage = 'pre-restart device download'
+            # Use a new viewer so the owner cannot reuse an earlier download permit.
+            qa.request(base, '/Users/New', admin, {'Name': 'qa-resume'})
+            resume_login = qa.request(base, '/Users/AuthenticateByName', auth_header, {'Username': 'qa-resume', 'Pw': ''})
+            qa.check(not resume_login['User']['Policy']['IsAdministrator'], 'Resume viewer is elevated')
+            resume_viewer = {'Authorization': 'MediaBrowser Token="' + resume_login['AccessToken'] + '"'}
+            set_mode('Direct')
+            status, headers, _ = no_redirect(base, f'/Items/{item_id}/Download', resume_viewer)
+            qa.check(status == 302, 'Could not get a device download before restart')
+            location = headers['Location']
+            parts = urllib.parse.urlsplit(location)
+            query = urllib.parse.parse_qs(parts.query)
+            qa.check(parts.netloc == f'{names[0]}:8096' and parts.path.startswith('/Plugins/Federation/DirectStream/')
+                and query.get('download') == ['true'] and query.get('token'), 'Restart download did not redirect to the owner')
+            resume_path = path_only(location)
+            prefix_headers, prefix = qa.request(source_base, resume_path, {'Range': 'bytes=0-136'}, expected=206, raw=True)
+            qa.check(prefix_headers.get('Content-Range') == f'bytes 0-136/{len(payload)}' and prefix == payload[:137],
+                'Wrong pre-restart download range')
+            # The saved direct URL belongs to the owner; keep the receiver in
+            # Proxy mode for the existing offline and playback recovery checks.
+            set_mode('Proxy')
         cache = list(config.rglob('federation-cache.json'))[0]
         snapshot = json.loads(cache.read_text())
+        stage = 'owner stop and receiver outage probes'
         qa.run(['podman','stop','-t','2',names[0]])
         for _ in range(2): qa.request(base, '/Plugins/Federation/Availability/Rescan', admin, {})
         # Since 0.0.184 titles already in the library are kept while their server
@@ -633,24 +665,36 @@ def smoke():
         qa.check(qa.request(base, f'/Items/{item_id}?userId={viewer_id}', viewer)['Id'] == item_id, 'Offline source titles were dropped from the library')
         refreshed()
         qa.check(json.loads(cache.read_text())==snapshot, 'Outage erased cached catalog')
+        stage = 'owner restart and public API readiness'
         qa.run(['podman','start',names[0]])
+        source_base = 'http://' + qa.run(['podman', 'port', names[0], '8096/tcp'])
         qa.wait_for(lambda: qa.request(source_base, '/System/Info/Public'), 'Source restart failed')
+        stage = 'receiver recovery after owner restart'
         def listed_again():
             # Lists leave the titles out until a check has seen the server again.
             qa.request(base, '/Plugins/Federation/Availability/Rescan', admin, {})
             return movies(base, viewer)
         recovered = qa.wait_for(listed_again, 'Source titles did not return')
         qa.check(recovered[0]['Id']==item_id, 'Recovery changed identity')
-        # Titles stay listed while offline (0.0.184), so wait for a playable source.
+        # A listed title does not guarantee the owner's media can be served yet.
         def playable_again():
             qa.request(base, '/Plugins/Federation/Availability/Rescan', admin, {})
             return qa.request(base, f'/Items/{item_id}/PlaybackInfo', viewer).get('MediaSources') or None
         sources = qa.wait_for(playable_again, 'Recovered source never became playable')
+        recovered_path = proxy_path(sources[0]['Path'])
         def recovered_playback():
-            _, body = qa.request(*target(sources[0]['Path']), viewer, raw=True)
+            _, body = qa.request(base, recovered_path, viewer, raw=True)
             return body == payload or None
         qa.wait_for(recovered_playback, 'Recovery playback failed or Jellyfin did not finish stream initialization')
-        print('PEER PASS: viewer-only revocation, old URL denial, disabled/offline hiding, catalog retention and stable-ID recovery', flush=True)
+        print('PEER PASS: viewer-only revocation, old URL denial, disabled/offline hiding, catalog retention and stable-ID Proxy playback recovery', flush=True)
+        if resume_path:
+            # Public system info may answer before media streaming is ready.
+            # Now fetch from the saved owner URL without asking for a new permit.
+            stage = 'device download resume after owner restart'
+            suffix_headers, suffix_bytes = qa.request(source_base, resume_path, {'Range': 'bytes=137-'}, expected=206, raw=True)
+            qa.check(suffix_headers.get('Content-Range') == f'bytes 137-{len(payload) - 1}/{len(payload)}'
+                and prefix + suffix_bytes == payload, 'Restart changed the resumed download')
+            print('PEER PASS: device download resumed on its original URL after source restart; byte-identical file', flush=True)
         if not OLD_SOURCE:
             # Last: a server download replaces the friend's title with the local file.
             stage = 'server downloads land in the chosen library'

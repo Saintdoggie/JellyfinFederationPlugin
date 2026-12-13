@@ -92,9 +92,23 @@ def smoke():
             qa.request(base,'/Plugins/Federation/Refresh',admin,{})
             return movies(base,admin)
         imported = qa.wait_for(refreshed,'Flex catalog did not import')[0]
+        stage = 'incoming catalog and poster'
+        page = qa.request(base, '/Plugins/Federation/BrowseLocalItems?type=Movie&incoming=true&startIndex=0&limit=1', admin)
+        qa.check(len(page['items']) == 1 and page['items'][0]['id'] == imported['Id'], 'Incoming hide picker did not list the Flex film')
+        qa.request(base, '/Plugins/Federation/BrowseLocalItems?incoming=true', viewer, expected=403, raw=True)
+        qa.check(not qa.request(base, '/Plugins/Federation/BrowseLocalItems?type=Movie', admin)['items'], 'Incoming item leaked into outgoing sharing')
+        if not native.get('ImageTags', {}).get('Primary'):
+            _, cover = qa.request(base, f'/Items/{imported["Id"]}/Images/Primary', viewer, raw=True)
+            qa.check(cover == (qa.REPO / 'Web/cover-unavailable.png').read_bytes(), 'Missing art did not use the neutral local cover')
         stage = 'encrypted address restart'
         qa.run(['podman','restart',names[1]])
         qa.wait_for(lambda: qa.request(base, '/Plugins/Federation/TestServer', admin, {'Id':friend}).get('success'), 'Encrypted address failed after restart')
+        stage = 'library consent after restart'
+        again = qa.request(base, '/Plugins/Federation/GetRemoteLibraries', admin)['servers']
+        qa.check(any(s['serverId'] == friend and any(l['id'] == library['id'] for l in s['libraries']) for s in again),
+                 'Receiver restart lost Flex library access')
+        qa.check(qa.request(base, '/Plugins/Federation/RefreshServer', admin, {'ServerId':friend})['Success'],
+                 'Fresh Flex import failed after restart')
         stage = 'playback'
         for headers in (admin, viewer):
             info = qa.request(base, f'/Items/{imported["Id"]}/PlaybackInfo', headers)

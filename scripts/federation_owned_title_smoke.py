@@ -135,10 +135,19 @@ def smoke():
         def movies(url, headers):
             return qa.request(url, '/Items?Recursive=true&IncludeItemTypes=Movie&Fields=MediaSources,ProviderIds', headers)['Items']
         for server in servers:
-            qa.wait_for(lambda: [m for m in movies(server['base'], server['admin']) if m.get('ProviderIds', {}).get('Imdb')],
-                        'A server did not scan its title with the id from the file name')
-        qa.wait_for(lambda: len([m for m in movies(base, admin) if m.get('ProviderIds', {}).get('Imdb')]) == 2 or None,
-                    'The receiver did not scan both of its titles')
+            # Library creation can coincide with the startup scan on 12.4. If
+            # it misses the new folder, schedule another scan after startup.
+            expected = {'tt9912346'} if server is friend else {'tt9912346', 'tt9912347'}
+            attempts = 0
+            def scanned():
+                nonlocal attempts
+                rows = movies(server['base'], server['admin'])
+                if {(m.get('ProviderIds') or {}).get('Imdb') for m in rows} == expected and len(rows) == len(expected):
+                    return True
+                attempts += 1
+                if attempts in (5, 25):
+                    qa.request(server['base'], '/Library/Refresh', server['admin'], method='POST', expected=204)
+            qa.wait_for(scanned, 'A server did not scan all fixture titles with the expected provider ids')
         own = next(m for m in movies(base, admin) if m['ProviderIds']['Imdb'] == 'tt9912346')
 
         stage = 'friendship and a shared library; the friend copy of an owned title is not added'

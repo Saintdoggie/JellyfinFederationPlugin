@@ -9,6 +9,56 @@ namespace Jellyfin.Plugin.Federation.Tests;
 public class OwnedTitleFriendCopiesTests
 {
     [Fact]
+    public void DiscFallback_PreservesNumericSequels_AndRejectsConflictingMetadata()
+    {
+        var cache = new FederationItemCache(Microsoft.Extensions.Logging.Abstractions.NullLogger<FederationItemCache>.Instance);
+        var config = new PluginConfiguration { LibraryMappings = new() { new LibraryMapping { Enabled = true, LocalLibraryName = "Movies" } } };
+        var film = new MediaBrowser.Controller.Entities.Movies.Movie { Name = "Film 2", RunTimeTicks = TimeSpan.FromMinutes(90).Ticks,
+            ProductionYear = 1998, ProviderIds = new() { ["Imdb"] = "tt22" } };
+        var raw = cache.UpsertRaw("Movies", "peer", Guid.NewGuid(), new MediaBrowser.Model.Dto.BaseItemDto
+        { Name = "Film 2_t00", ProductionYear = 2026, RunTimeTicks = film.RunTimeTicks }, 0, "Movie");
+        cache.LocalMovies.Add(film);
+        Assert.Equal(raw.Key, OwnedTitleFriendCopies.FindEntry(cache, config, film)?.Key);
+        config.HiddenFederatedItemIds.Add(raw.Key.ToUpperInvariant());
+        Assert.Null(OwnedTitleFriendCopies.FindEntry(cache, config, film));
+        config.HiddenFederatedItemIds.Clear();
+        raw.Metadata.ProviderIds = new() { ["Imdb"] = "tt77" };
+        Assert.Null(OwnedTitleFriendCopies.FindEntry(cache, config, film));
+        raw.Metadata.ProviderIds = null;
+        raw.Metadata.Name = "Film 3_t00";
+        Assert.Null(OwnedTitleFriendCopies.FindEntry(cache, config, film));
+    }
+
+    [Fact]
+    public void IdentifiedMovie_OffersOnlyVisibleUnambiguousVersionsOnAnOwnedTitle()
+    {
+        var cache = new FederationItemCache(Microsoft.Extensions.Logging.Abstractions.NullLogger<FederationItemCache>.Instance);
+        var config = new PluginConfiguration { LibraryMappings = new() { new LibraryMapping { Enabled = true, LocalLibraryName = "Movies" } } };
+        var film = new MediaBrowser.Controller.Entities.Movies.Movie { Name = "Film", ProductionYear = 1998,
+            RunTimeTicks = TimeSpan.FromMinutes(90).Ticks, ProviderIds = new() { ["Imdb"] = "tt22" } };
+        var dto = new MediaBrowser.Model.Dto.BaseItemDto { Name = film.Name, ProductionYear = film.ProductionYear, RunTimeTicks = film.RunTimeTicks };
+        var tagged = cache.UpsertByProviderId("Movies", "imdb", "tt22", dto, "peer", Guid.NewGuid(), 0, "Movie");
+        cache.LocalMovies.Add(film);
+        var raw = cache.UpsertRaw("Movies", "other", Guid.NewGuid(), dto, 1, "Movie");
+        config.HiddenFederatedItemIds.Add(tagged.Key);
+        cache.GroupMovieCopies("Movies", cache.GetEntriesForMapping("Movies").ToList(), new(config.HiddenFederatedItemIds), true);
+        Assert.Null(OwnedTitleFriendCopies.FindEntry(cache, config, film));
+
+        config.HiddenFederatedItemIds.Clear();
+        cache.GroupMovieCopies("Movies", cache.GetEntriesForMapping("Movies").ToList(), new(), true);
+        string[] Offers() => OwnedTitleFriendCopies.FindEntry(cache, config, film)!.GetSourcesSnapshot().Select(s => s.ServerId).ToArray();
+        Assert.Equal(new[] { "peer", "other" }, Offers());
+        config.HiddenFederatedItemIds.Add(tagged.Key.ToUpperInvariant());
+        Assert.Null(OwnedTitleFriendCopies.FindEntry(cache, config, film));
+        config.HiddenFederatedItemIds.Clear();
+        config.HiddenFederatedItemIds.Add(raw.Key);
+        Assert.Equal(new[] { "peer" }, Offers());
+        config.HiddenFederatedItemIds.Clear();
+        cache.LocalMovies.Add(new MediaBrowser.Controller.Entities.Movies.Movie { Id = Guid.NewGuid(), Name = film.Name, ProductionYear = film.ProductionYear, RunTimeTicks = film.RunTimeTicks });
+        Assert.Equal(new[] { "peer" }, Offers());
+    }
+
+    [Fact]
     public void Wanted_FollowsTheAutomaticChoice_AndNeedsMerging()
     {
         Assert.False(OwnedTitleFriendCopies.Wanted(null));

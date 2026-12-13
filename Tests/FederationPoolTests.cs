@@ -957,6 +957,45 @@ public class FederationPoolTests : IDisposable
         Assert.Equal("http://bob.example/Plugins/Federation/Pools/RejectNotice", capturedUrl);
     }
 
+    [Theory]
+    [InlineData("accept")]
+    [InlineData("reject")]
+    [InlineData("broadcast")]
+    public async Task PoolNotices_DoNotUseFlexCredentials(string notification)
+    {
+        var flex = new RemoteServer
+        {
+            Kind = ServerKind.JellyfinAccount,
+            Url = "https://flex.example",
+            ApiKey = "test-account-token",
+            FederationId = "former-peer"
+        };
+        _plugin.Configuration.RemoteServers.Add(flex);
+        var pool = _service.CreatePool("Movie Night");
+        pool.Members.Add(new PoolMember { FederationId = flex.FederationId, Url = flex.Url });
+        _plugin.Configuration.IncomingPoolInvites.Add(new PoolInvite
+        {
+            Id = "invite-1", PoolId = pool.Id, RemoteServerId = flex.FederationId, RemoteServerUrl = flex.Url
+        });
+
+        var requests = 0;
+        UseFakeHttp(_ =>
+        {
+            requests++;
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+        var (success, _) = notification switch
+        {
+            "accept" => await _service.AcceptPoolInviteAsync("invite-1", CancellationToken.None),
+            "reject" => await _service.RejectPoolInviteAsync("invite-1", CancellationToken.None),
+            "broadcast" => await _service.SetPoolIconAsync(pool.Id, null, CancellationToken.None),
+            _ => throw new ArgumentOutOfRangeException(nameof(notification))
+        };
+
+        Assert.Equal(0, requests);
+        Assert.Equal(notification != "accept", success);
+    }
+
     [Fact]
     public void HandlePoolAcceptNotice_Success_AddsMemberToLocalPoolAndClearsOutgoingInvite()
     {

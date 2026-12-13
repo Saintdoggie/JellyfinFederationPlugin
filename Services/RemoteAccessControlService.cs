@@ -195,7 +195,13 @@ namespace Jellyfin.Plugin.Federation.Services
                 return true;
             }
 
-            officialRating = FederationRating.Resolve(cache, server.Id, remoteItemId, officialRating);
+            // Shared paths, automatic selection and retries may be evaluating a
+            // different cut than the card's primary movie. Resolve the candidate's
+            // own entry (or parent), not the presentation group's rating.
+            if (cache?.TryGetLocalKeyForRemoteItem(server.Id, remoteItemId) != null)
+            {
+                officialRating = FederationRating.Resolve(cache, server.Id, remoteItemId, null);
+            }
             foreach (var rule in server.FriendUserAccessRules)
             {
                 if (IsRemoteItemOrAncestorListed(cache, server.Id, remoteItemId, rule.BlockedItemIds))

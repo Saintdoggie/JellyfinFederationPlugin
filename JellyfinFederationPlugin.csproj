@@ -7,9 +7,9 @@
     <RootNamespace>Jellyfin.Plugin.Federation</RootNamespace>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
     <Nullable>enable</Nullable>
-    <Version>0.0.241</Version>
-    <AssemblyVersion>0.0.241.0</AssemblyVersion>
-    <FileVersion>0.0.241.0</FileVersion>
+    <Version>0.0.242</Version>
+    <AssemblyVersion>0.0.242.0</AssemblyVersion>
+    <FileVersion>0.0.242.0</FileVersion>
     <!-- Keep the catalog DLL reproducible when its archive/checksum are committed. -->
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <EnableSourceLink>false</EnableSourceLink>
@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Web\admin\configPage.html" />
+    <EmbeddedResource Include="Web\cover-unavailable.png" LogicalName="Federation.CoverUnavailable.png" />
     <EmbeddedResource Include="Web\admin\addinPage.html" />
     <EmbeddedResource Include="integrations\catalog.json" />
     <EmbeddedResource Include="Web\client\federation-badge.js" />

@@ -1116,7 +1116,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 return (false, $"This pool already has the maximum of {MaxPoolMembers} members.");
             }
 
-            var friend = config.RemoteServers.FirstOrDefault(s => s.FederationId == entry.RemoteServerId);
+            var friend = config.RemoteServers.FirstOrDefault(s => s.FederationId == entry.RemoteServerId && s.Kind == ServerKind.Jellyfin);
             if (friend == null || string.IsNullOrEmpty(friend.ApiKey))
             {
                 config.IncomingPoolInvites.Remove(entry);
@@ -1186,7 +1186,7 @@ namespace Jellyfin.Plugin.Federation.Services
             config.IncomingPoolInvites.Remove(entry);
             Plugin.Instance.SaveConfiguration();
 
-            var friend = config.RemoteServers.FirstOrDefault(s => s.FederationId == entry.RemoteServerId);
+            var friend = config.RemoteServers.FirstOrDefault(s => s.FederationId == entry.RemoteServerId && s.Kind == ServerKind.Jellyfin);
             if (friend != null && !string.IsNullOrEmpty(friend.ApiKey))
             {
                 try
@@ -1335,7 +1335,8 @@ namespace Jellyfin.Plugin.Federation.Services
 
             foreach (var member in pool.Members.Where(m => m.FederationId != selfId && m.FederationId != excludeFederationId))
             {
-                var friend = config.RemoteServers.FirstOrDefault(s => s.FederationId == member.FederationId && !s.IsThroughLink);
+                var friend = config.RemoteServers.FirstOrDefault(s => s.FederationId == member.FederationId
+                    && s.Kind == ServerKind.Jellyfin && !s.IsThroughLink);
                 if (friend == null || string.IsNullOrEmpty(friend.ApiKey))
                 {
                     continue;
@@ -1885,7 +1886,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             var config = Plugin.Instance!.Configuration;
             var server = config.RemoteServers.FirstOrDefault(s => s.Id == remoteServerId);
-            if (server == null)
+            if (server == null || server.Kind != ServerKind.Jellyfin)
             {
                 return (false, "Friend not found.");
             }
@@ -2128,7 +2129,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             // A friend used through a linked server is that server's friendship:
             // removing it here must never end it there.
-            if (server.Kind == ServerKind.JellyfinAccount || server.IsThroughLink || string.IsNullOrEmpty(server.Url) || string.IsNullOrEmpty(server.ApiKey))
+            if (server.Kind != ServerKind.Jellyfin || server.IsThroughLink || string.IsNullOrEmpty(server.Url) || string.IsNullOrEmpty(server.ApiKey))
             {
                 return;
             }

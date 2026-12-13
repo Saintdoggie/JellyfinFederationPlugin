@@ -559,7 +559,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 var transferId = srcServer.Kind == ServerKind.Jellyfin
                     ? source.RemoteItemId.ToString()
-                    : entry.Metadata.RemoteNativeId;
+                    : entry.GetNativeId(source);
                 if (string.IsNullOrEmpty(transferId))
                 {
                     FailPermanently(job, "Could not resolve this item's id on the remote server - try refreshing the library.");
@@ -855,7 +855,8 @@ namespace Jellyfin.Plugin.Federation.Services
             string destinationPath,
             IProgress<(long BytesRead, long? TotalBytes)> progress,
             CancellationToken cancellationToken,
-            long resumeFrom = 0)
+            long resumeFrom,
+            long? expectedTotal)
         {
             return DownloadTransfer.CopyUrlToFileAsync(
                 BrowseDownloadHttpClient,
@@ -863,7 +864,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 destinationPath,
                 resumeFrom,
                 progress,
-                cancellationToken);
+                cancellationToken,
+                expectedTotal);
         }
 
         /// <summary>Checks a requested destination before anything is queued. Null when fine.</summary>
@@ -958,8 +960,10 @@ namespace Jellyfin.Plugin.Federation.Services
 
         private void ResumeJob(DownloadJob job)
         {
-            if (_cancellationSources.ContainsKey(job.OperationId))
+            var cts = new CancellationTokenSource();
+            if (!_cancellationSources.TryAdd(job.OperationId, cts))
             {
+                cts.Dispose();
                 return;
             }
 
@@ -970,10 +974,14 @@ namespace Jellyfin.Plugin.Federation.Services
             DownloadProgressTracker.Restore(ToProgress(job));
             DownloadProgressTracker.Resume(job.OperationId);
 
-            var cts = new CancellationTokenSource();
-            _cancellationSources[job.OperationId] = cts;
             _ = Task.Run(() => RunQueuedJobAsync(job, cts.Token));
         }
+
+        internal static FederatedSource? ResumeSource(FederatedCacheEntry? entry, DownloadJob job)
+            => Guid.TryParse(job.RemoteItemId, out var remoteId) && remoteId != Guid.Empty
+                ? entry?.GetSourcesSnapshot().FirstOrDefault(s => s.RemoteItemId == remoteId
+                    && string.Equals(s.ServerId, job.ServerId, StringComparison.OrdinalIgnoreCase))
+                : null;
 
         private async Task RunQueuedJobAsync(DownloadJob job, CancellationToken cancellationToken)
         {
@@ -1025,12 +1033,11 @@ namespace Jellyfin.Plugin.Federation.Services
                             var entry = string.IsNullOrEmpty(job.FederationKey)
                                 ? null
                                 : _federationManager.Cache.GetEntryByKey(job.FederationKey);
-                            var source = entry?.GetSourcesSnapshot()
-                                .FirstOrDefault(s => string.Equals(s.ServerId, job.ServerId, StringComparison.OrdinalIgnoreCase))
-                                ?? entry?.GetPrimarySource();
+                            var source = ResumeSource(entry, job);
                             if (entry == null || source == null)
                             {
-                                PauseJob(job, "Paused — the catalog entry is missing; it will retry after the next sync.");
+                                PauseJob(job, "Paused — waiting for the original copy to return to the catalog.");
+                                ScheduleRetry(job);
                                 return;
                             }
 
@@ -1135,7 +1142,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     throw new InvalidOperationException("Source server is not configured.");
                 }
 
-                await client.DownloadToFileAsync(remoteId, partialPath, progress, cancellationToken, bulk, resumeFrom).ConfigureAwait(false);
+                await client.DownloadToFileAsync(remoteId, partialPath, progress, cancellationToken, bulk, resumeFrom, job.TotalBytes).ConfigureAwait(false);
                 return;
             }
 
@@ -1148,7 +1155,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 throw new InvalidOperationException("Could not resolve a download URL from the remote server.");
             }
 
-            await DownloadUrlToFileAsync(MarkExternalDownload(url, bulk), partialPath, progress, cancellationToken, resumeFrom).ConfigureAwait(false);
+            await DownloadUrlToFileAsync(MarkExternalDownload(url, bulk), partialPath, progress, cancellationToken, resumeFrom, job.TotalBytes).ConfigureAwait(false);
         }
 
         private bool ShouldHoldForOfflineServer(RemoteServer server, DownloadJob job)

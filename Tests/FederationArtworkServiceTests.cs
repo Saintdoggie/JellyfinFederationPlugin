@@ -293,6 +293,49 @@ public sealed class FederationArtworkServiceTests : IDisposable
             It.IsAny<CancellationToken>()), Times.Once);
     }
 
+    [Fact]
+    public async Task MissingMovieCover_UsesEmbeddedPoster_NotAFrame_AndSkipsRepeatWrites()
+    {
+        var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+        var entry = cache.UpsertRaw("Movies", "missing", Guid.NewGuid(), new BaseItemDto { Name = "Film" }, 0, "Movie");
+        var clients = Mock.Of<IRemoteServerClientFactory>();
+        var manager = new FederationLibraryManager(Mock.Of<ILibraryManager>(), NullLogger<FederationLibraryManager>.Instance,
+            clients, cache, new WanBandwidthMonitor(NullLogger<WanBandwidthMonitor>.Instance, clients),
+            Mock.Of<MediaBrowser.Controller.Persistence.IMediaStreamRepository>());
+        var images = new Mock<IProviderManager>();
+        var item = new Movie { Name = "Film" };
+        var service = new FederationArtworkService(NullLogger<FederationArtworkService>.Instance, manager,
+            new ExternalCatalogRegistry(Array.Empty<IExternalCatalogProvider>()), images.Object);
+        Assert.True(await service.SyncPrimaryImageAsync(item, entry, CancellationToken.None));
+        images.Verify(p => p.SaveImage(item, It.Is<Stream>(s => s is MemoryStream), "image/png", ImageType.Primary,
+            null, It.IsAny<CancellationToken>()), Times.Once);
+        MediaBrowser.Controller.Entities.BaseItemExtensions.SetImagePath(item, ImageType.Primary,
+            new MediaBrowser.Model.IO.FileSystemMetadata { FullName = "/cached/poster.png", LastWriteTimeUtc = DateTime.UtcNow });
+        Assert.False(await service.SyncPrimaryImageAsync(item, entry, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task FlexEpisodes_DoNotDownloadThousandsOfVideoStillsAsCovers()
+    {
+        var server = new RemoteServer { Id = "flex", Kind = ServerKind.JellyfinAccount, Enabled = true };
+        _plugin.Configuration.RemoteServers.Add(server);
+        var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+        var id = Guid.NewGuid();
+        var entry = cache.UpsertRaw("TV", server.Id, id, new BaseItemDto { Name = "Episode" }, 0, "Episode");
+        entry.SetNativeId(server.Id, id, id.ToString("N"));
+        entry.GetPrimarySource()!.PrimaryImageTag = "still";
+        var clients = Mock.Of<IRemoteServerClientFactory>();
+        var manager = new FederationLibraryManager(Mock.Of<ILibraryManager>(), NullLogger<FederationLibraryManager>.Instance,
+            clients, cache, new WanBandwidthMonitor(NullLogger<WanBandwidthMonitor>.Instance, clients),
+            Mock.Of<MediaBrowser.Controller.Persistence.IMediaStreamRepository>());
+        var provider = new Mock<IExternalCatalogProvider>();
+        provider.SetupGet(p => p.Kind).Returns(ServerKind.JellyfinAccount);
+        var service = new FederationArtworkService(NullLogger<FederationArtworkService>.Instance, manager,
+            new ExternalCatalogRegistry(new[] { provider.Object }), Mock.Of<IProviderManager>());
+        Assert.False(await service.SyncPrimaryImageAsync(new MediaBrowser.Controller.Entities.TV.Episode(), entry, CancellationToken.None));
+        provider.Verify(p => p.GetPrimaryImageResponseAsync(It.IsAny<RemoteServer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     private sealed class FakeExternalProvider : IExternalCatalogProvider
     {
         public ServerKind Kind => ServerKind.Plex;

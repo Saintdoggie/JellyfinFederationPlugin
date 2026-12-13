@@ -876,7 +876,7 @@ function pagingHarness(kind, { fallback = false } = {}) {
     ...(fallback ? {} : { IntersectionObserver: FakeIntersectionObserver })
   };
   const api = new Function('fedFetch', 'q', 'window', 'kind', `
-    var catalogItems = [], catalogQuery = '', catalogType = 'Movie', catalogStartIndex = 0;
+    var catalogItems = [], catalogQuery = '', catalogType = 'Movie', catalogStartIndex = 0, catalogScope = 'outgoing';
     var catalogTotal = 0, catalogLoaded = false, catalogSelected = {}, catalogLoading = false, catalogSentinelObserver = null;
     var catalogRequestEpoch = 0, catalogHasMore = false, catalogFailed = false;
     var browseState = {serverId:'A',libraryId:'lib',mediaType:'Movie',startIndex:0,pageSize:60,items:[],seriesEpisodes:[]};
@@ -915,6 +915,43 @@ function pagingHarness(kind, { fallback = false } = {}) {
 }
 
 const catalogBatch = (offset, count) => Array.from({ length: count }, (_, i) => ({ id: 'id' + (offset + i), name: 'Item ' + (offset + i) }));
+
+test('Hide titles keeps its action bar before the infinite grid and exposes an incoming scope', () => {
+  const dom = new JSDOM(configPage);
+  const document = dom.window.document;
+  const scope = document.getElementById('fedCatalogScope');
+  assert.deepEqual(Array.from(scope.options, option => option.value), ['outgoing', 'incoming']);
+  const bar = document.getElementById('fedCatalogActionBar');
+  const grid = document.getElementById('fedCatalogGrid');
+  assert.ok(bar.compareDocumentPosition(grid) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING);
+  assert.equal(document.getElementById('fedCatalogSelectedCount').getAttribute('role'), 'status');
+  dom.window.close();
+});
+
+test('Hide titles submits selections from unloaded result pages and keeps failed IDs for retry', async () => {
+  const posts = [];
+  const writes = [];
+  const source = ['catalogSelectedIds', 'applyCatalogHideBatch'].map(extractConfigFunction).join('\n');
+  const state = new Function('fedFetch', 'writes', `
+    var catalogScope = 'incoming', catalogBusy = false;
+    var catalogSelected = {'earlier-page': true, 'current-page': true, 'failed-page': true};
+    function readJson(r) { return r.json(); }
+    function setCatalogStatus(message) { writes.push(message); }
+    function updateCatalogActionBar() {}
+    function loadHiddenItems() {}
+    function loadCatalog() { return Promise.resolve(); }
+    ${source}
+    return { apply: applyCatalogHideBatch, selection: catalogSelectedIds };
+  `)((url, options) => {
+    const id = JSON.parse(options.body).ItemId;
+    posts.push([url, id]);
+    return Promise.resolve({ json: async () => ({ success: id !== 'failed-page' }) });
+  }, writes);
+  await state.apply('incoming');
+  assert.deepEqual(posts, ['earlier-page', 'current-page', 'failed-page'].map(id => ['/Plugins/Federation/HiddenItems/Hide', id]));
+  assert.deepEqual(state.selection(), ['failed-page']);
+  assert.match(writes.at(-1), /2 hidden.*1.*retry/i);
+});
 
 for (const kind of ['catalog', 'browse']) {
   test(kind + ' rearms for multiple bounded pages and stops on exhaustion', async () => {
@@ -1445,7 +1482,8 @@ function catalogHideUserHarness(options) {
   const selected = {};
   (options.selectedIds || ['new-id']).forEach((id) => { selected[id] = true; });
   const api = new Function('fedFetch', 'q', `
-    var catalogSelected = ${JSON.stringify(selected)};
+    var catalogSelected = ${JSON.stringify(selected)}, catalogScope = 'outgoing', catalogBusy = false;
+    function updateCatalogActionBar() {}
     var currentConfig = ${JSON.stringify(options.currentConfig)};
     var remoteUsersCache = { 'friend-1': { users: [{ id: 'kid', name: 'Kiddo' }] } };
     var catalogBlockedItemIdsByUser = ${JSON.stringify(options.cache || {})};

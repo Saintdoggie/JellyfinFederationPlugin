@@ -282,8 +282,11 @@ namespace Jellyfin.Plugin.Federation.Services
                     continue;
                 }
 
-                if (requestingUserGuid.HasValue
-                    && !_accessControl.IsAllowed(server, requestingUserGuid, mappingName, src.RemoteItemId))
+                var allowed = requestingUserGuid.HasValue
+                    ? _accessControl.IsAllowed(server, requestingUserGuid, mappingName, src.RemoteItemId)
+                    : RemoteAccessControlService.IsAllowedForEveryConfiguredUser(
+                        server, mappingName, src.RemoteItemId, entry.Metadata.OfficialRating, _federationManager.Cache);
+                if (!allowed)
                 {
                     continue;
                 }
@@ -766,10 +769,14 @@ namespace Jellyfin.Plugin.Federation.Services
                         }
 
                         var attemptWatch = Stopwatch.StartNew();
-                        using var remoteResp = await ProxyHttpClient.SendAsync(
+                        var transport = privateFlex ? HttpClientOverride ?? FlexTransport.Client : ProxyHttpClient;
+                        using var headerDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        if (privateFlex) headerDeadline.CancelAfter(TimeSpan.FromSeconds(30));
+                        using var remoteResp = await transport.SendAsync(
                             remoteReq,
                             HttpCompletionOption.ResponseHeadersRead,
-                            cancellationToken).ConfigureAwait(false);
+                            headerDeadline.Token).ConfigureAwait(false);
+                        headerDeadline.CancelAfter(Timeout.InfiniteTimeSpan);
                         var headersMs = attemptWatch.ElapsedMilliseconds;
                         var firstByteLogged = false;
 
@@ -917,6 +924,13 @@ namespace Jellyfin.Plugin.Federation.Services
                                 // A suffix request has no absolute bounds until the
                                 // source answers. Resume within that actual range.
                                 rangeEnd = remoteResp.Content.Headers.ContentRange.To ?? rangeEnd;
+                            }
+                            else if (remoteResp.StatusCode == System.Net.HttpStatusCode.OK)
+                            {
+                                // The upstream ignored the requested range. Its full body
+                                // starts at zero and is not bounded by the original seek.
+                                rangeStart = 0;
+                                rangeEnd = null;
                             }
 
                             headersSent = true;

@@ -48,7 +48,8 @@ namespace Jellyfin.Plugin.Federation.Services
             string destinationPath,
             long resumeFrom,
             IProgress<(long BytesRead, long? TotalBytes)>? progress,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            long? expectedTotal = null)
         {
             if (resumeFrom < 0)
             {
@@ -75,7 +76,19 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
-            var partial = resumeFrom > 0 && response.StatusCode == HttpStatusCode.PartialContent;
+            var partial = response.StatusCode == HttpStatusCode.PartialContent;
+            if (partial)
+            {
+                var range = response.Content.Headers.ContentRange;
+                if (range == null || !string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase)
+                    || range.From != resumeFrom || !range.To.HasValue || !range.Length.HasValue
+                    || (resumeFrom > 0 && expectedTotal is > 0 && range.Length != expectedTotal)
+                    || range.To.Value != range.Length.Value - 1
+                    || (response.Content.Headers.ContentLength is long size && size != range.Length.Value - resumeFrom))
+                {
+                    throw new HttpRequestException("Source returned a different byte range. Keeping the partial download.");
+                }
+            }
             if (!partial)
             {
                 if (resumeFrom > 0 && response.StatusCode == HttpStatusCode.OK)
@@ -129,6 +142,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 await fileStream.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
                 totalRead += read;
                 progress?.Report((totalRead, totalBytes));
+            }
+
+            if (totalBytes.HasValue && totalRead != totalBytes.Value)
+            {
+                throw new HttpRequestException("Download ended before the advertised file size was received.");
             }
 
             progress?.Report((totalRead, totalBytes));

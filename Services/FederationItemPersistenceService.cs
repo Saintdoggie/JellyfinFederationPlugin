@@ -319,6 +319,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 // and removed if it already exists. Purely local; never touches the
                 // cache or is communicated to the friend server.
                 var hiddenKeys = new HashSet<string>(config?.HiddenFederatedItemIds ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+                _federationManager.Cache.GroupMovieCopies(mapping.LocalLibraryName, desired, hiddenKeys, dedupKeys.Count > 0);
+                desired = desired.Select(e => _federationManager.Cache.GetEntryByKey(e.Key) ?? e).ToList();
 
                 _logger.LogInformation(
                     "[Federation] Debug {Name}: localProviderIds collected={LocalProviderIdCount}, hiddenKeys={HiddenKeyCount}, offlineServers={OfflineCount} [{OfflineIds}]",
@@ -1230,14 +1232,15 @@ namespace Jellyfin.Plugin.Federation.Services
             lock (_localIdsLock)
             {
                 _localIdsMemo = (DateTime.UtcNow, signature, ids);
+                _federationManager.Cache.LocalMovies = ids.Movies;
             }
 
             return ids;
         }
 
-        private HashSet<string> CollectServerWideLocalProviderIds(List<string> dedupKeys)
+        private LocalMovieIndex CollectServerWideLocalProviderIds(List<string> dedupKeys)
         {
-            var localProviderIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var localProviderIds = new LocalMovieIndex();
             if (dedupKeys.Count == 0)
             {
                 return localProviderIds;
@@ -1271,11 +1274,17 @@ namespace Jellyfin.Plugin.Federation.Services
 
             foreach (var item in allItems)
             {
-                if (FederationLibraryManager.GetFederationKey(item) != null || item.ProviderIds == null)
+                if (FederationLibraryManager.GetFederationKey(item) != null)
                 {
                     continue;
                 }
 
+                if (item is MediaBrowser.Controller.Entities.Movies.Movie movie && movie.RunTimeTicks is > 0)
+                {
+                    localProviderIds.Movies.Add(movie);
+                }
+
+                if (item.ProviderIds == null) continue;
                 foreach (var key in dedupKeys)
                 {
                     if (FederationLibraryManager.TryGetProviderId(item.ProviderIds, key, out var val))
@@ -1375,9 +1384,20 @@ namespace Jellyfin.Plugin.Federation.Services
             return sources.All(s => offlineServerIds.Contains(s.ServerId));
         }
 
-        private static bool HasLocalMatch(FederatedCacheEntry? entry, List<string> dedupKeys, IReadOnlySet<string> localProviderIds)
+        private sealed class LocalMovieIndex() : HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            if (entry == null || dedupKeys.Count == 0 || localProviderIds.Count == 0 || entry.Metadata.ProviderIds == null)
+            internal LocalMovieMatches Movies { get; } = new();
+        }
+
+        internal static bool HasLocalMatch(FederatedCacheEntry? entry, List<string> dedupKeys, IReadOnlySet<string> localProviderIds)
+        {
+            if (entry == null || dedupKeys.Count == 0) return false;
+            if (localProviderIds is LocalMovieIndex index && MovieIdentity.Untagged(entry))
+            {
+                return index.Movies.UniqueId(MovieIdentity.From(entry.Metadata)).HasValue;
+            }
+
+            if (localProviderIds.Count == 0 || entry.Metadata.ProviderIds == null)
             {
                 return false;
             }

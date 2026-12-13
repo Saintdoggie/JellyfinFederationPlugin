@@ -16,7 +16,7 @@ namespace Jellyfin.Plugin.Federation.Services;
 /// <summary>A one-way connection using an explicitly supplied ordinary Jellyfin account.</summary>
 public sealed class JellyfinAccountCatalogProvider : IExternalCatalogProvider
 {
-    private static readonly HttpClient Http = new(FederationHttp.Handler(useCookies: false)) { Timeout = TimeSpan.FromSeconds(25) };
+    private static HttpClient Http => FlexTransport.Client;
     private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true, Converters = { new JsonStringEnumConverter(), new JellyfinGuidConverter() } };
     private readonly HttpClient _http;
     public JellyfinAccountCatalogProvider() : this(Http) { }
@@ -76,25 +76,41 @@ public sealed class JellyfinAccountCatalogProvider : IExternalCatalogProvider
 
     public async Task<IReadOnlyList<ExternalItem>?> GetAllItemsAsync(RemoteServer server, string libraryId, CancellationToken ct)
     {
-        if (!Guid.TryParse(libraryId, out var parent)) return null;
+        if (!Guid.TryParse(libraryId, out var parent) || parent == Guid.Empty) return null;
         var items = new List<ExternalItem>();
         var seen = new HashSet<Guid>();
-        const int size = 200;
-        for (var start = 0; start < 1_000_000; start += size)
+        const int pageSize = 1_000;
+        const int maxItems = 1_000_000;
+        const int maxPages = 5_000;
+        int? expectedTotal = null;
+        var start = 0;
+        for (var pageNumber = 0; pageNumber < maxPages; pageNumber++)
         {
-            var page = await GetAsync<ItemPage>(server, $"/Items?UserId={server.UserId}&ParentId={parent:N}&Recursive=true&IncludeItemTypes=Movie,Series,Season,Episode&Fields=Overview,ProviderIds,People,Genres,Studios,Tags,MediaSources,MediaStreams,DateCreated,ParentId&SortBy=SortName&StartIndex={start}&Limit={size}", ct).ConfigureAwait(false);
-            if (page?.Items == null || page.TotalRecordCount == null || page.Items.Length > size) return null;
-            foreach (var item in page.Items)
+            var page = await GetAsync<ItemPage>(server,
+                $"/Items?UserId={server.UserId}&ParentId={parent:N}&Recursive=true&IncludeItemTypes=Movie,Series,Season,Episode"
+                + $"&EnableUserData=false&Fields=Overview,ProviderIds,Genres,Studios,Tags,MediaStreams,DateCreated,ParentId&SortBy=SortName&StartIndex={start}&Limit={pageSize}",
+                ct, catalogPage: true).ConfigureAwait(false);
+            if (page?.Items is not { } rows || page.TotalRecordCount is not int total
+                || total is < 0 or > maxItems || rows.Length > pageSize) return null;
+            // Null means the snapshot could not be completed; the sync must not prune from it.
+            expectedTotal ??= total;
+            var end = start + rows.Length;
+            if (total != expectedTotal || end > total || (end < total && rows.Length == 0)) return null;
+            foreach (var item in rows)
             {
-                if (item.Id == Guid.Empty || !seen.Add(item.Id)) return null;
+                if (item == null || item.Id == Guid.Empty || !seen.Add(item.Id)
+                    || item.Type is not (BaseItemKind.Movie or BaseItemKind.Series or BaseItemKind.Season or BaseItemKind.Episode)
+                    || item.MediaStreams?.Any(s => s == null) == true
+                    || item.MediaSources?.Any(s => s == null || s.MediaStreams?.Any(m => m == null) == true) == true) return null;
                 item.Path = null;
                 item.MediaSources = item.MediaSources?.Select(SafeSource).ToArray();
                 foreach (var stream in item.MediaStreams ?? Array.Empty<MediaBrowser.Model.Entities.MediaStream>()) FederationLibraryManager.RedactStreamPath(stream);
                 items.Add(new ExternalItem(item, item.Id.ToString("N")));
             }
-            if (start + page.Items.Length >= page.TotalRecordCount)
+            ct.ThrowIfCancellationRequested();
+            if (end == total)
                 return items.OrderBy(i => i.Dto.Type == BaseItemKind.Series ? 0 : i.Dto.Type == BaseItemKind.Season ? 1 : 2).ToArray();
-            if (page.Items.Length != size) return null;
+            start = end;
         }
         return null;
     }
@@ -132,10 +148,12 @@ public sealed class JellyfinAccountCatalogProvider : IExternalCatalogProvider
     public async Task<HttpResponseMessage?> GetPrimaryImageResponseAsync(RemoteServer server, string nativeId, CancellationToken ct)
     {
         if (!Guid.TryParse(nativeId, out var id) || !ValidAddress(server.Url) || !ValidToken(server.ApiKey)) return null;
-        if (await GetAsync<BaseItemDto>(server, $"/Users/{server.UserId}/Items/{id:N}", ct).ConfigureAwait(false) == null) return null;
+        var item = await GetAsync<BaseItemDto>(server, $"/Users/{server.UserId}/Items/{id:N}?Fields=PrimaryImageAspectRatio", ct).ConfigureAwait(false);
+        if (item?.ImageTags?.ContainsKey(MediaBrowser.Model.Entities.ImageType.Primary) != true
+            || (item.Type is BaseItemKind.Movie or BaseItemKind.Series or BaseItemKind.Season && item.PrimaryImageAspectRatio is >= 1)) return null;
         try
         {
-            using var request = Request(server, HttpMethod.Get, $"/Items/{id:N}/Images/Primary");
+            using var request = Request(server, HttpMethod.Get, $"/Items/{id:N}/Images/Primary?maxWidth={FederationArtworkService.PrimaryImageMaxWidth}");
             return await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is HttpRequestException || ex is OperationCanceledException && !ct.IsCancellationRequested) { return null; }
@@ -155,25 +173,66 @@ public sealed class JellyfinAccountCatalogProvider : IExternalCatalogProvider
         request.Headers.TryAddWithoutValidation("Authorization", auth);
     }
 
-    private async Task<T?> GetAsync<T>(RemoteServer server, string path, CancellationToken ct) where T : class
+    private async Task<T?> GetAsync<T>(RemoteServer server, string path, CancellationToken ct, bool catalogPage = false) where T : class
     {
         if (!ValidAddress(server.Url) || !Guid.TryParse(server.UserId, out _) || !ValidToken(server.ApiKey)) return null;
         using var request = Request(server, HttpMethod.Get, path);
-        return await ReadAsync<T>(request, ct).ConfigureAwait(false);
+        return await ReadAsync<T>(request, ct, catalogPage ? () => Request(server, HttpMethod.Get, path) : null).ConfigureAwait(false);
     }
 
-    private async Task<T?> ReadAsync<T>(HttpRequestMessage request, CancellationToken ct) where T : class
+    private async Task<T?> ReadAsync<T>(HttpRequestMessage request, CancellationToken ct, Func<HttpRequestMessage>? retryCatalogPage = null) where T : class
     {
+        var catalogPage = retryCatalogPage != null;
+        // One wall-clock budget covers headers, body, and any retry for this page.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(catalogPage ? 90 : 25));
         try
         {
-            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            limit.CancelAfter(TimeSpan.FromSeconds(25));
-            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, limit.Token).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode) return null;
-            var body = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, limit.Token).ConfigureAwait(false);
-            return JsonSerializer.Deserialize<T>(body, Json);
+            var maxAttempts = catalogPage ? 2 : 1;
+            for (var attempt = 0; attempt < maxAttempts; attempt++)
+            {
+                deadline.Token.ThrowIfCancellationRequested();
+                using var retry = attempt == 0 ? null : retryCatalogPage!();
+                using var attemptLimit = catalogPage ? CancellationTokenSource.CreateLinkedTokenSource(deadline.Token) : null;
+                attemptLimit?.CancelAfter(TimeSpan.FromSeconds(60));
+                var token = attemptLimit?.Token ?? deadline.Token;
+                var retryDelay = TimeSpan.FromMilliseconds(250);
+                var canRetry = attempt + 1 < maxAttempts;
+                try
+                {
+                    using var response = await _http.SendAsync(retry ?? request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    if (response.IsSuccessStatusCode)
+                    {
+                        const int flexPageJsonLimit = 16 * 1024 * 1024;
+                        var body = await HttpContentReader.ReadBytesAsync(response.Content,
+                            catalogPage ? flexPageJsonLimit : HttpContentReader.CatalogJsonLimit, token).ConfigureAwait(false);
+                        token.ThrowIfCancellationRequested();
+                        var result = JsonSerializer.Deserialize<T>(body, Json);
+                        token.ThrowIfCancellationRequested();
+                        return result;
+                    }
+                    if (!canRetry || (int)response.StatusCode is not (408 or 429 or 500 or 502 or 503 or 504)) return null;
+                    var retryAfter = response.Headers.RetryAfter;
+                    var serverDelay = retryAfter?.Delta ?? (retryAfter?.Date - DateTimeOffset.UtcNow);
+                    if (serverDelay > TimeSpan.FromSeconds(5)) return null;
+                    if (serverDelay > retryDelay) retryDelay = serverDelay.Value;
+                }
+                catch (Exception ex) when (ex is JsonException or System.IO.InvalidDataException)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    return null;
+                }
+                catch (Exception ex) when (ex is HttpRequestException or System.IO.IOException or OperationCanceledException)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (!canRetry || deadline.IsCancellationRequested) return null;
+                }
+                await Task.Delay(retryDelay, deadline.Token).ConfigureAwait(false);
+            }
         }
-        catch (Exception ex) when (ex is HttpRequestException or JsonException or System.IO.IOException || ex is OperationCanceledException && !ct.IsCancellationRequested) { return null; }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
+        return null;
     }
 
     private sealed class JellyfinGuidConverter : JsonConverter<Guid>

@@ -635,6 +635,96 @@ public class FederationStreamHandlerTests : IDisposable
     }
 
     [Theory]
+    [InlineData("bytes=311-", false)]
+    [InlineData("bytes=311-400000", false)]
+    [InlineData("bytes=311-400000", true)]
+    public async Task OriginalVideo_IgnoredSeekResumesTheFullResponseFromTheLastWrittenByte(string seekRange, bool idleStall)
+    {
+        const int cut = 123456;
+        var readStalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var neverResumes = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var expected = new byte[2 * OriginalMediaReadAhead.MinimumBytes];
+        new Random(37).NextBytes(expected);
+        var ranges = new System.Collections.Generic.List<string?>();
+        using var client = new HttpClient(new FakeHandler(request =>
+        {
+            ranges.Add(request.Headers.Range?.ToString());
+            if (ranges.Count == 1)
+            {
+                var content = new StreamContent(idleStall
+                    ? new PausedSource(expected, cut, readStalled, neverResumes.Task)
+                    : new MemoryStream(expected[..cut]));
+                content.Headers.ContentLength = expected.Length;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+            }
+
+            // Serve exactly what the relay asked for, even if its cursor is wrong.
+            var range = Assert.Single(request.Headers.Range!.Ranges);
+            var start = (int)range.From!.Value;
+            var end = (int)(range.To ?? (expected.Length - 1));
+            var resumed = new ByteArrayContent(expected[start..(end + 1)]);
+            resumed.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(start, end, expected.Length);
+            return new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = resumed };
+        }));
+        FederationStreamHandler.HttpClientOverride = client;
+        var (request, response, body) = MakeContext(seekRange);
+        request.Method = HttpMethods.Get;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+
+        await _handler.HandleOriginalMediaGatewayAsync("http://localhost/Videos/item/stream?Static=true",
+            request, response, deadline.Token, "test");
+
+        Assert.False(deadline.IsCancellationRequested);
+        Assert.Equal(idleStall, readStalled.Task.IsCompletedSuccessfully);
+        Assert.Equal(new[] { seekRange, $"bytes={cut}-" }, ranges);
+        Assert.Equal(StatusCodes.Status200OK, response.StatusCode);
+        Assert.Equal(expected.Length, response.ContentLength);
+        Assert.Equal(expected, body.ToArray());
+    }
+
+    [Fact]
+    public async Task OriginalVideo_ClientCancelsAStalledSeekWithoutResuming()
+    {
+        const int start = 311;
+        const int cut = 123456;
+        var expected = new byte[2 * OriginalMediaReadAhead.MinimumBytes];
+        new Random(38).NextBytes(expected);
+        var stalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var written = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var neverResumes = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        using var upstream = new PausedSource(expected, cut, stalled, neverResumes.Task);
+        using var downstream = new DrainReserveStream(stalled.Task, cut, written);
+        using var client = new HttpClient(new FakeHandler(_ =>
+        {
+            calls++;
+            var content = new StreamContent(upstream);
+            content.Headers.ContentLength = expected.Length;
+            content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(start,
+                start + expected.Length - 1, start + expected.Length);
+            return new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = content };
+        }));
+        FederationStreamHandler.HttpClientOverride = client;
+        var lifetime = new SpyRequestLifetimeFeature();
+        var context = new DefaultHttpContext();
+        context.Features.Set<IHttpRequestLifetimeFeature>(lifetime);
+        context.Request.Method = HttpMethods.Get;
+        context.Request.Headers.Range = $"bytes={start}-";
+        context.Response.Body = downstream;
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var relay = _handler.HandleOriginalMediaGatewayAsync("http://localhost/Videos/item/stream?Static=true",
+            context.Request, context.Response, cancellation.Token, "test");
+        await written.Task.WaitAsync(cancellation.Token);
+        cancellation.Cancel();
+        await relay.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(1, calls);
+        Assert.True(lifetime.AbortCalled);
+        Assert.Equal(expected[..cut], downstream.ToArray());
+    }
+
+    [Theory]
     [InlineData(120_000_000, 30_000_000)]
     [InlineData(8_000_000, 2_000_000)]
     [InlineData(null, 0)]
@@ -1225,6 +1315,89 @@ public class FederationStreamHandlerTests : IDisposable
         Assert.Equal("tok-stale-2", relayTokens[1]);
         Assert.Equal(2, mintCount);
         Assert.Equal(remoteBytes.Length, body.Length);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task RejectedStaticStreamToken_OnlyFallsBackToASiblingAllowedForEveryUser(bool restricted, bool grouped)
+    {
+        var primary = _plugin.Configuration.RemoteServers.Single();
+        var sibling = new RemoteServer { Id = "sibling", Url = "https://sibling.example", ApiKey = "peer-token", Enabled = true };
+        if (restricted)
+        {
+            sibling.FriendUserAccessRules.Add(new RemoteUserAccessRule
+            {
+                RemoteUserId = Guid.NewGuid().ToString("N"),
+                MaxAllowedRating = "PG-13"
+            });
+        }
+
+        _plugin.Configuration.RemoteServers.Add(sibling);
+        var primaryId = Guid.NewGuid();
+        var siblingId = Guid.NewGuid();
+        var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+        if (grouped)
+        {
+            var film = new MediaBrowser.Model.Dto.BaseItemDto { Name = "Example", OfficialRating = "PG", RunTimeTicks = TimeSpan.FromMinutes(101).Ticks };
+            var disc = new MediaBrowser.Model.Dto.BaseItemDto { Name = "Example_t00", OfficialRating = "R", RunTimeTicks = film.RunTimeTicks };
+            var identified = cache.UpsertByProviderId("Movies", "imdb", "tt-group", film, primary.Id, primaryId, 0, "Movie");
+            var raw = cache.UpsertRaw("Movies", sibling.Id, siblingId, disc, 1, "Movie");
+            cache.GroupMovieCopies("Movies", new() { identified, raw }, new(), true);
+            Assert.Equal(2, cache.GetEntryByKey(identified.Key)!.GetSourcesSnapshot().Length);
+        }
+        else
+        {
+            foreach (var (server, id) in new[] { (primary, primaryId), (sibling, siblingId) })
+            {
+                cache.UpsertByProviderId("Movies", "imdb", "tt-static-sibling", new MediaBrowser.Model.Dto.BaseItemDto
+                {
+                    Id = id, Name = "Shared movie", OfficialRating = "R"
+                }, server.Id, id, 0, "Movie");
+            }
+        }
+
+        var primaryMints = 0;
+        var siblingMints = 0;
+        using var primaryHttp = new HttpClient(new FakeHandler(_ => ++primaryMints == 1
+            ? Json("{\"token\":\"stale\"}")
+            : new HttpResponseMessage(HttpStatusCode.Forbidden))) { BaseAddress = new Uri(primary.Url) };
+        using var siblingHttp = new HttpClient(new FakeHandler(_ =>
+        {
+            siblingMints++;
+            return Json("{\"token\":\"sibling-token\"}");
+        })) { BaseAddress = new Uri(sibling.Url) };
+        var clientFactory = new Moq.Mock<IRemoteServerClientFactory>();
+        clientFactory.Setup(f => f.GetClient(primary)).Returns(new RemoteServerClient(primary, NullLogger.Instance, primaryHttp));
+        clientFactory.Setup(f => f.GetClient(sibling)).Returns(new RemoteServerClient(sibling, NullLogger.Instance, siblingHttp));
+        var bandwidthMonitor = new WanBandwidthMonitor(NullLogger<WanBandwidthMonitor>.Instance, clientFactory.Object);
+        var federationManager = new FederationLibraryManager(Moq.Mock.Of<MediaBrowser.Controller.Library.ILibraryManager>(),
+            NullLogger<FederationLibraryManager>.Instance, clientFactory.Object, cache, bandwidthMonitor,
+            Moq.Mock.Of<MediaBrowser.Controller.Persistence.IMediaStreamRepository>());
+        var handler = new FederationStreamHandler(NullLogger<FederationStreamHandler>.Instance, federationManager,
+            new RemoteAccessControlService(NullLogger<RemoteAccessControlService>.Instance, cache), clientFactory.Object,
+            new ExternalCatalogRegistry(Array.Empty<IExternalCatalogProvider>()), bandwidthMonitor);
+
+        var relayHosts = new System.Collections.Generic.List<string>();
+        using var relayHttp = new HttpClient(new FakeHandler(req =>
+        {
+            relayHosts.Add(req.RequestUri!.Host);
+            return relayHosts.Count == 1
+                ? new HttpResponseMessage(HttpStatusCode.Forbidden)
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("sibling bytes") };
+        }));
+        FederationStreamHandler.HttpClientOverride = relayHttp;
+        var (request, response, body) = MakeContext(null);
+
+        await handler.HandleProxyAsync(primary.Id, primaryId.ToString("N"), request, response, CancellationToken.None);
+
+        Assert.Equal(2, primaryMints);
+        Assert.Equal(restricted ? 0 : 1, siblingMints);
+        Assert.Equal(restricted ? new[] { "friend.example" } : new[] { "friend.example", "sibling.example" }, relayHosts);
+        Assert.Equal(restricted ? StatusCodes.Status500InternalServerError : StatusCodes.Status200OK, response.StatusCode);
+        Assert.Equal(restricted ? string.Empty : "sibling bytes", Encoding.UTF8.GetString(body.ToArray()));
     }
 
     private sealed class SpyRequestLifetimeFeature : IHttpRequestLifetimeFeature
