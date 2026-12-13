@@ -2011,6 +2011,10 @@ test('sync status shows per-library plan, progress, outcome and plain-language f
 
   const done = describeLibrarySync({ ...base, state: 'done', mode: 'changes', total: 12400, toDownload: 0, downloaded: 0, bytesReceived: 2048, lastSuccessUtc: '2026-10-16T11:55:00Z' }, now);
   assert.equal(done.label, 'Up to date');
+  const reused = describeLibrarySync({ ...base, state: 'done', mode: 'external', reused: true, total: 30, downloaded: 0, lastSuccessUtc: '2026-10-16T11:55:00Z' }, now);
+  assert.equal(reused.label, 'Using saved catalog');
+  assert.deepEqual(reused.facts, ['30 items', 'last synced 5 min ago']);
+  assert.match(configPage, /Flex.{1,60}six hours/i);
   assert.equal(done.tone, 'ok');
   assert.deepEqual(done.facts, ['12,400 items', 'no changes', '2.0 KB received', 'last synced 5 min ago']);
   const doneWithWork = describeLibrarySync({ ...base, state: 'done', mode: 'changes', total: 50, toDownload: 7, downloaded: 7, toRemove: 2, removed: 2 }, now);

@@ -5,9 +5,9 @@
   "overview": "The Jellyfin Federation Plugin allows you to create a unified media library by aggregating content from multiple remote Jellyfin servers. Stream content from any server without file synchronization.",
   "owner": "Angablade",
   "category": "General",
-  "version": "0.0.244.0",
-  "changelog": "0.0.244: Recover missing episodes and populated seasons after a source outage. Save repairs in small batches. Fix failed library pages for large catalogs, group unambiguous movie filename variants and reduce repeated counts on slow Flex imports.",
+  "version": "1.0.0.0",
+  "changelog": "1.0.0: First stable core release for Jellyfin 12. Hide Flex-only movies and series without real posters from library grids. Reuse recent successful Flex imports, pace poster requests and share dashboard catalog reads. Explicit refresh remains available.",
   "targetAbi": "12.0.0.0",
-  "timestamp": "2026-12-13T13:45:22Z",
+  "timestamp": "2026-12-13T15:15:07Z",
   "imageUrl": "https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/logo.png"
 }

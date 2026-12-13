@@ -9,6 +9,7 @@ using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Plugin.Federation.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.Federation.Services
@@ -35,6 +36,9 @@ namespace Jellyfin.Plugin.Federation.Services
         string? ServerName,
         string? RelayReason = null)
     {
+        // Opaque receiver validator, never the friend's download permit.
+        internal string? ETag { get; init; }
+
         /// <summary>A refusal.</summary>
         public static DeviceDownloadPlan Refused(int status, string error, int? retryAfterSeconds = null)
             => new(status, error, retryAfterSeconds, DeviceDownloadRoute.Relay, null, null, null);
@@ -50,6 +54,25 @@ namespace Jellyfin.Plugin.Federation.Services
     /// </summary>
     public sealed class FederationDeviceDownloadService
     {
+        // A fresh start gets a new strong validator, even after eviction or restart.
+        // Only the pinned server and exact item can answer with that validator.
+        private sealed record SourcePin(string ServerId, Guid RemoteItemId, long? Size)
+        {
+            public string ETag { get; } = $"\"{Guid.NewGuid():N}\"";
+
+            public bool Matches(FederatedCacheEntry entry, string? ifRange)
+            {
+                // Exact equality rejects weak tags, dates, wildcards and lists.
+                if (ifRange != null) return ifRange == ETag;
+
+                // A provider key can change owners even if only one source remains.
+                // Only a raw, single-file identity can support legacy bare ranges.
+                return entry.GetSourcesSnapshot().Length == 1
+                    && entry.Key == FederationItemCache.BuildRawKey(entry.MappingName, ServerId, RemoteItemId);
+            }
+        }
+
+        private readonly MemoryCache _pins = new(new MemoryCacheOptions { SizeLimit = 4096 });
         private readonly FederationLibraryManager _federation;
         private readonly IRemoteServerClientFactory _clients;
         private readonly ILogger<FederationDeviceDownloadService> _logger;
@@ -90,7 +113,11 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <paramref name="item"/>, trying the source this server plays from first.
         /// The caller has already checked the viewer may see the item.
         /// </summary>
-        public async Task<DeviceDownloadPlan> PlanAsync(User user, BaseItem item, string requestScheme, CancellationToken cancellationToken)
+        public Task<DeviceDownloadPlan> PlanAsync(User user, BaseItem item, string requestScheme, CancellationToken cancellationToken)
+            => PlanRequestAsync(user, item, requestScheme, null, false, null, cancellationToken);
+
+        internal async Task<DeviceDownloadPlan> PlanRequestAsync(User user, BaseItem item, string requestScheme,
+            string? deviceId, bool resume, string? ifRange, CancellationToken cancellationToken)
         {
             if (!user.HasPermission(PermissionKind.EnableContentDownloading))
             {
@@ -108,10 +135,17 @@ namespace Jellyfin.Plugin.Federation.Services
                 return DeviceDownloadPlan.Refused(404, "This title is no longer shared with this server.");
             }
 
-            var candidates = Candidates(entry, user.Id, includeOffline: false).ToList();
+            var key = (user.Id, deviceId ?? string.Empty, item.Id);
+            SourcePin? pin = null;
+            if (resume && (!_pins.TryGetValue(key, out pin) || pin == null || !pin.Matches(entry, ifRange)))
+            {
+                return DeviceDownloadPlan.Refused(409, "The original download source is unknown. Restart the download from the beginning.");
+            }
+
+            var candidates = Candidates(entry, user.Id, includeOffline: false, pin).ToList();
             if (candidates.Count == 0)
             {
-                return Candidates(entry, user.Id, includeOffline: true).Any()
+                return Candidates(entry, user.Id, includeOffline: true, pin).Any()
                     ? DeviceDownloadPlan.Refused(503, "The friend that has this title is offline right now. Try again later.")
                     : DeviceDownloadPlan.Refused(403, "This friend doesn't allow downloading this title.");
             }
@@ -119,6 +153,11 @@ namespace Jellyfin.Plugin.Federation.Services
             DeviceDownloadPlan? refusal = null;
             foreach (var (server, source) in candidates)
             {
+                if (pin != null && pin.Size != source.Size)
+                {
+                    return DeviceDownloadPlan.Refused(409, "The original file has changed. Restart the download from the beginning.");
+                }
+
                 var client = _clients.GetClient(server);
                 if (client == null)
                 {
@@ -158,6 +197,16 @@ namespace Jellyfin.Plugin.Federation.Services
                 var (route, baseUrl, reason) = server.Paired
                     ? (DeviceDownloadRoute.Relay, friendBase, "the friend is paired and has no address the app can reach")
                     : DeviceDownload.Decide(permit.FriendNamesFile, friendBase, requestScheme, httpsBase, server.StreamingMode == StreamingMode.Proxy);
+                if (pin == null)
+                {
+                    pin = new SourcePin(server.Id, source.RemoteItemId, source.Size);
+                    _pins.Set(key, pin, new MemoryCacheEntryOptions
+                    {
+                        Size = 1,
+                        SlidingExpiration = TimeSpan.FromHours(12)
+                    });
+                }
+
                 return new DeviceDownloadPlan(
                     200,
                     null,
@@ -166,7 +215,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     DeviceDownload.FriendDownloadUrl(baseUrl, source.RemoteItemId, permit.Token, audio),
                     LocalFileName(item, source.Container ?? entry.Metadata.Container, audio),
                     server.Name,
-                    reason);
+                    reason) { ETag = pin.ETag };
             }
 
             return refusal ?? DeviceDownloadPlan.Refused(502, "The friend that has this title couldn't be reached.");
@@ -296,7 +345,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// The friends this viewer may download the title from: the source this
         /// server plays from first, then the rest in priority order.
         /// </summary>
-        private IEnumerable<(RemoteServer Server, FederatedSource Source)> Candidates(FederatedCacheEntry entry, Guid userId, bool includeOffline)
+        private IEnumerable<(RemoteServer Server, FederatedSource Source)> Candidates(FederatedCacheEntry entry, Guid userId, bool includeOffline, SourcePin? pin = null)
         {
             var preferred = _federation.GetPlaybackSource(entry);
             var ordered = entry.GetSourcesSnapshot()
@@ -304,6 +353,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 .ThenBy(s => s.Priority);
             foreach (var source in ordered)
             {
+                if (pin != null && (source.ServerId != pin.ServerId || source.RemoteItemId != pin.RemoteItemId))
+                {
+                    continue;
+                }
+
                 var server = _federation.GetServer(source.ServerId);
                 if (server == null
                     || (!includeOffline && FederationItemPersistenceService.AvailabilityOverride?.IsOffline(server.Id) == true)

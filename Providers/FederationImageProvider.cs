@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
@@ -11,18 +12,29 @@ using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Providers;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.Federation.Providers
 {
     /// <summary>
-    /// Provides images for federated content by building direct URLs to the
-    /// primary remote source's image endpoint.
+    /// Provides peer image URLs and local references to external artwork.
     /// </summary>
     public class FederationImageProvider : IRemoteImageProvider, IHasOrder
     {
         // Shared for the app lifetime; image responses are disposed by the caller.
         private static readonly HttpClient SharedHttpClient = new HttpClient(Services.FederationHttp.Handler());
+
+        // Image chooser metadata is public. Keep only the lookup identity, never
+        // a credential-bearing URL, even in the short-lived server-side cache.
+        private const string ArtworkScheme = "federation-art://";
+        internal const int ArtworkCapacity = 16_384;
+        private static readonly MemoryCache Artwork = new(new MemoryCacheOptions { SizeLimit = ArtworkCapacity });
+        private static readonly Lock ArtworkWriteLock = new();
+        private sealed record ArtworkReference(string Key, string ServerId, string ServerUrl,
+            Configuration.ServerKind Kind, Guid RemoteItemId, string NativeId, ImageType Type);
+
+        internal HttpClient ImageClient { get; init; } = SharedHttpClient;
 
         private readonly ILogger<FederationImageProvider> _logger;
         private readonly Services.FederationLibraryManager _federationManager;
@@ -81,7 +93,20 @@ namespace Jellyfin.Plugin.Federation.Providers
         public int Order => 0;
 
         /// <inheritdoc />
-        public bool Supports(BaseItem item) => _federationManager.IsFederatedItem(item);
+        public bool Supports(BaseItem item)
+            => Services.FederationLibraryManager.GetFederationKey(item) is { } key
+                && _federationManager.Cache.GetEntryByKey(key) is { } entry
+                && entry.GetSourcesSnapshot().Any(IsRemoteImageSource);
+
+        // Flex artwork is mirrored locally; a Jellyfin scan (or image chooser)
+        // must not probe the account or expose its upstream image URLs.
+        private bool IsRemoteImageSource(Services.FederatedSource source) => ImageServer(source.ServerId) != null;
+
+        private Configuration.RemoteServer? ImageServer(string serverId)
+            => _federationManager.GetServer(serverId) is { Enabled: true } server
+                && !Services.FlexPrivacy.IsFlex(server)
+                && Services.FederationItemPersistenceService.AvailabilityOverride?.IsOffline(serverId) != true
+                ? server : null;
 
         /// <inheritdoc />
         public IEnumerable<ImageType> GetSupportedImages(BaseItem item)
@@ -114,14 +139,13 @@ namespace Jellyfin.Plugin.Federation.Providers
                     return Enumerable.Empty<RemoteImageInfo>();
                 }
 
-                // Every server that federates this title contributes its own cover art,
+                // Every eligible peer for this title contributes its own cover art,
                 // not just one: the preferred source's art comes first (Jellyfin takes
                 // the first image of a type as the default) and every other server's
                 // art follows, so it can be picked from the image chooser.
                 var preferred = _federationManager.GetPlaybackSource(entry);
                 var usable = entry.GetSourcesSnapshot()
-                    .Where(source => _federationManager.GetServer(source.ServerId) is { Enabled: true }
-                        && Services.FederationItemPersistenceService.AvailabilityOverride?.IsOffline(source.ServerId) != true)
+                    .Where(IsRemoteImageSource)
                     .OrderBy(source => ReferenceEquals(source, preferred) ? 0 : 1)
                     .ThenBy(source => source.Priority)
                     .ToList();
@@ -159,8 +183,8 @@ namespace Jellyfin.Plugin.Federation.Providers
             CancellationToken cancellationToken)
         {
             {
-                var server = _federationManager.GetServer(source.ServerId);
-                if (server == null || !server.Enabled)
+                var server = ImageServer(source.ServerId);
+                if (server == null)
                 {
                     return Enumerable.Empty<RemoteImageInfo>();
                 }
@@ -170,14 +194,11 @@ namespace Jellyfin.Plugin.Federation.Providers
                 // so its images are resolved directly against its own native API
                 // via the external-provider abstraction instead.
                 var externalProvider = _externalCatalogs.For(server);
-                // Account artwork is mirrored via GetPrimaryImageResponseAsync. Never
-                // expose its full account session in Jellyfin's RemoteImages URL list.
-                if (server.Kind == Configuration.ServerKind.JellyfinAccount)
-                    return Enumerable.Empty<RemoteImageInfo>();
+
                 if (externalProvider != null)
                 {
                     var nativeId = entry.GetNativeId(source);
-                    if (nativeId == null)
+                    if (string.IsNullOrWhiteSpace(nativeId))
                     {
                         return Enumerable.Empty<RemoteImageInfo>();
                     }
@@ -189,17 +210,30 @@ namespace Jellyfin.Plugin.Federation.Providers
                     }
 
                     var externalResult = new List<RemoteImageInfo>();
-                    if (externalImages.PrimaryUrl != null)
+                    lock (ArtworkWriteLock)
                     {
-                        externalResult.Add(new RemoteImageInfo { Url = externalImages.PrimaryUrl, Type = ImageType.Primary, ProviderName = Name });
+                        // MemoryCache rejects new entries at capacity rather than evicting
+                        // synchronously. Make room for both images before publishing either.
+                        if (Artwork.Count > ArtworkCapacity - 2) Artwork.Compact(0.05);
+                        AddArtwork(externalImages.PrimaryUrl, ImageType.Primary);
+                        AddArtwork(externalImages.BackdropUrl, ImageType.Backdrop);
                     }
-
-                    if (externalImages.BackdropUrl != null)
-                    {
-                        externalResult.Add(new RemoteImageInfo { Url = externalImages.BackdropUrl, Type = ImageType.Backdrop, ProviderName = Name });
-                    }
-
                     return externalResult;
+
+                    void AddArtwork(string? upstream, ImageType type)
+                    {
+                        if (string.IsNullOrWhiteSpace(upstream)) return;
+
+                        var url = ArtworkScheme + Guid.NewGuid().ToString("N");
+                        var reference = new ArtworkReference(entry.Key, server.Id, server.Url, server.Kind,
+                            source.RemoteItemId, nativeId, type);
+                        Artwork.Set(url, reference, new MemoryCacheEntryOptions()
+                            .SetSize(1).SetAbsoluteExpiration(TimeSpan.FromMinutes(15)));
+                        if (Artwork.TryGetValue(url, out var stored) && ReferenceEquals(stored, reference))
+                        {
+                            externalResult.Add(new RemoteImageInfo { Url = url, Type = type, ProviderName = Name });
+                        }
+                    }
                 }
 
                 if (server.Kind != Configuration.ServerKind.Jellyfin)
@@ -292,9 +326,63 @@ namespace Jellyfin.Plugin.Federation.Providers
         /// <inheritdoc />
         public Task<HttpResponseMessage> GetImageResponse(string url, CancellationToken cancellationToken)
         {
+            if (url.StartsWith(ArtworkScheme, StringComparison.OrdinalIgnoreCase))
+            {
+                return GetExternalImageResponse(url, cancellationToken);
+            }
+
             // Do not buffer an unbounded friend-controlled image before Jellyfin
             // sees the response. The caller consumes and disposes the stream.
-            return SharedHttpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            return ImageClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        }
+
+        private Configuration.RemoteServer? ResolveArtworkServer(ArtworkReference reference)
+        {
+            var server = ImageServer(reference.ServerId);
+            if (server == null || server.Kind != reference.Kind || server.Url != reference.ServerUrl
+                || _federationManager.Cache.GetEntryByKey(reference.Key) is not { } entry)
+            {
+                return null;
+            }
+
+            return entry.GetSourcesSnapshot().Any(s => s.ServerId == reference.ServerId
+                && s.RemoteItemId == reference.RemoteItemId && entry.GetNativeId(s) == reference.NativeId)
+                ? server : null;
+        }
+
+        private async Task<HttpResponseMessage> GetExternalImageResponse(string url, CancellationToken cancellationToken)
+        {
+            if (!Artwork.TryGetValue<ArtworkReference>(url, out var reference) || reference == null
+                || ResolveArtworkServer(reference) is not { } server
+                || _externalCatalogs.For(server) is not { } provider)
+            {
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+
+            var images = await provider.GetImagesAsync(server, reference.NativeId, cancellationToken).ConfigureAwait(false);
+            var upstream = reference.Type == ImageType.Primary ? images?.PrimaryUrl : images?.BackdropUrl;
+            // The source may have changed during lookup. Only use the current
+            // catalog's URL under the original configured server and base path.
+            if (ResolveArtworkServer(reference) != server
+                || !Uri.TryCreate(reference.ServerUrl.TrimEnd('/') + "/", UriKind.Absolute, out var origin)
+                || !Uri.TryCreate(upstream, UriKind.Absolute, out var target)
+                || target.Scheme is not ("https" or "http") || target.UserInfo.Length != 0 || !origin.IsBaseOf(target))
+            {
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+
+            var response = await ImageClient.GetAsync(target, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                response.Dispose();
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+
+            // Don't return the authenticated request or upstream locations to Jellyfin.
+            response.RequestMessage = null;
+            response.Headers.Location = null;
+            response.Content.Headers.ContentLocation = null;
+            return response;
         }
     }
 }

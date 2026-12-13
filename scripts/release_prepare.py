@@ -1,26 +1,122 @@
 #!/usr/bin/env python3
-"""Bump version files, add the manifest entry. Usage: release.py prepare OLD NEW 'changelog' ; release.py checksum NEW zip"""
-import sys, re, json, datetime, hashlib
-cmd = sys.argv[1]
-if cmd == 'prepare':
-    old, new, ch = sys.argv[2:5]
-    for p in ['JellyfinFederationPlugin.csproj','Plex/Jellyfin.Plugin.Federation.Plex.csproj','PlexPlugin/Jellyfin.Plugin.FederationPlex.csproj','Plex/INSTALL.md','integrations/catalog.json','PlexPlugin/meta.json']:
-        s = open(p).read(); assert old in s, p; open(p,'w').write(s.replace(old,new))
-    ts = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:00Z')
-    s = open('meta.json').read()
-    assert '"version": "%s"' % old in s
-    s = s.replace('"version": "%s"' % old, '"version": "%s"' % new)
-    s = re.sub(r'"changelog": "%s:.*?",\n' % re.escape(old), lambda m: '"changelog": %s,\n' % json.dumps(ch, ensure_ascii=False), s, flags=re.S)
-    s = re.sub(r'"timestamp": "[^"]+"', '"timestamp": "%s"' % ts, s); json.loads(s); open('meta.json','w').write(s)
-    m = open('manifest.json').read()
-    # Since 0.0.227 the manifest writes versions with four parts ("0.0.227.0"): Jellyfin
-    # reports an installed plugin that way, and the dashboard's plugin page compares the
-    # two as text to mark the installed version and name its repository.
-    i = min(x for x in (m.find('      {\n        "version": "%s"' % old), m.find('      {\n        "version": "%s.0"' % old)) if x >= 0)
-    entry = '      {\n        "version": "%s",\n        "changelog": %s,\n        "targetAbi": "12.0.0.0",\n        "timestamp": "%s",\n        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/%s/Jellyfin.Federation.zip",\n        "checksum": "CHECKSUM_PENDING"\n      },\n' % (new + '.0', json.dumps(ch, ensure_ascii=False), ts, new)
-    m = m[:i] + entry + m[i:]; json.loads(m); open('manifest.json','w').write(m); print('prepared', new, ts)
-elif cmd == 'checksum':
-    md5 = hashlib.md5(open(sys.argv[3],'rb').read()).hexdigest()
-    m = open('manifest.json').read(); assert m.count('CHECKSUM_PENDING') == 1
-    m = m.replace('CHECKSUM_PENDING', md5); d = json.loads(m); assert d[0]['versions'][0]['version'] == sys.argv[2] + '.0'
-    open('manifest.json','w').write(m); print(md5)
+"""Validate the complete version set before preparing a plugin release."""
+import datetime
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+import zipfile
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def version(value):
+    require(re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', value), 'Expected a three-part release tag')
+    return tuple(map(int, value.split('.')))
+
+
+def encode(data):
+    return json.dumps(data, ensure_ascii=False, indent=2) + '\n'
+
+
+def prepare(old, new, notes):
+    require(version(new) > version(old), 'Version must increase')
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    edits = {}
+    for name in ('JellyfinFederationPlugin.csproj', 'Plex/Jellyfin.Plugin.Federation.Plex.csproj',
+                 'PlexPlugin/Jellyfin.Plugin.FederationPlex.csproj'):
+        text = Path(name).read_text()
+        for field in ('Version', 'AssemblyVersion', 'FileVersion'):
+            suffix = '' if field == 'Version' else '.0'
+            tag = f'<{field}>{old}{suffix}</{field}>'
+            require(text.count(tag) == 1, f'Unexpected {field} in {name}')
+            text = text.replace(tag, tag.replace(old, new))
+        edits[name] = text
+    for name, marker in [('Plex/INSTALL.md', f'**{old}**'), ('integrations/catalog.json', f'"maxHostVersion": "{old}"')]:
+        text = Path(name).read_text()
+        require(marker in text, f'Unexpected version in {name}')
+        edits[name] = text.replace(marker, marker.replace(old, new))
+    # Older READMEs advertised a stale tag. Update only the installation references.
+    readme = Path('README.md').read_text()
+    readme, found = re.subn(r'Jellyfin\.Plugin\.Federation\.Plex-\d+\.\d+\.\d+\.zip',
+                            f'Jellyfin.Plugin.Federation.Plex-{new}.zip', readme)
+    require(found == 1, 'Expected one Plex install reference')
+    readme = re.sub(r'current release \(\d+\.\d+\.\d+,', f'current release ({new},', readme)
+    edits['README.md'] = re.sub(r'Current release: \*\*\d+\.\d+\.\d+\*\*', f'Current release: **{new}**', readme)
+    for name in ('meta.json', 'PlexPlugin/meta.json'):
+        meta = json.loads(Path(name).read_text())
+        require(meta['version'] in (old, old + '.0'), f'Unexpected version in {name}')
+        meta.update(version=new + '.0', timestamp=ts, changelog=notes if name == 'meta.json' else f'Optional Plex integration for Federation {new}.')
+        edits[name] = encode(meta)
+    manifest = json.loads(Path('manifest.json').read_text())
+    require(manifest and manifest[0].get('versions'), 'Missing core manifest')
+    versions = manifest[0]['versions']
+    require(versions[0]['version'] in (old, old + '.0'), 'Unexpected current manifest version')
+    require(all(v['version'] not in (new, new + '.0') for v in versions), 'Duplicate release')
+    versions.insert(0, dict(version=new + '.0', changelog=notes, targetAbi='12.0.0.0', timestamp=ts,
+                            sourceUrl=f'https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/{new}/Jellyfin.Federation.zip',
+                            checksum='CHECKSUM_PENDING'))
+    edits['manifest.json'] = encode(manifest)
+    originals = {name: Path(name).read_bytes() for name in edits}
+    written = []
+    try:
+        for name, text in edits.items():
+            written.append(name)
+            Path(name).write_text(text)
+    except BaseException:
+        for name in reversed(written):
+            Path(name).write_bytes(originals[name])
+        raise
+    print('prepared', new, ts)
+
+
+def archive(tag, filename, update):
+    version(tag)
+    manifest = json.loads(Path('manifest.json').read_text())
+    entry = manifest[0]['versions'][0]
+    require(entry['version'] == tag + '.0' and entry['sourceUrl'].endswith(f'/download/{tag}/Jellyfin.Federation.zip'), 'Wrong manifest target')
+    expected = {'logo.png', 'meta.json', 'Jellyfin.Plugin.Federation.dll', 'native/LICENSE-msquic.txt',
+                'native/linux-x64/libmsquic.so.2', 'native/linux-arm64/libmsquic.so.2'}
+    with zipfile.ZipFile(filename) as z:
+        require(sorted(z.namelist()) == sorted(expected) and z.testzip() is None, 'Unexpected package contents')
+        require(json.loads(z.read('meta.json'))['version'] == tag + '.0', 'Wrong archive version')
+        for name in expected:
+            source = Path('bin/Release/net10.0') / name if name.endswith('.dll') else Path(name)
+            require(z.read(name) == source.read_bytes(), f'Archive differs from {source}')
+    digest = hashlib.md5(Path(filename).read_bytes()).hexdigest()
+    if update:
+        require(entry['checksum'] == 'CHECKSUM_PENDING', 'Checksum was not pending')
+        entry['checksum'] = digest
+        Path('manifest.json').write_text(encode(manifest))
+    else:
+        require(entry['checksum'] == digest, 'Archive checksum differs from manifest')
+    print(digest)
+
+
+def verify_plex(tag, addin, standalone):
+    version(tag)
+    for filename, project, dll, extra in (
+        (addin, 'Plex', 'Jellyfin.Plugin.Federation.Plex.dll', 'Plex/INSTALL.md'),
+        (standalone, 'PlexPlugin', 'Jellyfin.Plugin.FederationPlex.dll', 'PlexPlugin/meta.json'),
+    ):
+        with zipfile.ZipFile(filename) as z:
+            require(sorted(z.namelist()) == sorted([dll, Path(extra).name]) and z.testzip() is None, 'Unexpected Plex files')
+            require(z.read(dll) == (Path(project) / 'bin/Release/net10.0' / dll).read_bytes(), 'Stale Plex binary')
+            require(z.read(Path(extra).name) == Path(extra).read_bytes(), 'Stale Plex metadata')
+    require(json.loads(Path('PlexPlugin/meta.json').read_text())['version'] == tag + '.0', 'Plex version mismatch')
+    require(f'**{tag}**' in Path('Plex/INSTALL.md').read_text(), 'Plex install version mismatch')
+
+
+if __name__ == '__main__':
+    if len(sys.argv) == 5 and sys.argv[1] == 'prepare':
+        prepare(*sys.argv[2:])
+    elif len(sys.argv) == 5 and sys.argv[1] == 'verify-plex':
+        verify_plex(*sys.argv[2:])
+    elif len(sys.argv) == 4 and sys.argv[1] in ('checksum', 'verify'):
+        archive(*sys.argv[2:], update=sys.argv[1] == 'checksum')
+    else:
+        raise SystemExit('Use prepare OLD NEW NOTES, checksum TAG ZIP, or verify TAG ZIP')

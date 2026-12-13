@@ -55,14 +55,13 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public int Count => _entries.Count;
 
-        private bool _loadFailed;
+        private volatile bool _recoveryPending;
 
         /// <summary>
-        /// True when the on-disk cache could not be read and nothing has repopulated it yet. An empty
-        /// cache in that state means "unknown", not "the friends share nothing", so reconcile must not
-        /// delete federated items based on it.
+        /// After a failed load, missing entries are unknown until every source has recovered.
+        /// A partial sync can populate the cache without restoring an offline friend's titles.
         /// </summary>
-        public bool DestructiveReconcileBlocked => _loadFailed && _entries.IsEmpty;
+        public bool DestructiveReconcileBlocked => _recoveryPending;
 
         /// <summary>
         /// Sets the on-disk cache file location and loads any existing cache.
@@ -501,8 +500,6 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public int RemapMapping(string oldName, string newName)
         {
-            RemoveSyncIndexes(oldName);
-            RemoveSyncIndexes(newName);
             if (string.IsNullOrWhiteSpace(oldName)
                 || string.IsNullOrWhiteSpace(newName)
                 || oldName.Equals(newName, StringComparison.OrdinalIgnoreCase))
@@ -550,6 +547,13 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 IndexSources(survivor);
                 remapped++;
+            }
+
+            // Startup probes legacy names even when the destination is already current.
+            if (remapped > 0)
+            {
+                RemoveSyncIndexes(oldName);
+                RemoveSyncIndexes(newName);
             }
 
             foreach (var entry in _entries.Values)
@@ -713,10 +717,29 @@ namespace Jellyfin.Plugin.Federation.Services
             _lastRefreshUtc = DateTime.MinValue;
         }
 
+        // Only the final save of a full run can vouch for the entire catalog. A zero
+        // failure count alone misses disabled servers and unfinished mappings.
+        internal Task SaveAfterFullSyncAsync(FederationSyncStatus status, bool allowRecovery, CancellationToken cancellationToken = default)
+        {
+            var recovered = false;
+            if (_recoveryPending && allowRecovery && !cancellationToken.IsCancellationRequested
+                && status.Running && status.StartedUtc is DateTime started && !_entries.IsEmpty)
+            {
+                var sources = status.Snapshot();
+                recovered = sources.Count > 0 && sources.All(s =>
+                    s.State == FederationSyncStatus.Done && s.LastSuccessUtc >= started);
+            }
+
+            return SaveCoreAsync(recovered);
+        }
+
         /// <summary>
         /// Persists the cache to disk atomically (temp file + move).
         /// </summary>
         public Task SaveAsync(CancellationToken cancellationToken = default)
+            => SaveCoreAsync(recovered: false);
+
+        private Task SaveCoreAsync(bool recovered)
         {
             if (string.IsNullOrEmpty(_cacheFilePath))
             {
@@ -734,6 +757,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 // Sorted so the same content always serializes to the same bytes.
                 var payload = new CachePayload
                 {
+                    RecoveryPending = _recoveryPending && !recovered,
                     LastRefreshUtc = _lastRefreshUtc,
                     Entries = _entries.Values.Select(e => e.Snapshot()).OrderBy(e => e.Key, StringComparer.Ordinal).ToList(),
                     SyncIndexes = _syncIndexes.Count == 0 ? null : _syncIndexes.OrderBy(pair => pair.Key, StringComparer.Ordinal).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase),
@@ -753,6 +777,12 @@ namespace Jellyfin.Plugin.Federation.Services
                 File.WriteAllBytes(tempPath, json);
                 File.Move(tempPath, _cacheFilePath, true);
                 _savedFingerprint = fingerprint;
+                // Reconciliation stays protected through the recovery pass and any failed save.
+                if (recovered)
+                {
+                    _recoveryPending = false;
+                }
+
                 _logger.LogDebug("[Federation] Cache saved to {Path} ({Count} entries)", _cacheFilePath, _entries.Count);
             }
             catch (Exception ex)
@@ -881,39 +911,49 @@ namespace Jellyfin.Plugin.Federation.Services
 
         private void LoadFromDisk()
         {
-            if (string.IsNullOrEmpty(_cacheFilePath) || !File.Exists(_cacheFilePath))
+            if (string.IsNullOrEmpty(_cacheFilePath))
             {
                 return;
             }
 
             try
             {
+                if (!File.Exists(_cacheFilePath))
+                {
+                    // A restart between quarantine and the first save isn't a clean install.
+                    var dir = Path.GetDirectoryName(Path.GetFullPath(_cacheFilePath))!;
+                    _recoveryPending = Directory.Exists(dir)
+                        && Directory.EnumerateFiles(dir, Path.GetFileName(_cacheFilePath) + ".corrupt-*").Any();
+                    return;
+                }
+
                 var bytes = File.ReadAllBytes(_cacheFilePath);
                 _savedFingerprint = System.Security.Cryptography.SHA256.HashData(bytes);
                 var payload = JsonSerializer.Deserialize<CachePayload>(bytes, CacheJsonOptions);
-                if (payload?.Entries != null)
+                if (payload?.Entries == null)
                 {
-                    // Playback validates exact server/item membership through this
-                    // index. Restoring only _entries made every persisted stream
-                    // return 404 after restart until its peer synced successfully.
-                    // Rebuild all sources, including fallback servers, before use.
-                    _entries.Clear();
-                    _remoteIndex.Clear();
-                    foreach (var entry in payload.Entries.OrderBy(e => e.LastRefreshedUtc).ThenBy(e => e.Key, StringComparer.Ordinal))
+                    throw new JsonException("Missing federation cache entries");
+                }
+
+                // Playback validates exact server/item membership through this
+                // index. Restoring only _entries made every persisted stream
+                // return 404 after restart until its peer synced successfully.
+                // Rebuild all sources, including fallback servers, before use.
+                _entries.Clear();
+                _remoteIndex.Clear();
+                foreach (var entry in payload.Entries.OrderBy(e => e.LastRefreshedUtc).ThenBy(e => e.Key, StringComparer.Ordinal))
+                {
+                    if (string.IsNullOrWhiteSpace(entry.Key))
                     {
-                        if (!string.IsNullOrEmpty(entry.Key))
-                        {
-                            _entries[entry.Key] = entry;
-                            foreach (var source in entry.GetSourcesSnapshot())
-                            {
-                                _remoteIndex[(source.ServerId, source.RemoteItemId)] = entry.Key;
-                            }
-                        }
+                        throw new JsonException("Missing federation cache entry key");
                     }
+
+                    _entries[entry.Key] = entry;
+                    IndexSources(entry);
                 }
 
                 _pendingRemovals.Clear();
-                foreach (var pair in payload?.PendingRemovals ?? new Dictionary<string, PendingRemoval>())
+                foreach (var pair in payload.PendingRemovals ?? new Dictionary<string, PendingRemoval>())
                 {
                     if (pair.Value?.Missing != null)
                     {
@@ -922,13 +962,13 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 _aliases.Clear();
-                foreach (var pair in payload?.Aliases ?? new Dictionary<string, string>())
+                foreach (var pair in payload.Aliases ?? new Dictionary<string, string>())
                 {
                     _aliases[pair.Key] = pair.Value;
                 }
 
                 _syncIndexes.Clear();
-                foreach (var pair in payload?.SyncIndexes ?? new Dictionary<string, SyncIndexSnapshot>())
+                foreach (var pair in payload.SyncIndexes ?? new Dictionary<string, SyncIndexSnapshot>())
                 {
                     if (pair.Value?.Items != null)
                     {
@@ -936,13 +976,15 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
                 }
 
-                _lastRefreshUtc = payload?.LastRefreshUtc ?? DateTime.MinValue;
+                _lastRefreshUtc = payload.LastRefreshUtc;
+                _recoveryPending = payload.RecoveryPending;
                 _logger.LogInformation("[Federation] Loaded {Count} cache entries from {Path}", _entries.Count, _cacheFilePath);
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "[Federation] Failed to load cache from {Path}; moving it aside and starting empty", _cacheFilePath);
-                _loadFailed = true;
+                _recoveryPending = true;
+                Clear();
                 try
                 {
                     // Keep the bad file for inspection; the next save would otherwise overwrite it.
@@ -964,9 +1006,12 @@ namespace Jellyfin.Plugin.Federation.Services
 
         private class CachePayload
         {
+            [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+            public bool RecoveryPending { get; set; }
+
             public DateTime LastRefreshUtc { get; set; }
 
-            public List<FederatedCacheEntry> Entries { get; set; } = new();
+            public required List<FederatedCacheEntry> Entries { get; set; }
 
             public Dictionary<string, SyncIndexSnapshot>? SyncIndexes { get; set; }
 

@@ -130,22 +130,6 @@ namespace Jellyfin.Plugin.Federation.Services
             if (externalProvider != null)
             {
                 var nativeId = ResolveExternalNativeId(serverId, remoteItemId);
-                if (nativeId == null
-                    && Guid.TryParse(remoteItemId, out var staleGuid)
-                    && _federationManager.Cache.TryFindEntryByRemoteItemId(staleGuid) is { } healed)
-                {
-                    var healedSource = healed.GetSourcesSnapshot().FirstOrDefault(s =>
-                        s.ServerId == serverId && s.RemoteItemId == staleGuid);
-                    nativeId = healedSource == null ? null : healed.GetNativeId(healedSource);
-                    if (!string.IsNullOrEmpty(nativeId))
-                    {
-                        _federationManager.Cache.IndexRemoteItem(serverId, staleGuid, healed.Key);
-                        _logger.LogInformation(
-                            "[Federation] Re-indexed stale stream lookup for item {ItemId} onto cache key {Key}",
-                            remoteItemId,
-                            healed.Key);
-                    }
-                }
 
                 if (string.IsNullOrEmpty(nativeId))
                 {
@@ -212,21 +196,27 @@ namespace Jellyfin.Plugin.Federation.Services
                 return null;
             }
 
-            // Exact (server, item) index first; on miss, fall back to finding
-            // the entry by remote item id alone. A stamped item.Path can go
-            // stale in exactly this shape when a dedup re-key leaves the URL's
-            // server/item pair no longer matching how the entry is indexed
-            // (observed live: a proxy URL carrying a Plex serverId with another
-            // server's item id), which previously hard-failed playback with
-            // "No cached Plex item id" even though the entry - and its native
-            // id - were perfectly intact.
-            var key = _federationManager.Cache.TryGetLocalKeyForRemoteItem(serverId, remoteGuid);
-            var entry = key == null
-                ? _federationManager.Cache.TryFindEntryByRemoteItemId(remoteGuid)
-                : _federationManager.Cache.GetEntryByKey(key) ?? _federationManager.Cache.TryFindEntryByRemoteItemId(remoteGuid);
+            var entry = ResolveEntry(serverId, remoteGuid);
             var source = entry?.GetSourcesSnapshot().FirstOrDefault(s =>
                 s.ServerId == serverId && s.RemoteItemId == remoteGuid);
             return entry == null || source == null ? null : entry.GetNativeId(source);
+        }
+
+        // Remote GUIDs are not unique across servers. Never borrow another
+        // server's mapping, permissions or native id when rebuilding an index.
+        private FederatedCacheEntry? ResolveEntry(string serverId, Guid remoteId)
+        {
+            var cache = _federationManager.Cache;
+            var key = cache.TryGetLocalKeyForRemoteItem(serverId, remoteId);
+            if (key == null)
+            {
+                var match = cache.GetAllEntries().FirstOrDefault(e => e.GetSourcesSnapshot()
+                    .Any(s => s.ServerId == serverId && s.RemoteItemId == remoteId));
+                if (match == null) return null;
+                cache.IndexRemoteItem(serverId, remoteId, match.Key);
+                key = cache.TryGetLocalKeyForRemoteItem(serverId, remoteId);
+            }
+            return key == null ? null : cache.GetEntryByKey(key);
         }
 
         /// <summary>
@@ -254,9 +244,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 return null;
             }
 
-            var key = _federationManager.Cache.TryGetLocalKeyForRemoteItem(failedServerId, remoteGuid);
-            var entry = (key == null ? null : _federationManager.Cache.GetEntryByKey(key))
-                ?? _federationManager.Cache.TryFindEntryByRemoteItemId(remoteGuid);
+            var entry = ResolveEntry(failedServerId, remoteGuid);
             if (entry == null)
             {
                 return null;
@@ -465,9 +453,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 var hasRemoteItemGuid = Guid.TryParse(remoteItemId, out var remoteItemGuid);
                 if (hasRemoteItemGuid)
                 {
-                    entry = _federationManager.Cache.TryGetLocalKeyForRemoteItem(serverId, remoteItemGuid) is string key
-                        ? _federationManager.Cache.GetEntryByKey(key)
-                        : _federationManager.Cache.TryFindEntryByRemoteItemId(remoteItemGuid);
+                    entry = ResolveEntry(serverId, remoteItemGuid);
                     mappingName = entry?.MappingName;
                 }
 
@@ -558,8 +544,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 // mint a fresh one, and relay once more. A genuinely unauthorized
                 // request simply gets rejected a second time. If the re-mint
                 // itself is refused (the friend genuinely won't serve this item
-                // anymore), a sibling source gets one shot too before the stream
-                // dies - same rationale as the primary-path catch above.
+                // anymore), only a fresh Auto request may try another file.
                 if (upstreamStatus is 401 or 403 && !response.HasStarted)
                 {
                     RemoteServerClient.InvalidateUserSessionToken(activeServerId, requestingUserId);
@@ -575,6 +560,12 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
                     catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException or TaskCanceledException)
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (!autoSelect || request.Headers.ContainsKey("Range") || request.Headers.ContainsKey("If-Range"))
+                        {
+                            response.StatusCode = upstreamStatus.Value;
+                            return;
+                        }
                         var retryFallbackUrl = await BuildFallbackSiblingUrlAsync(activeServerId, activeItemId, isAudio, cancellationToken, requestingUserGuid, mappingName).ConfigureAwait(false);
                         if (retryFallbackUrl == null)
                         {

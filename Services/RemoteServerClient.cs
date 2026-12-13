@@ -873,20 +873,35 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             try
             {
-                var url = $"/Plugins/Federation/Peer/Items/{itemId}";
-                _logger.LogDebug("Getting item {ItemId} from {ServerName}", itemId, _server.Name);
-
-                var response = await SendGetAsync(url, localActingUserId, localActingUserName, cancellationToken).ConfigureAwait(false);
-                response.EnsureSuccessStatusCode();
-
-                var content = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
-                using var doc = JsonDocument.Parse(content);
-                return ParseItem(doc.RootElement);
+                return await FetchItemAsync(itemId, localActingUserId, localActingUserName, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error getting item {ItemId} from remote server {ServerName}", itemId, _server.Name);
                 return null;
+            }
+        }
+
+        // Browse callers want null on failure. Transfers need the original status
+        // or transport exception so they can pause without discarding a partial.
+        private async Task<BaseItemDto> FetchItemAsync(string itemId, string? localActingUserId, string? localActingUserName, CancellationToken cancellationToken)
+        {
+            var url = $"/Plugins/Federation/Peer/Items/{itemId}";
+            _logger.LogDebug("Getting item {ItemId} from {ServerName}", itemId, _server.Name);
+            using var response = await SendGetAsync(url, localActingUserId, localActingUserName, cancellationToken).ConfigureAwait(false);
+            ThrowIfDataLimit(response);
+            response.EnsureSuccessStatusCode();
+            var content = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(content);
+            return ParseItem(doc.RootElement);
+        }
+
+        private static void ThrowIfDataLimit(HttpResponseMessage response)
+        {
+            if ((int)response.StatusCode == 429 && response.Headers.TryGetValues(FriendDataLimits.RefusalHeader, out var reasons)
+                && reasons.Contains(FriendDataLimits.DataLimitReason))
+            {
+                throw new DownloadRefusedException("The friend's server refused the download: " + FriendDataLimits.Describe(FriendDataLimits.DataLimitReason));
             }
         }
 
@@ -1476,10 +1491,14 @@ namespace Jellyfin.Plugin.Federation.Services
         /// content-owning server can apply its download and bulk-download consent
         /// before any media bytes leave it.
         /// </summary>
-        public async Task<(string? Token, string? Error)> GetDownloadTokenAsync(
+        public Task<(string? Token, string? Error)> GetDownloadTokenAsync(
             string remoteItemId,
             bool bulk,
             CancellationToken cancellationToken = default)
+            => RequestDownloadTokenAsync(remoteItemId, bulk, cancellationToken, forTransfer: false);
+
+        private async Task<(string? Token, string? Error)> RequestDownloadTokenAsync(
+            string remoteItemId, bool bulk, CancellationToken cancellationToken, bool forTransfer)
         {
             try
             {
@@ -1495,24 +1514,40 @@ namespace Jellyfin.Plugin.Federation.Services
                         "application/json")
                 };
 
-                using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
-                var body = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
+                using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
+                    var fallback = $"The source server denied this {(bulk ? "bulk " : string.Empty)}download.";
+                    if (forTransfer)
+                    {
+                        ThrowIfDataLimit(response);
+                        if (FederationDownloadService.IsRetryableStatus(response.StatusCode))
+                        {
+                            response.EnsureSuccessStatusCode();
+                        }
+
+                        // A stalled error body must not turn a refusal into a paused transfer.
+                        return (null, fallback);
+                    }
+
+                    // Interactive callers can still display the friend's explanation.
                     string? error = null;
                     try
                     {
-                        error = JsonSerializer.Deserialize<DownloadTokenErrorResponse>(body, JsonOpts)?.Error;
+                        var denial = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
+                        error = JsonSerializer.Deserialize<DownloadTokenErrorResponse>(denial, JsonOpts)?.Error;
                     }
-                    catch (JsonException)
+                    catch (Exception ex) when (!cancellationToken.IsCancellationRequested
+                        && ex is JsonException or IOException or HttpRequestException or OperationCanceledException or TimeoutException)
                     {
                         // Keep the stable fallback below; never surface a remote
                         // HTML/proxy response directly to the administrator.
                     }
 
-                    return (null, error ?? $"The source server denied this {(bulk ? "bulk " : string.Empty)}download.");
+                    return (null, error ?? fallback);
                 }
 
+                var body = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
                 var result = JsonSerializer.Deserialize<PlaybackTokenResponse>(body, JsonOpts);
                 var expectedPurpose = bulk ? "BulkDownload" : "Download";
                 if (string.IsNullOrEmpty(result?.Token)
@@ -1527,7 +1562,11 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 throw;
             }
-            catch (Exception ex)
+            catch (JsonException ex) when (forTransfer)
+            {
+                throw new HttpRequestException("The source returned an incomplete download authorization.", ex);
+            }
+            catch (Exception ex) when (!forTransfer)
             {
                 _logger.LogWarning(ex, "Could not authorize a download for item {ItemId} from {ServerName}", remoteItemId, _server.Name);
                 return (null, "The source server could not be reached to authorize this download.");
@@ -1827,9 +1866,19 @@ namespace Jellyfin.Plugin.Federation.Services
             long resumeFrom,
             long? expectedTotal)
         {
-            var item = await GetItemAsync(itemId, cancellationToken: cancellationToken).ConfigureAwait(false);
+            BaseItemDto item;
+            try
+            {
+                item = await FetchItemAsync(itemId, null, null, cancellationToken).ConfigureAwait(false);
+            }
+            catch (JsonException ex)
+            {
+                throw new HttpRequestException("The source returned incomplete item metadata.", ex);
+            }
+
             cancellationToken.ThrowIfCancellationRequested();
-            if (item == null || !PeerCatalogPage.IsOwned(item))
+            if (!Guid.TryParse(itemId, out var requestedId) || requestedId == Guid.Empty
+                || item.Id != requestedId || !PeerCatalogPage.IsOwned(item))
             {
                 throw new InvalidOperationException("This item is not directly owned and shared by the selected server. Refresh its catalog; forwarded items cannot be downloaded through another friend.");
             }
@@ -1841,7 +1890,7 @@ namespace Jellyfin.Plugin.Federation.Services
             // server.ApiKey no longer satisfies Jellyfin's own native auth at
             // all, so this must go through the same short-lived, single-item-
             // scoped token every other Direct-mode fetch uses.
-            var (token, error) = await GetDownloadTokenAsync(itemId, bulk, cancellationToken).ConfigureAwait(false);
+            var (token, error) = await RequestDownloadTokenAsync(itemId, bulk, cancellationToken, forTransfer: true).ConfigureAwait(false);
             if (token == null)
             {
                 throw new InvalidOperationException(error ?? $"Could not obtain download authorization from {_server.Name}.");

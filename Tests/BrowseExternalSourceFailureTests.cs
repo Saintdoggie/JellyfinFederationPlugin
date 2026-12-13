@@ -57,6 +57,33 @@ public sealed class BrowseExternalSourceFailureTests
 public sealed class BrowseExternalItemsCacheTests
 {
     [Fact]
+    public async Task ConcurrentFlexPagesShareOneFetchButAccountChangesNeverReuseIt()
+    {
+        var server = new RemoteServer { Id = "flex-pages", Kind = ServerKind.JellyfinAccount, UserId = "first" };
+        var provider = new Moq.Mock<Services.IExternalCatalogProvider>();
+        var ready = new TaskCompletionSource<System.Collections.Generic.IReadOnlyList<Services.ExternalItem>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        provider.Setup(p => p.GetAllItemsAsync(server, "shows", Moq.It.IsAny<CancellationToken>()))
+            .Returns(() => { Interlocked.Increment(ref calls); return ready.Task; });
+        var first = FederationController.GetBrowseExternalItemsAsync(provider.Object, server, "shows", CancellationToken.None);
+        var second = FederationController.GetBrowseExternalItemsAsync(provider.Object, server, "shows", CancellationToken.None);
+        using var cancel = new CancellationTokenSource();
+        var waiting = FederationController.GetBrowseExternalItemsAsync(provider.Object, server, "shows", cancel.Token);
+        cancel.Cancel();
+        // Observe cancellation while the first fetch still owns the lease.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting.WaitAsync(TimeSpan.FromSeconds(5)));
+        ready.SetResult(Array.Empty<Services.ExternalItem>());
+        await Task.WhenAll(first, second);
+        Assert.Equal(1, calls);
+        server.UserId = "second";
+        await FederationController.GetBrowseExternalItemsAsync(provider.Object, server, "shows", CancellationToken.None);
+        Assert.Equal(2, calls);
+        server.ApiKey = Guid.NewGuid().ToString("N");
+        await FederationController.GetBrowseExternalItemsAsync(provider.Object, server, "shows", CancellationToken.None);
+        Assert.Equal(3, calls);
+    }
+
+    [Fact]
     public async Task SecondPage_ReusesOneLibraryFetch_AndFailuresAreNotCached()
     {
         FederationController.ClearBrowseExternalItemsCache();

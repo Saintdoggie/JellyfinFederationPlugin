@@ -172,11 +172,32 @@ public class FederationLibraryTargetsTests
     }
 
     [Fact]
+    public void Collapse_NoLegacyEntries_PreservesFreshFlexStamp()
+    {
+        var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+        cache.UpsertRaw("Movies", "s", Guid.NewGuid(), MakeItem("Movie"), 0, "Movie");
+        var stamp = new SyncIndexSnapshot { FullRefreshUtc = DateTime.UtcNow, Context = "1:context" };
+        cache.SetSyncIndex("Movies|s|Flex", stamp);
+        var config = new PluginConfiguration
+        {
+            LibraryMappings =
+            {
+                new LibraryMapping { LocalLibraryName = "Movies", MediaType = "Movie", AutoManaged = true }
+            }
+        };
+
+        Assert.Empty(FederationLibraryTargets.Collapse(config, StockFolders(), cache));
+        Assert.Same(stamp, cache.GetSyncIndex("Movies|s|Flex"));
+    }
+
+    [Fact]
     public void Collapse_RemapsLeftoverFederatedMoviesKeys_WhenMappingsAlreadyCollapsed()
     {
         var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
         var remoteId = Guid.NewGuid();
         cache.UpsertByProviderId("Federated Movies", "imdb", "tt1", MakeItem("Movie"), "s", remoteId, 0, "Movie");
+        cache.SetSyncIndex("Federated Movies|s|Flex", new SyncIndexSnapshot());
+        cache.SetSyncIndex("Movies|s|Flex", new SyncIndexSnapshot());
 
         var config = new PluginConfiguration
         {
@@ -189,6 +210,8 @@ public class FederationLibraryTargetsTests
         var retired = FederationLibraryTargets.Collapse(config, StockFolders(), cache);
 
         Assert.Empty(retired);
+        Assert.Null(cache.GetSyncIndex("Federated Movies|s|Flex"));
+        Assert.Null(cache.GetSyncIndex("Movies|s|Flex"));
         Assert.Null(cache.GetEntryByKey("Federated Movies/imdb:tt1"));
         var entry = cache.GetEntryByKey("Movies/imdb:tt1");
         Assert.NotNull(entry);

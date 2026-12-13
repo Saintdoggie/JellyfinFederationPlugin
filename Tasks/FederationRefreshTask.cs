@@ -72,7 +72,7 @@ namespace Jellyfin.Plugin.Federation.Tasks
                 }
 
                 progress?.Report(15);
-                var result = await _syncService.SyncAllAsync(cancellationToken).ConfigureAwait(false);
+                var result = await _syncService.SyncAutomaticallyAsync(cancellationToken).ConfigureAwait(false);
                 progress?.Report(90);
 
                 await _strmExport.ExportAsync(cancellationToken).ConfigureAwait(false);

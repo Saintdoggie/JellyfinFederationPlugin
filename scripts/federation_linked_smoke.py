@@ -93,7 +93,18 @@ def smoke():
                 qa.check(qa.request(receiver['base'], f'/Plugins/Federation/Friends/{theirs}/Sharing', receiver['admin'], {'ShareAll': True})['success'], 'Sharing failed')
 
         stage = 'A is friends with C (which shares a movie) and with B'
-        qa.wait_for(lambda: qa.request(c['base'], '/Items?Recursive=true&IncludeItemTypes=Movie', c['admin'])['TotalRecordCount'] == 1, 'C did not scan its movie')
+        # Adding the folder can coincide with a startup scan. Verify both
+        # source files before testing link direction, not only C's movie.
+        for owner, title in ((a, 'QA OwnA'), (c, 'QA Linked')):
+            def ready():
+                rows = qa.request(owner['base'], '/Items?Recursive=true&IncludeItemTypes=Movie', owner['admin'])['Items']
+                return len(rows) == 1 and rows[0]['Name'] == title
+            if not ready():
+                qa.wait_for(lambda: not any(t['Key'] == 'RefreshLibrary' and t['State'] == 'Running'
+                                            for t in qa.request(owner['base'], '/ScheduledTasks', owner['admin'])), 'Initial scan did not finish')
+                if not ready():
+                    qa.request(owner['base'], '/Library/Refresh', owner['admin'], {}, expected=204)
+            qa.wait_for(ready, 'Owner did not scan its local movie: ' + title, 90)
         befriend(a, c)
         befriend(b, a)
         library_id = next(l['ItemId'] for l in qa.request(c['base'], '/Library/VirtualFolders', c['admin']) if l['Name'] == 'QA Native')

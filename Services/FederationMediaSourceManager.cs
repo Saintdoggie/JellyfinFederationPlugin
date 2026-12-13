@@ -31,6 +31,11 @@ namespace Jellyfin.Plugin.Federation.Services
     /// </remarks>
     public sealed class FederationMediaSourceManager : IMediaSourceManager
     {
+        // The provider interface has no selector argument. Carry the manager's
+        // exact lookup through this async call only, including non-HTTP lookups.
+        private static readonly AsyncLocal<(Guid ItemId, string SourceId)> Lookup = new();
+        internal static string RequestedSourceId(Guid itemId) => Lookup.Value.ItemId == itemId ? Lookup.Value.SourceId : null;
+
         private readonly IMediaSourceManager _inner;
         private readonly Microsoft.AspNetCore.Http.IHttpContextAccessor _httpContextAccessor;
 
@@ -100,6 +105,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <inheritdoc />
         public async Task<MediaSourceInfo> GetMediaSource(BaseItem item, string mediaSourceId, string liveStreamId, bool enablePathSubstitution, CancellationToken cancellationToken)
         {
+            Lookup.Value = (item?.Id ?? Guid.Empty, mediaSourceId);
             if (string.IsNullOrEmpty(liveStreamId) && item != null && FederationLibraryManager.GetFederationKey(item) != null)
             {
                 // Same lookup Jellyfin's own GetMediaSource does, but through this

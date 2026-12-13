@@ -3,6 +3,8 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -835,6 +837,147 @@ public class FederationDownloadServiceTests : IDisposable
         Assert.Equal("Resume Me", progress.ItemName);
         Assert.Equal(ValidMediaBytes().Length, progress.BytesDownloaded);
         Assert.Equal(0, progress.BytesPerSecond);
+    }
+
+    [Theory]
+    [InlineData(false, "disconnect", true)]
+    [InlineData(false, "timeout", true)]
+    [InlineData(false, "503", true)]
+    [InlineData(false, "429", true)]
+    [InlineData(false, "cap", false)]
+    [InlineData(false, "truncated", true)]
+    [InlineData(false, "403", false)]
+    [InlineData(false, "404", false)]
+    [InlineData(false, "forwarded", false)]
+    [InlineData(false, "other-item", false)]
+    [InlineData(false, "incoming-disabled", false)]
+    [InlineData(false, "peer-revoked", false)]
+    [InlineData(true, "disconnect", true)]
+    [InlineData(true, "timeout", true)]
+    [InlineData(true, "408", true)]
+    [InlineData(true, "429", true)]
+    [InlineData(true, "502", true)]
+    [InlineData(true, "truncated", true)]
+    [InlineData(true, "cap", false)]
+    [InlineData(true, "cap-body", false)]
+    [InlineData(true, "403-body", false)]
+    [InlineData(true, "401", false)]
+    [InlineData(true, "403", false)]
+    [InlineData(true, "wrong-purpose", false)]
+    public async Task SavedTransfer_PreflightKeepsPartialOnlyForInterruptions(bool tokenStage, string failure, bool retry)
+    {
+        var server = new RemoteServer { Id = "friend", Name = "Friend", Enabled = true, Url = "https://friend.example", ApiKey = "k" };
+        _plugin.Configuration.RemoteServers.Add(server);
+        var root = FederationDownloadService.GetDownloadsRoot();
+        Directory.CreateDirectory(root);
+        var prefix = ValidMediaBytes();
+        var job = new DownloadJob
+        {
+            Kind = DownloadJob.KindBrowse, State = DownloadJob.StatePaused, OperationId = Guid.NewGuid().ToString(),
+            ItemName = "Saved", ServerId = server.Id, RemoteItemId = Guid.NewGuid().ToString(),
+            DestinationPath = Path.Combine(root, "Saved.mkv"), PartialPath = Path.Combine(root, ".Saved.partial"),
+            BytesDownloaded = prefix.Length, TotalBytes = prefix.Length * 2, StartedUtc = DateTime.UtcNow
+        };
+        await File.WriteAllBytesAsync(job.PartialPath, prefix);
+        var queue = new FederationDownloadQueue();
+        queue.Upsert(job);
+        if (failure == "incoming-disabled") _plugin.Configuration.IncomingFilter.AllowDownloads = false;
+        if (failure == "peer-revoked") server.PeerAllowsDownloads = false;
+        var handler = new PreflightHandler(tokenStage, failure);
+        using var http = new HttpClient(handler) { BaseAddress = new Uri(server.Url) };
+        _clientFactory.Setup(f => f.GetClient(server)).Returns(new RemoteServerClient(server, NullLogger.Instance, http));
+        var retries = 0;
+        _service.RetryDelay = attempt => { Interlocked.Increment(ref retries); return Timeout.InfiniteTimeSpan; };
+        await _service.ResumeIncompleteDownloadsAsync(CancellationToken.None);
+        for (var i = 0; i < 250 && retries == 0 && DownloadProgressTracker.Get(job.OperationId)?.IsComplete != true; i++)
+        {
+            await Task.Delay(10);
+        }
+
+        var progress = Assert.IsType<DownloadProgress>(DownloadProgressTracker.Get(job.OperationId));
+        var blockedLocally = failure is "incoming-disabled" or "peer-revoked";
+        Assert.Equal(blockedLocally ? 0 : tokenStage ? 2 : 1, handler.Calls);
+        Assert.False(handler.DenialBody.ReadAttempted);
+        Assert.Equal(retry, progress.Paused);
+        Assert.Equal(!retry, progress.IsComplete);
+        Assert.False(progress.Success);
+        Assert.Equal(retry ? 1 : 0, retries);
+        if (retry)
+        {
+            var saved = Assert.IsType<DownloadJob>(queue.Get(job.OperationId));
+            Assert.Equal(DownloadJob.StatePaused, saved.State);
+            Assert.Equal(job.BytesDownloaded, saved.BytesDownloaded);
+            Assert.Equal(job.TotalBytes, saved.TotalBytes);
+            Assert.Equal(prefix, await File.ReadAllBytesAsync(job.PartialPath));
+        }
+        else
+        {
+            Assert.Null(queue.Get(job.OperationId));
+        }
+    }
+
+    private sealed class BrokenDenialBody : HttpContent
+    {
+        public bool ReadAttempted { get; private set; }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            ReadAttempted = true;
+            throw new IOException("denial body interrupted");
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
+    private sealed class PreflightHandler(bool tokenStage, string failure) : HttpMessageHandler
+    {
+        public BrokenDenialBody DenialBody { get; } = new();
+
+        public int Calls { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls++;
+            if (request.Method == HttpMethod.Get && (tokenStage || failure is "forwarded" or "other-item"))
+            {
+                var id = failure == "other-item" ? Guid.NewGuid().ToString() : request.RequestUri!.Segments.Last();
+                var providers = failure == "forwarded" ? "{\"FederationKey\":\"remote\"}" : "{}";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($"{{\"Id\":\"{id}\",\"ProviderIds\":{providers}}}")
+                });
+            }
+
+            if (failure == "403-body")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = DenialBody });
+            }
+
+            if (failure is "cap" or "cap-body")
+            {
+                var refused = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+                if (failure == "cap-body") refused.Content = DenialBody;
+                refused.Headers.Add(FriendDataLimits.RefusalHeader, FriendDataLimits.DataLimitReason);
+                return Task.FromResult(refused);
+            }
+
+            return failure switch
+            {
+                "wrong-purpose" => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"token\":\"play-only\",\"purpose\":\"Playback\"}")
+                }),
+                "truncated" => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{") }),
+                "other-item" or "forwarded" or "incoming-disabled" or "peer-revoked" => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden)),
+                "disconnect" => throw new HttpRequestException("connection reset"),
+                "timeout" => throw new TaskCanceledException("request timed out"),
+                _ => Task.FromResult(new HttpResponseMessage((HttpStatusCode)int.Parse(failure)))
+            };
+        }
     }
 
     [Fact]

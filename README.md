@@ -10,7 +10,17 @@ show up in yours and play from their server, with no copying or syncing of files
 This is NOT true federation: it does not connect you to unknown public Jellyfin servers. You only
 connect with servers whose admins you send a friend request to (or accept one from).
 
-Current release: **0.0.204** for Jellyfin 12.
+First stable core release: **1.0.0** for Jellyfin 12. Optional direct links and private sharing remain previews.
+
+### Upgrading to 1.0
+
+Back up the Jellyfin configuration, database and Federation plugin data before upgrading. Install the new version, restart Jellyfin and check the last successful sync for each library. For rollback, stop Jellyfin and restore the previous plugin and matching backup together.
+
+Flex connects a stock Jellyfin account rather than a Federation friend. Use a dedicated non-admin account and select only the libraries you want imported. [Flex transport](docs/FLEX-TRANSPORT.md) explains the optional outbound proxy. Proxy playback keeps the account credentials off the player; it does not hide the receiver’s network address from the source unless you configure a separate egress route.
+
+- Flex-only movies and shows without real posters stay in the incoming catalog but are hidden from library grids. Their episodes, local copies and titles shared by another source are not filtered for missing posters.
+- Automatic refreshes reuse a successful Flex snapshot for six hours when the account, mappings, import settings and cache still match. A manual refresh bypasses that delay. Check sync status before retrying a large library.
+- The first import after upgrading may take time. Do not remove and re-add the server to retry it.
 
 ## Features
 
@@ -54,7 +64,7 @@ Most features can be switched off under the plugin's Advanced tab.
 
 ## Requirements
 
-- Jellyfin 12.x for the current release (0.0.204, built for .NET 10).
+- Jellyfin 12.x for the current release (1.0.0, built for .NET 10).
 - Jellyfin 10.11.x: use 0.0.135 (the last 10.11 build). The 12.x plugin cannot load on 10.11.
 - Your server must be reachable by your friends (port forwarding to your own domain, or Tailscale
   with Funnel; the Friends tab helps set this up).
@@ -65,7 +75,7 @@ Most features can be switched off under the plugin's Advanced tab.
    `https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/manifest.json`
 2. Install the **Jellyfin Federation** plugin from the catalog.
 3. Restart Jellyfin, then open Dashboard → Plugins → Federation.
-4. For Plex or Companion features, also download `Jellyfin.Plugin.Federation.Plex-0.0.204.zip`
+4. For Plex or Companion features, also download `Jellyfin.Plugin.Federation.Plex-1.0.0.zip`
    from the same release and follow [the add-in installation guide](Plex/INSTALL.md). Existing
    Plex users must install the matching add-in when upgrading; ordinary Jellyfin-only users do not.
 

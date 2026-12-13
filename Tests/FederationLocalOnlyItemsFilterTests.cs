@@ -22,8 +22,159 @@ namespace Jellyfin.Plugin.Federation.Tests;
 /// "This server" tab's query was silently unfiltered and the browser hid most of
 /// each page. These pin the server-side exclusion that replaces it.
 /// </summary>
+// Real syncs clear the shared browse memo when persistence finishes. Run the
+// memo reuse assertions in the same collection as those sync fixtures.
+[Collection("PluginInstance")]
 public class FederationLocalOnlyItemsFilterTests
 {
+    [Fact]
+    public async Task ArtworkFailureDoesNotDisableOfflineOrHomeRowRules()
+    {
+        FederationLocalOnlyItemsFilter.ResetMemo();
+        var library = new Mock<ILibraryManager>();
+        var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+        var config = new Configuration.PluginConfiguration { RemoteServers = new()
+        {
+            new() { Id = "down", Enabled = false },
+            new() { Id = "flex", Enabled = true, Kind = Configuration.ServerKind.JellyfinAccount }
+        } };
+        var offline = Guid.NewGuid();
+        var remote = Guid.NewGuid();
+        cache.UpsertRaw("Movies", "down", Guid.NewGuid(), new(), 0, "Movie");
+        library.Setup(l => l.GetItemIds(It.IsAny<InternalItemsQuery>())).Throws(new InvalidOperationException("image lookup"));
+        library.Setup(l => l.GetItemIds(It.Is<InternalItemsQuery>(q => q.Tags.Contains("Federated")))).Returns(new List<Guid> { remote });
+        var filter = new FederationLocalOnlyItemsFilter(library.Object, NullLogger<FederationLocalOnlyItemsFilter>.Instance)
+            { CacheOverride = cache, Settings = () => config, ItemIdOf = _ => offline };
+        var (ctx, _) = await RunAsync("GetItems", "", Array.Empty<Guid>(), library, provided: filter);
+        Assert.Contains(offline, (Guid[])ctx.ActionArguments["excludeItemIds"]!);
+        var keep = filter.HomeRowRule(null, true)!;
+        Assert.False(keep(new() { Id = offline }));
+        Assert.False(keep(new() { Id = remote }));
+        Assert.True(keep(new() { Id = Guid.NewGuid() }));
+        Assert.False(filter.HomeRowRule("unknown-server", false)!(new() { Id = Guid.NewGuid() }));
+        FederationLocalOnlyItemsFilter.ResetMemo();
+    }
+
+    [Theory]
+    [InlineData("TvShows", "GetNextUp", false)]
+    [InlineData("Items", "GetResumeItems", true)]
+    [InlineData("Items", "GetResumeItems", false)]
+    public async Task UnrelatedMissingPosterDoesNotTruncateEpisodePages(string controller, string action, bool typed)
+    {
+        FederationLocalOnlyItemsFilter.ResetMemo();
+        var library = new Mock<ILibraryManager>();
+        library.Setup(l => l.GetItemIds(It.IsAny<InternalItemsQuery>())).Returns(new List<Guid>());
+        var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+        cache.UpsertRaw("Movies", "flex", Guid.NewGuid(), new(), 0, "Movie");
+        var config = new Configuration.PluginConfiguration { RemoteServers = new()
+        {
+            new() { Id = "flex", Enabled = true, Kind = Configuration.ServerKind.JellyfinAccount }
+        } };
+        var filter = new FederationLocalOnlyItemsFilter(library.Object, NullLogger<FederationLocalOnlyItemsFilter>.Instance)
+            { CacheOverride = cache, Settings = () => config, ItemIdOf = _ => Guid.NewGuid() };
+        var descriptor = new ActionDescriptor { RouteValues = new Dictionary<string, string?> { ["controller"] = controller, ["action"] = action } };
+        var args = new Dictionary<string, object?> { ["limit"] = 1, ["startIndex"] = 3 };
+        if (typed) args["includeItemTypes"] = new[] { Jellyfin.Data.Enums.BaseItemKind.Episode };
+        var ctx = new ActionExecutingContext(new ActionContext(new DefaultHttpContext(), new RouteData(), descriptor), new List<IFilterMetadata>(), args, new object());
+        var original = new MediaBrowser.Model.Querying.QueryResult<MediaBrowser.Model.Dto.BaseItemDto>(3, 27,
+            new List<MediaBrowser.Model.Dto.BaseItemDto> { new() { Id = Guid.NewGuid(), Type = Jellyfin.Data.Enums.BaseItemKind.Episode } });
+        var result = new ObjectResult(original);
+        await filter.OnActionExecutionAsync(ctx, () => Task.FromResult(new ActionExecutedContext(ctx, new List<IFilterMetadata>(), new object()) { Result = result }));
+        Assert.Equal(1, args["limit"]);
+        Assert.Same(original, result.Value);
+        if (typed || action == "GetNextUp") library.Verify(l => l.GetItemIds(It.IsAny<InternalItemsQuery>()), Times.Never);
+        FederationLocalOnlyItemsFilter.ResetMemo();
+    }
+
+    [Fact]
+    public async Task ResumeFilteringPreservesOffsetsAndConsistentTotalsWhenAnotherSourceIsOffline()
+    {
+        FederationLocalOnlyItemsFilter.ResetMemo();
+        var library = new Mock<ILibraryManager>();
+        library.Setup(l => l.GetItemIds(It.IsAny<InternalItemsQuery>())).Returns(new List<Guid>());
+        var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+        var missing = cache.UpsertRaw("Movies", "flex", Guid.NewGuid(), new(), 0, "Movie");
+        cache.UpsertRaw("Movies", "down", Guid.NewGuid(), new(), 0, "Movie");
+        var config = new Configuration.PluginConfiguration { RemoteServers = new()
+        {
+            new() { Id = "flex", Enabled = true, Kind = Configuration.ServerKind.JellyfinAccount },
+            new() { Id = "down", Enabled = false }
+        } };
+        var first = Guid.NewGuid();
+        var offline = Guid.NewGuid();
+        var filter = new FederationLocalOnlyItemsFilter(library.Object, NullLogger<FederationLocalOnlyItemsFilter>.Instance)
+            { CacheOverride = cache, Settings = () => config, ItemIdOf = e => e.Key == missing.Key ? first : offline };
+        var rows = new[] { first, Guid.NewGuid(), Guid.NewGuid() };
+        var seen = new List<Guid>();
+        for (int i = 0; i < rows.Length; i++)
+        {
+            var descriptor = new ActionDescriptor { RouteValues = new Dictionary<string, string?> { ["controller"] = "Items", ["action"] = "GetResumeItems" } };
+            var args = new Dictionary<string, object?> { ["limit"] = 1, ["startIndex"] = i };
+            var ctx = new ActionExecutingContext(new ActionContext(new DefaultHttpContext(), new RouteData(), descriptor), new List<IFilterMetadata>(), args, new object());
+            var result = new ObjectResult(null);
+            await filter.OnActionExecutionAsync(ctx, () =>
+            {
+                var items = rows.Skip(i).Take((int)args["limit"]!).Select(id => new MediaBrowser.Model.Dto.BaseItemDto { Id = id }).ToList();
+                result.Value = new MediaBrowser.Model.Querying.QueryResult<MediaBrowser.Model.Dto.BaseItemDto>(i, rows.Length, items);
+                return Task.FromResult(new ActionExecutedContext(ctx, new List<IFilterMetadata>(), new object()) { Result = result });
+            });
+            var page = (MediaBrowser.Model.Querying.QueryResult<MediaBrowser.Model.Dto.BaseItemDto>)result.Value!;
+            Assert.Equal(rows.Length, page.TotalRecordCount);
+            seen.AddRange(page.Items.Select(x => x.Id));
+        }
+        Assert.Equal(rows.Skip(1), seen);
+        FederationLocalOnlyItemsFilter.ResetMemo();
+    }
+
+    [Fact]
+    public async Task FlexOnlyMoviesAndShowsWithoutRealCoversAreExcludedBeforeAnySort()
+    {
+        FederationLocalOnlyItemsFilter.ResetMemo();
+        var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+        var config = new Configuration.PluginConfiguration { RemoteServers = new()
+        {
+            new() { Id = "flex", Kind = Configuration.ServerKind.JellyfinAccount, Enabled = true },
+            new() { Id = "friend", Kind = Configuration.ServerKind.Jellyfin, Enabled = true }
+        } };
+        var ids = new Dictionary<string, Guid>();
+        Guid Add(string key, string kind, string source)
+        {
+            var e = cache.UpsertByProviderId("QA", "imdb", key, new MediaBrowser.Model.Dto.BaseItemDto { Name = key }, source, Guid.NewGuid(), 0, kind);
+            if (!ids.ContainsKey(e.Key)) ids[e.Key] = Guid.NewGuid();
+            return ids[e.Key];
+        }
+        var placeholder = Add("one", "Movie", "flex");
+        var missing = Add("two", "Series", "flex");
+        var covered = Add("three", "Movie", "flex");
+        var shared = Add("four", "Movie", "flex");
+        Add("four", "Movie", "friend");
+        Add("five", "Episode", "flex");
+        Add("six", "Season", "flex");
+        Add("seven", "Movie", "friend");
+        var local = Guid.NewGuid();
+        var library = new Mock<ILibraryManager>();
+        library.Setup(l => l.GetItemIds(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery q) =>
+            q.HasAnyProviderId?.ContainsKey("FederationPrimaryImageTag") == true ? new List<Guid> { placeholder, shared, local }
+                : new List<Guid> { placeholder, covered });
+        var filter = new FederationLocalOnlyItemsFilter(library.Object, NullLogger<FederationLocalOnlyItemsFilter>.Instance)
+            { CacheOverride = cache, Settings = () => config, ItemIdOf = e => ids[e.Key] };
+        foreach (var sort in new[] { "SortName", "DateCreated", "CommunityRating", "Random" })
+        {
+            var args = new Dictionary<string, object?> { ["excludeItemIds"] = new[] { local }, ["startIndex"] = 5, ["limit"] = 2 };
+            await RunAsync("GetItems", "?SortBy=" + sort, Array.Empty<Guid>(), library, args, cache, config, filter);
+            Assert.True(new HashSet<Guid> { local, placeholder, missing }.SetEquals((Guid[])args["excludeItemIds"]!));
+            Assert.Equal(5, args["startIndex"]);
+            Assert.Equal(2, args["limit"]);
+        }
+        var row = filter.HomeRowRule(null, false);
+        Assert.NotNull(row);
+        Assert.False(row(new() { Id = placeholder }));
+        Assert.True(row(new() { Id = shared }));
+        Assert.True(row(new() { Id = Guid.NewGuid(), SeriesId = missing }));
+        library.Verify(l => l.GetItemIds(It.IsAny<InternalItemsQuery>()), Times.Exactly(2));
+        FederationLocalOnlyItemsFilter.ResetMemo();
+    }
+
     [Theory]
     [InlineData("Federated", true)]
     [InlineData("federated", true)]
@@ -415,7 +566,8 @@ public class FederationLocalOnlyItemsFilterTests
         Mock<ILibraryManager>? library = null,
         Dictionary<string, object?>? arguments = null,
         FederationItemCache? cache = null,
-        Jellyfin.Plugin.Federation.Configuration.PluginConfiguration? config = null)
+        Jellyfin.Plugin.Federation.Configuration.PluginConfiguration? config = null,
+        FederationLocalOnlyItemsFilter? provided = null)
     {
         if (library == null)
         {
@@ -424,7 +576,7 @@ public class FederationLocalOnlyItemsFilterTests
                 .Returns(federated.ToList());
         }
 
-        var filter = new FederationLocalOnlyItemsFilter(library.Object, NullLogger<FederationLocalOnlyItemsFilter>.Instance) { CacheOverride = cache };
+        var filter = provided ?? new FederationLocalOnlyItemsFilter(library.Object, NullLogger<FederationLocalOnlyItemsFilter>.Instance) { CacheOverride = cache };
         if (config != null)
         {
             filter.Settings = () => config;

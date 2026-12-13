@@ -20,6 +20,23 @@ namespace Jellyfin.Plugin.Federation.Tests;
 public sealed class FederationAvailabilityServiceTests
 {
     [Fact]
+    public void HealthyFlexServersHaveAQuieterProbeScheduleThanFriends()
+    {
+        using var service = Service();
+        var flex = Server("flex");
+        flex.Kind = ServerKind.JellyfinAccount;
+        var friend = Server("peer");
+        service.RecordResult(flex, true, null);
+        service.RecordResult(friend, true, null);
+        var next = (System.Collections.Concurrent.ConcurrentDictionary<string, DateTime>)typeof(FederationAvailabilityService)
+            .GetField("_nextProbe", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(service)!;
+        Assert.InRange((next[flex.Id] - DateTime.UtcNow).TotalMinutes, 8, 12);
+        Assert.InRange((next[friend.Id] - DateTime.UtcNow).TotalMinutes, 1, 3);
+        service.RecordResult(flex, false, "timeout");
+        Assert.InRange((next[flex.Id] - DateTime.UtcNow).TotalSeconds, 10, 20);
+    }
+
+    [Fact]
     public async Task RapidDisconnectReconnect_NotifiesInOrder_WithCapturedTransition()
     {
         using var service = Service();

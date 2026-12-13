@@ -428,6 +428,14 @@ def smoke():
             status, relayed_headers, relayed = no_redirect(base, f'/Items/{item_id}/Download', viewer)
             qa.check(status == 200 and relayed == payload and 'attachment' in (relayed_headers.get('Content-Disposition') or ''),
                      f'Download from a Proxy friend answered HTTP {status}, expected the file through this server')
+            tag = relayed_headers.get('ETag') or ''
+            qa.check(len(tag) > 2 and tag.startswith('"') and tag.endswith('"'), 'Relayed download lacks a strong validator')
+            resume_headers = {**viewer, 'Range': 'bytes=137-648', 'If-Range': tag}
+            status, resumed_headers, resumed = no_redirect(base, f'/Items/{item_id}/Download', resume_headers)
+            qa.check(status == 206 and resumed_headers.get('ETag') == tag and resumed == payload[137:649]
+                     and resumed_headers.get('Content-Range') == f'bytes 137-648/{len(payload)}', 'Relayed resume differs')
+            status, _, _ = no_redirect(base, f'/Items/{item_id}/Download', {**resume_headers, 'If-Range': '"wrong-source"'})
+            qa.check(status == 409, 'Receiver accepted a mismatched download validator')
             current = qa.request(base, '/Plugins/Federation/Configuration', admin)
             current['RemoteServers'][0]['StreamingMode'] = 'Direct'
             qa.request(base, '/Plugins/Federation/Configuration', admin, current)

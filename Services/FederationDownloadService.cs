@@ -1083,6 +1083,20 @@ namespace Jellyfin.Plugin.Federation.Services
             string status,
             CancellationToken cancellationToken)
         {
+            // Automatic resumes bypass the start actions. Recheck current consent
+            // before contacting the source; a saved job is not a download grant.
+            var config = Plugin.Instance?.Configuration;
+            var current = config?.RemoteServers?.FirstOrDefault(s => s.Id == server.Id && s.Enabled);
+            if (current == null || config?.IncomingFilter?.AllowDownloads == false
+                || (current.Kind == ServerKind.Jellyfin && current.PeerAllowsDownloads == false)
+                || (current.Kind != ServerKind.Jellyfin && (!current.AllowDownloads || (bulk && !current.AllowBulkDownloads)))
+                || (job.Kind == DownloadJob.KindQualityReplace && (!current.AllowDownloads
+                    || config?.PreferHigherQualityRemotes != true || !config.EnableQualityReplacementActions)))
+            {
+                throw new DownloadRefusedException("Downloads from this source are no longer allowed.");
+            }
+
+            server = current;
             var partialPath = job.PartialPath ?? throw new InvalidOperationException("Download path was not allocated.");
             var resumeFrom = File.Exists(partialPath) ? new FileInfo(partialPath).Length : 0;
             if (resumeFrom > 0)
@@ -1391,10 +1405,18 @@ namespace Jellyfin.Plugin.Federation.Services
 
         private static bool IsTransientDownloadFailure(Exception ex)
         {
-            return ex is HttpRequestException
-                or IOException
-                or TaskCanceledException
-                or TimeoutException;
+            // A refusal at the metadata, permit or media stage is not an outage.
+            if (ex is HttpRequestException http)
+            {
+                return http.StatusCode == null || IsRetryableStatus(http.StatusCode.Value);
+            }
+
+            return ex is IOException or TaskCanceledException or TimeoutException;
+        }
+
+        internal static bool IsRetryableStatus(System.Net.HttpStatusCode status)
+        {
+            return (int)status is 408 or 429 or >= 500 and < 600;
         }
 
         private static DownloadProgress ToProgress(DownloadJob job)

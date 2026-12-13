@@ -74,8 +74,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// without this plugin having to thread a user id through Jellyfin's own
         /// IMediaSourceProvider interface (which does not carry one). Returns null
         /// when it cannot be resolved (no request context, e.g. an internal call) -
-        /// <see cref="RemoteAccessControlService.IsAllowed"/> treats that as "allow",
-        /// the same as before this feature existed.
+        /// only copies allowed for every configured viewer can then be offered.
         /// </summary>
         private async Task<AuthorizationInfo?> ResolveAuthorizationInfo()
         {
@@ -90,6 +89,14 @@ namespace Jellyfin.Plugin.Federation.Services
                 return null;
             }
         }
+
+        // A missing identity must not make a restricted version visible through
+        // either the catalogue picker or the playback provider.
+        internal static bool AllowedForViewer(RemoteAccessControlService accessControl, FederationItemCache cache,
+            RemoteServer server, Guid? viewer, FederatedCacheEntry entry, FederatedSource source)
+            => viewer.HasValue && viewer != Guid.Empty
+                ? accessControl.IsAllowed(server, viewer, entry.MappingName, source.RemoteItemId)
+                : RemoteAccessControlService.IsAllowedForEveryConfiguredUser(server, entry.MappingName, source.RemoteItemId, entry.Metadata.OfficialRating, cache);
 
         /// <inheritdoc />
         public async Task<IEnumerable<MediaSourceInfo>> GetMediaSources(BaseItem item, CancellationToken cancellationToken)
@@ -201,32 +208,10 @@ namespace Jellyfin.Plugin.Federation.Services
                 // to the device and can trigger an unnecessary remux.
                 var nativeOriginalWanted = FederationPlaybackProfileFilter.Get(_httpContextAccessor.HttpContext) != null
                     && NativeClientCapabilities.SupportsRawHttpDirectPlay(_httpContextAccessor.HttpContext?.Request, nativeIdentity.Client, nativeIdentity.Device);
+                var primaryAvailable = false;
                 var candidates = new List<(int Index, FederatedSource Src, RemoteServer Server, string SourceName)>();
                 for (int i = 0; i < entrySources.Length; i++)
                 {
-                    if (staticSourceCoversPrimary && i == primaryIndex && !adaptive && !deviceAwareWanted && !nativeOriginalWanted && !IsPeerDirect(_federationManager.GetServer(entrySources[i].ServerId)))
-                    {
-                        // The item's own Path already IS this source (stamped once
-                        // at materialization time, outside any request context - see
-                        // ResolvePlaybackUrl), and Jellyfin builds a static media
-                        // source from it directly without calling this provider. A
-                        // path only counts as covering when every configured user
-                        // currently remains allowed; a newly restrictive rule makes
-                        // an older path stale immediately and emits a fresh,
-                        // user-bound provider source below.
-                        //
-                        // Also never skipped for a native player's PlaybackInfo:
-                        // the provider can describe the original file for that
-                        // device and replace the static source under the same id.
-                        //
-                        // Never skipped for a Direct-mode peer: the stored Path is
-                        // this server's loopback relay, so playing it sends every
-                        // byte through this server's upload. The provider's own
-                        // source points at the peer instead and replaces the
-                        // stored one (see the Id assignment below).
-                        continue;
-                    }
-
                     var src = entrySources[i];
                     var server = _federationManager.GetServer(src.ServerId);
                     if (server == null || !server.Enabled || LinkCatalog.IsHiddenLinkedSource(server))
@@ -259,13 +244,37 @@ namespace Jellyfin.Plugin.Federation.Services
                         continue;
                     }
 
-                    if (!_accessControl.IsAllowed(server, localUserId, entry.MappingName, src.RemoteItemId))
+                    if (!AllowedForViewer(_accessControl, _federationManager.Cache, server, localUserId, entry, src))
                     {
                         _logger.LogInformation(
                             "[Federation] {Name} source #{Index} on {ServerName} skipped for the current user by a per-remote-user access override",
                             item.Name,
                             i,
                             server.Name);
+                        continue;
+                    }
+
+                    primaryAvailable |= i == primaryIndex;
+                    if (staticSourceCoversPrimary && i == primaryIndex && !adaptive && !deviceAwareWanted && !nativeOriginalWanted && !IsPeerDirect(server))
+                    {
+                        // The item's own Path already IS this source (stamped once
+                        // at materialization time, outside any request context - see
+                        // ResolvePlaybackUrl), and Jellyfin builds a static media
+                        // source from it directly without calling this provider. A
+                        // path only counts as covering when every configured user
+                        // currently remains allowed; a newly restrictive rule makes
+                        // an older path stale immediately and emits a fresh,
+                        // user-bound provider source below.
+                        //
+                        // Also never skipped for a native player's PlaybackInfo:
+                        // the provider can describe the original file for that
+                        // device and replace the static source under the same id.
+                        //
+                        // Never skipped for a Direct-mode peer: the stored Path is
+                        // this server's loopback relay, so playing it sends every
+                        // byte through this server's upload. The provider's own
+                        // source points at the peer instead and replaces the
+                        // stored one (see the Id assignment below).
                         continue;
                     }
 
@@ -348,7 +357,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
                 }
 
-                var playable = new List<(int Index, FederatedSource Src, RemoteServer Server, string SourceName, MediaSourceInfo Remote, string Path, string? RemoteMediaSourceId, bool Distinguish)>();
+                var requestedId = RequestedMediaSourceId(item.Id);
+                var playable = new List<(int Index, FederatedSource Src, RemoteServer Server, string SourceName, MediaSourceInfo Remote, string Path, string? RemoteMediaSourceId, bool Distinguish, string SourceId)>();
                 for (int c = 0; c < candidates.Count; c++)
                 {
                     var (i, src, server, sourceName) = candidates[c];
@@ -388,7 +398,14 @@ namespace Jellyfin.Plugin.Federation.Services
                             remote.MediaStreams?.Count ?? 0,
                             remote.Bitrate);
 
-                        playable.Add((i, src, server, sourceName, remote, direct ? VersionPath(path, server, remote, entry.ItemType == "Audio") : path, remote.Id, direct && remotes.Count > 1));
+                        // The catalogue describes the first remote file, before ranking.
+                        // Answer its base selector only when requested; otherwise keep
+                        // each encoding's exact id for auto playback and later seeks.
+                        var distinguish = direct && remotes.Count > 1;
+                        var basePick = distinguish && ReferenceEquals(remote, remotes[0])
+                            && string.Equals(BuildSourceId(src), requestedId, StringComparison.OrdinalIgnoreCase);
+                        var selector = BuildSourceId(src, distinguish && !basePick ? remote.Id : null);
+                        playable.Add((i, src, server, sourceName, remote, direct ? VersionPath(path, server, remote, entry.ItemType == "Audio") : path, remote.Id, distinguish, selector));
                     }
                 }
 
@@ -435,7 +452,8 @@ namespace Jellyfin.Plugin.Federation.Services
                                 ? path + _federationManager.BuildDirectStreamCapQuery(server, entry.ItemType == "Audio", src)
                                 : path,
                             null,
-                            false));
+                            false,
+                            BuildSourceId(src)));
                     }
                 }
 
@@ -485,7 +503,6 @@ namespace Jellyfin.Plugin.Federation.Services
                 var itemIdPosition = -1;
                 if (deviceAware && localUserId.HasValue)
                 {
-                    var requestedId = RequestedMediaSourceId();
                     var explicitPick = !string.IsNullOrEmpty(requestedId) && !(Guid.TryParse(requestedId, out var requestedGuid) && requestedGuid == item.Id);
                     if (fits == null && ViewerCopyBinding.Shared.Find(localUserId.Value, authorization?.DeviceId, item.Id) is { } bound)
                     {
@@ -500,12 +517,18 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
 
                     itemIdPosition = explicitPick
-                        ? ordered.FindIndex(p => !string.Equals(BuildSourceId(p.Src, p.Distinguish ? p.RemoteMediaSourceId : null), requestedId, StringComparison.OrdinalIgnoreCase))
+                        ? ordered.FindIndex(p => !string.Equals(p.SourceId, requestedId, StringComparison.OrdinalIgnoreCase))
                         : 0;
                     if (fits != null && !explicitPick && itemIdPosition == 0)
                     {
                         ViewerCopyBinding.Shared.Bind(localUserId.Value, authorization?.DeviceId, item.Id, SourceCandidateFactory.Key(ordered[0].Src), ordered[0].Distinguish ? ordered[0].RemoteMediaSourceId : null);
                     }
+                }
+                else if (!primaryAvailable)
+                {
+                    // A denied/hidden primary cannot supply the static default.
+                    // Even a single allowed sibling must answer the item's id.
+                    itemIdPosition = ordered.FindIndex(p => !string.Equals(p.SourceId, requestedId, StringComparison.OrdinalIgnoreCase));
                 }
 
                 var sources = new List<MediaSourceInfo>(ordered.Count);
@@ -518,12 +541,13 @@ namespace Jellyfin.Plugin.Federation.Services
 
                     // Only one representation can take the item's own id; additional
                     // encodings on that same friend need distinct deterministic ids.
-                    var replacesStatic = !adaptive && !replacedStatic
+                    var replacesStatic = (!adaptive || !primaryAvailable) && !replacedStatic
+                        && !string.Equals(candidate.SourceId, requestedId, StringComparison.OrdinalIgnoreCase)
                         && (itemIdPosition >= 0 ? position == itemIdPosition : candidate.Index == primaryIndex);
                     replacedStatic |= replacesStatic;
                     var sourceId = replacesStatic
                         ? item.Id.ToString("N")
-                        : BuildSourceId(candidate.Src, candidate.Distinguish ? candidate.RemoteMediaSourceId : null);
+                        : candidate.SourceId;
 
                     // Remote-transcode handoff: remember the friend token behind this
                     // source for this viewer, so FederationRemoteTranscodeFilter can
@@ -684,15 +708,19 @@ namespace Jellyfin.Plugin.Federation.Services
             var context = _httpContextAccessor.HttpContext;
             if (!OwnedTitleFriendCopies.Listed(config)
                 || context == null
-                || item is not Video
-                || item.ProviderIds == null
-                || item.ProviderIds.Count == 0)
+                || item is not Video)
             {
                 return Enumerable.Empty<MediaSourceInfo>();
             }
 
             var profile = FederationPlaybackProfileFilter.Get(context);
-            if (profile == null && OwnedTitleFriendCopies.Shared.IsEmpty)
+            var pick = context.Items.TryGetValue(OwnedTitleFriendCopies.PickKey, out var rawPick) ? rawPick as string : null;
+            var named = pick == null ? RequestedMediaSourceId(item.Id) : null;
+            // An untagged movie may have an unambiguous title match in the
+            // picker. Only resolve it on an explicit choice, never a local play.
+            if ((named == null && pick == null && item.ProviderIds is not { Count: > 0 })
+                || (Guid.TryParse(named, out var namedId) && namedId == item.Id)
+                || (named == null && profile == null && OwnedTitleFriendCopies.Shared.IsEmpty))
             {
                 return Enumerable.Empty<MediaSourceInfo>();
             }
@@ -715,17 +743,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 // the viewer picked that copy in the version list, or a linked
                 // server holds a clearly better copy. Everything else returns
                 // before any other server is asked.
-                var pick = context.Items.TryGetValue(OwnedTitleFriendCopies.PickKey, out var rawPick) ? rawPick as string : null;
-                var named = pick == null ? RequestedMediaSourceId() : null;
-                if (named != null && offered?.Contains(named) != true)
-                {
-                    // Jellyfin answers a named source alone. A local stream or seek
-                    // can name it in the query or route without a device profile;
-                    // an earlier offer is no reason to preflight the peers again.
-                    return Enumerable.Empty<MediaSourceInfo>();
-                }
-
-                if (profile == null && (offered == null || offered.Count == 0))
+                if (named == null && profile == null && (offered == null || offered.Count == 0))
                 {
                     return Enumerable.Empty<MediaSourceInfo>();
                 }
@@ -741,6 +759,15 @@ namespace Jellyfin.Plugin.Federation.Services
                     return Enumerable.Empty<MediaSourceInfo>();
                 }
 
+                var snapshot = entry.GetSourcesSnapshot().Select(src => (Src: src, Id: BuildSourceId(src))).ToArray();
+                // Some clients name a catalogue copy directly, without a prior
+                // PlaybackInfo offer. Never probe peers for a local version id.
+                if (named != null && offered?.Contains(named) != true
+                    && !snapshot.Any(s => string.Equals(s.Id, named, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return Enumerable.Empty<MediaSourceInfo>();
+                }
+
                 var ownStreams = profile == null ? null : OwnStreams(item);
                 var ownFit = profile == null ? null : DevicePlayFit.Evaluate(profile, item.Container, ownStreams, language);
                 var ownNeedsHelp = ownFit != null && OwnedTitleFriendCopies.Wanted(config)
@@ -753,7 +780,6 @@ namespace Jellyfin.Plugin.Federation.Services
                 var requested = selectedId != null
                     ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) { selectedId }
                     : profile == null ? offered : null;
-                var snapshot = entry.GetSourcesSnapshot().Select(src => (Src: src, Id: BuildSourceId(src))).ToArray();
                 // Version-specific hashes require live metadata. Only prune when
                 // every requested id matches a plain catalogue source.
                 var knownPeers = requested != null && requested.IsSubsetOf(snapshot.Select(s => s.Id)) ? requested : null;
@@ -835,7 +861,8 @@ namespace Jellyfin.Plugin.Federation.Services
                         // The version list names a server's copy by its plain id; a
                         // server holding several versions answers that id with its first.
                         var isPick = first && string.Equals(baseId, pick, StringComparison.OrdinalIgnoreCase);
-                        if (first && (isPick || (profile == null && offered!.Contains(baseId) && !offered.Contains(sourceId))))
+                        if (first && (isPick || string.Equals(baseId, named, StringComparison.OrdinalIgnoreCase)
+                            || (named == null && profile == null && offered!.Contains(baseId) && !offered.Contains(sourceId))))
                         {
                             sourceId = baseId;
                         }
@@ -844,8 +871,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         bool wanted;
                         if (profile == null)
                         {
-                            wanted = offered!.Contains(sourceId)
-                                && (named == null || string.Equals(sourceId, named, StringComparison.OrdinalIgnoreCase));
+                            wanted = named != null ? string.Equals(sourceId, named, StringComparison.OrdinalIgnoreCase) : offered!.Contains(sourceId);
                         }
                         else if (isPick)
                         {
@@ -1122,8 +1148,13 @@ namespace Jellyfin.Plugin.Federation.Services
 
         // The media source a request names: in its query, its route, or (a play
         // request) its body, which the profile filter kept.
-        private string? RequestedMediaSourceId()
+        private string? RequestedMediaSourceId(Guid itemId)
         {
+            if (FederationMediaSourceManager.RequestedSourceId(itemId) is { Length: > 0 } lookup)
+            {
+                return lookup;
+            }
+
             var context = _httpContextAccessor.HttpContext;
             if (context == null)
             {

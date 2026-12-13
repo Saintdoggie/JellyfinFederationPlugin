@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
@@ -20,7 +22,18 @@ namespace Jellyfin.Plugin.Federation.Services
     public class FederationArtworkService
     {
         private static readonly HttpClient ImageHttpClient = new(FederationHttp.Handler()) { Timeout = TimeSpan.FromSeconds(20) };
+        private static readonly TimeSpan FlexPosterSpacing = TimeSpan.FromMilliseconds(250);
+        private static readonly TimeSpan FailedFlexPosterCooldown = TimeSpan.FromHours(6);
+        private static readonly TimeSpan PosterBudget = TimeSpan.FromSeconds(30);
+        // Larger than the number of attempts the pacing gate permits in six hours.
+        private const int MaxFailedFlexPosters = 100_000;
+        private readonly SemaphoreSlim _flexPosterGate = new(1, 1);
+        private readonly Lock _failedFlexPostersLock = new();
+        private readonly Dictionary<string, long> _failedFlexPosters = new(StringComparer.Ordinal);
+        private readonly Queue<string> _failedFlexPosterOrder = new();
+        private long? _lastFlexPosterFinished;
 
+        internal TimeProvider Clock { get; init; } = TimeProvider.System;
         internal const string PrimaryImageTagProviderId = "FederationPrimaryImageTag";
 
         private readonly ILogger<FederationArtworkService> _logger;
@@ -92,8 +105,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 return null;
             }
 
-            var sourceTag = source.PrimaryImageTag
-                ?? (ReferenceEquals(source, entry.GetPrimarySource()) ? entry.Metadata.PrimaryImageTag : null);
+            var sourceTag = SourceTag(entry, source);
             var tag = $"{source.ServerId}:{source.RemoteItemId:N}:{sourceTag ?? $"native:{nativeId}"}";
             var savedTag = item.GetProviderId(PrimaryImageTagProviderId);
             if (item.HasImage(ImageType.Primary, 0)
@@ -103,50 +115,33 @@ namespace Jellyfin.Plugin.Federation.Services
                 return false;
             }
 
+            // A known failure can fall back immediately, even during an unrelated download.
+            var isFlex = FlexPrivacy.IsFlex(server);
+            if (isFlex && IsFlexPosterCoolingDown(tag)) return null;
+
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            budget.CancelAfter(TimeSpan.FromSeconds(30));
+            using var stream = new MemoryStream();
             try
             {
-                using var response = provider != null
-                    ? await provider.GetPrimaryImageResponseAsync(server, nativeId!, budget.Token).ConfigureAwait(false)
-                    : await GetJellyfinPosterAsync(source, server.Url, MaxWidthFor(entry.ItemType), budget.Token).ConfigureAwait(false);
-                if (response == null || !response.IsSuccessStatusCode)
+                string? mimeType;
+                if (isFlex)
                 {
-                    return null;
+                    var poster = new FlexPoster(entry.Key, server.Id, server.Url, server.UserId, source.RemoteItemId, nativeId!, sourceTag);
+                    mimeType = await DownloadFlexPosterAsync(poster, tag, stream, budget, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    budget.CancelAfter(PosterBudget);
+                    using var response = provider != null
+                        ? await provider.GetPrimaryImageResponseAsync(server, nativeId!, budget.Token).ConfigureAwait(false)
+                        : await GetJellyfinPosterAsync(source, server.Url, MaxWidthFor(entry.ItemType), budget.Token).ConfigureAwait(false);
+                    mimeType = await ReadPosterAsync(response, stream, budget.Token).ConfigureAwait(false);
                 }
 
-                var mimeType = response.Content.Headers.ContentType?.MediaType ?? "application/octet-stream";
-                if (mimeType.ToLowerInvariant() is not ("image/jpeg" or "image/png" or "image/webp" or "image/jpg" or "image/avif"))
-                {
-                    return null;
-                }
-
-                if (response.Content.Headers.ContentLength > MaxPosterBytes)
-                {
-                    return null;
-                }
-
-                // Read at most the cap, so a friend can't stream an endless body into memory.
-                using var stream = new MemoryStream();
-                using (var body = await response.Content.ReadAsStreamAsync(budget.Token).ConfigureAwait(false))
-                {
-                    var buffer = new byte[81920];
-                    int read;
-                    while ((read = await body.ReadAsync(buffer, budget.Token).ConfigureAwait(false)) > 0)
-                    {
-                        if (stream.Length + read > MaxPosterBytes)
-                        {
-                            return null;
-                        }
-
-                        stream.Write(buffer, 0, read);
-                    }
-                }
-
-                if (stream.Length == 0) return null;
+                if (mimeType == null) return null;
                 stream.Position = 0;
-                // The Plex credential was sent as a server-side request header;
-                // only image bytes cross into Jellyfin's local image cache.
+                // The Flex gate is already released. Only image bytes, not
+                // upstream credentials or URLs, enter Jellyfin's local cache.
                 await _providerManager.SaveImage(
                     item,
                     stream,
@@ -167,9 +162,118 @@ namespace Jellyfin.Plugin.Federation.Services
                 _logger.LogWarning(
                     "[Federation] Could not refresh source poster for {ItemName} from {ServerName}",
                     item.Name,
-                    server.Name);
+                    isFlex ? FlexPrivacy.Alias(server.Id) : server.Name);
                 return null;
             }
+        }
+
+        private static string? SourceTag(FederatedCacheEntry entry, FederatedSource source)
+            => source.PrimaryImageTag ?? (ReferenceEquals(source, entry.GetPrimarySource()) ? entry.Metadata.PrimaryImageTag : null);
+
+        private readonly record struct FlexPoster(string Key, string ServerId, string Url, string UserId,
+            Guid RemoteItemId, string NativeId, string? ImageTag);
+
+        private async Task<string?> DownloadFlexPosterAsync(
+            FlexPoster poster, string tag, MemoryStream stream,
+            CancellationTokenSource budget, CancellationToken cancellationToken)
+        {
+            await _flexPosterGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                // Another caller may have failed this same tag while we waited for the gate.
+                if (IsFlexPosterCoolingDown(tag)) return null;
+                if (_lastFlexPosterFinished is { } last)
+                {
+                    var delay = FlexPosterSpacing - Clock.GetElapsedTime(last);
+                    if (delay > TimeSpan.Zero) await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                // The queue and spacing delay can outlive a configuration or catalog change.
+                // Resolve fresh credentials only for the same account and exact poster.
+                var server = _federationManager.GetServer(poster.ServerId);
+                if (server is not { Enabled: true, Kind: ServerKind.JellyfinAccount }
+                    || server.Url != poster.Url || server.UserId != poster.UserId
+                    || FederationItemPersistenceService.AvailabilityOverride?.IsOffline(poster.ServerId) == true
+                    || _externalCatalogs.For(server) is not { } provider
+                    || _federationManager.Cache.GetEntryByKey(poster.Key) is not { } entry
+                    || entry.ItemType == "Episode" || string.IsNullOrWhiteSpace(poster.ImageTag)
+                    || !entry.GetSourcesSnapshot().Any(s => s.ServerId == poster.ServerId && s.RemoteItemId == poster.RemoteItemId
+                        && entry.GetNativeId(s) == poster.NativeId && SourceTag(entry, s) == poster.ImageTag))
+                {
+                    return null;
+                }
+
+                budget.CancelAfter(PosterBudget);
+                var downloaded = false;
+                try
+                {
+                    using var response = await provider.GetPrimaryImageResponseAsync(server, poster.NativeId, budget.Token).ConfigureAwait(false);
+                    var mimeType = await ReadPosterAsync(response, stream, budget.Token).ConfigureAwait(false);
+                    budget.Token.ThrowIfCancellationRequested();
+                    downloaded = mimeType != null;
+                    return mimeType;
+                }
+                finally
+                {
+                    var finishedAt = Clock.GetTimestamp();
+                    _lastFlexPosterFinished = finishedAt;
+                    if (!downloaded && !cancellationToken.IsCancellationRequested)
+                    {
+                        RecordFailedFlexPoster(tag, finishedAt);
+                    }
+                }
+            }
+            finally
+            {
+                _flexPosterGate.Release();
+            }
+        }
+
+        private bool IsFlexPosterCoolingDown(string tag)
+        {
+            lock (_failedFlexPostersLock)
+            {
+                return _failedFlexPosters.TryGetValue(tag, out var failedAt)
+                    && Clock.GetElapsedTime(failedAt) < FailedFlexPosterCooldown;
+            }
+        }
+
+        private void RecordFailedFlexPoster(string tag, long failedAt)
+        {
+            lock (_failedFlexPostersLock)
+            {
+                while (_failedFlexPosterOrder.TryPeek(out var oldest) && (_failedFlexPosters.Count >= MaxFailedFlexPosters
+                    || Clock.GetElapsedTime(_failedFlexPosters[oldest], failedAt) >= FailedFlexPosterCooldown))
+                {
+                    _failedFlexPosters.Remove(_failedFlexPosterOrder.Dequeue());
+                }
+
+                _failedFlexPosters.Add(tag, failedAt);
+                _failedFlexPosterOrder.Enqueue(tag);
+            }
+        }
+
+        private static async Task<string?> ReadPosterAsync(HttpResponseMessage? response, MemoryStream stream, CancellationToken cancellationToken)
+        {
+            if (response == null || !response.IsSuccessStatusCode) return null;
+
+            var mimeType = response.Content.Headers.ContentType?.MediaType ?? "application/octet-stream";
+            if (mimeType.ToLowerInvariant() is not ("image/jpeg" or "image/png" or "image/webp" or "image/jpg" or "image/avif")
+                || response.Content.Headers.ContentLength > MaxPosterBytes) return null;
+
+            // Read at most the cap, so a friend can't stream an endless body into memory.
+            using var body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            var buffer = new byte[81920];
+            int read;
+            while ((read = await body.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+            {
+                if (stream.Length + read > MaxPosterBytes) return null;
+                stream.Write(buffer, 0, read);
+            }
+
+            return stream.Length > 0 ? mimeType : null;
         }
 
         /// <summary>
@@ -213,7 +317,7 @@ namespace Jellyfin.Plugin.Federation.Services
             return null;
         }
 
-        private System.Collections.Generic.IEnumerable<FederatedSource> ArtworkSources(FederatedCacheEntry entry)
+        private IEnumerable<FederatedSource> ArtworkSources(FederatedCacheEntry entry)
         {
             foreach (var source in entry.GetSourcesSnapshot())
             {

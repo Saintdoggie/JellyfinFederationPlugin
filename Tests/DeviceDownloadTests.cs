@@ -15,6 +15,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Net;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Querying;
@@ -62,8 +63,8 @@ public class DeviceDownloadTests : IDisposable
     private FederationDeviceDownloadService Service(HttpMessageHandler handler)
     {
         var factory = new Mock<IRemoteServerClientFactory>();
-        factory.Setup(f => f.GetClient(It.Is<RemoteServer>(s => s.Id == _friend.Id)))
-            .Returns(new RemoteServerClient(_friend, NullLogger.Instance, new HttpClient(handler) { BaseAddress = new Uri(_friend.Url) }));
+        factory.Setup(f => f.GetClient(It.IsAny<RemoteServer>()))
+            .Returns((RemoteServer server) => new RemoteServerClient(server, NullLogger.Instance, new HttpClient(handler) { BaseAddress = new Uri(server.Url) }));
         var monitor = new WanBandwidthMonitor(NullLogger<WanBandwidthMonitor>.Instance, factory.Object);
         var manager = new FederationLibraryManager(_library.Object, NullLogger<FederationLibraryManager>.Instance, factory.Object,
             _cache, monitor, Mock.Of<MediaBrowser.Controller.Persistence.IMediaStreamRepository>());
@@ -182,6 +183,192 @@ public class DeviceDownloadTests : IDisposable
         Assert.Equal("Dune (2021).mkv", plan.FileName);
         Assert.Equal(_viewer.Id.ToString("N"), handler.LastUserId);
         Assert.Equal("Download", handler.LastPurpose);
+    }
+
+    private HttpResponse _response = null!;
+
+    private async Task<IActionResult?> DownloadAsync(FederationDeviceDownloadService service, string? range, string device = "phone", string? ifRange = null)
+    {
+        var info = new AuthorizationInfo { DeviceId = device };
+        typeof(AuthorizationInfo).GetProperty("User")!.SetValue(info, _viewer);
+        var auth = new Mock<IAuthorizationContext>();
+        auth.Setup(a => a.GetAuthorizationInfo(It.IsAny<HttpContext>())).ReturnsAsync(info);
+        _library.Setup(l => l.GetItemById(_movie.Id)).Returns(_movie);
+        _library.Setup(l => l.GetItemById<BaseItem>(_movie.Id, _viewer)).Returns(_movie);
+        var filter = new FederationDeviceDownloadFilter(auth.Object, Mock.Of<IUserManager>(), _library.Object,
+            service, new FederationStreamHandler(NullLogger<FederationStreamHandler>.Instance, null!, null!, null!, null!, null!),
+            NullLogger<FederationDeviceDownloadFilter>.Instance);
+        var context = Context("Library", "GetDownload", _movie.Id);
+        context.HttpContext.Request.Scheme = "https";
+        context.HttpContext.Request.Headers.Range = range;
+        context.HttpContext.Request.Headers.IfRange = ifRange;
+        _response = context.HttpContext.Response;
+        _response.Body = new System.IO.MemoryStream();
+        await filter.OnActionExecutionAsync(context, () => throw new InvalidOperationException());
+        return context.Result;
+    }
+
+    [Fact]
+    public async Task DeviceResume_NewPinAfterRestartCannotAuthorizeOldPartial()
+    {
+        var sibling = new RemoteServer { Id = "other", Name = "Other", Url = "https://other.example", Enabled = true, ApiKey = "k" };
+        _plugin.Configuration.RemoteServers.Add(sibling);
+        var entry = _cache.UpsertByProviderId("Movies", "Tmdb", "1", new BaseItemDto { Name = "Dune" }, _friend.Id, Guid.NewGuid(), 0, "Movie");
+        _movie.ProviderIds["FederationKey"] = entry.Key;
+        var original = entry.Sources.Single();
+        original.Size = 1000;
+        entry.Sources.Add(new FederatedSource { ServerId = sibling.Id, RemoteItemId = original.RemoteItemId, Size = 1000, Priority = 1 });
+        var handler = new PermitHandler { NamesFile = false };
+        var relay = new RelayHandler();
+        using var upstream = new HttpClient(relay);
+        var previous = FederationStreamHandler.HttpClientOverride;
+        FederationStreamHandler.HttpClientOverride = upstream;
+        try
+        {
+            Assert.IsType<EmptyResult>(await DownloadAsync(Service(handler), "bytes=0-499"));
+            var oldTag = _response.Headers.ETag.ToString();
+            Assert.Equal(206, _response.StatusCode);
+            var restarted = Service(handler);
+            Assert.Equal(409, Assert.IsType<ObjectResult>(await DownloadAsync(restarted, "bytes=500-", ifRange: oldTag)).StatusCode);
+            _friend.Enabled = false;
+            Assert.IsType<EmptyResult>(await DownloadAsync(restarted, null));
+            var tag = _response.Headers.ETag.ToString();
+            foreach (var invalid in new[] { null, oldTag, "W/" + tag, "*", "Sun, 06 Nov 1994 08:49:37 GMT" })
+            {
+                Assert.Equal(409, Assert.IsType<ObjectResult>(await DownloadAsync(restarted, "bytes=500-", ifRange: invalid)).StatusCode);
+            }
+
+            // Pruning the old source doesn't turn a provider key into a file identity.
+            entry.Sources.Remove(original);
+            Assert.Equal(409, Assert.IsType<ObjectResult>(await DownloadAsync(restarted, "bytes=500-")).StatusCode);
+            Assert.Equal(2, handler.Calls);
+            Assert.StartsWith("\"", oldTag);
+            Assert.NotEqual(oldTag, tag);
+            Assert.IsType<EmptyResult>(await DownloadAsync(restarted, "bytes=500-", ifRange: tag));
+            Assert.Equal(206, _response.StatusCode);
+            Assert.Equal(tag, _response.Headers.ETag.ToString());
+            Assert.Equal(500, _response.Body.Length);
+            Assert.Equal(new[] { "friend.example", "other.example", "other.example" }, relay.Hosts);
+            entry.Sources.Single().Size = 1001;
+            Assert.Equal(409, Assert.IsType<ObjectResult>(await DownloadAsync(restarted, "bytes=500-", ifRange: tag)).StatusCode);
+            Assert.Equal(3, handler.Calls);
+        }
+        finally
+        {
+            FederationStreamHandler.HttpClientOverride = previous;
+        }
+    }
+
+    private sealed class RelayHandler : HttpMessageHandler
+    {
+        public List<string> Hosts { get; } = new();
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Hosts.Add(request.RequestUri!.Host);
+            var range = request.Headers.Range?.Ranges.Single();
+            var response = new HttpResponseMessage(range == null ? HttpStatusCode.OK : HttpStatusCode.PartialContent)
+            {
+                Content = new ByteArrayContent(new byte[range == null ? 1000 : 500])
+            };
+            if (range != null)
+            {
+                Assert.False(request.Headers.Contains("If-Range"));
+                response.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(range.From!.Value, range.To ?? 999, 1000);
+            }
+
+            return Task.FromResult(response);
+        }
+    }
+
+    [Fact]
+    public async Task DeviceResume_OfflineOriginalNeverRedirectsToSameSizeSibling()
+    {
+        var sibling = new RemoteServer { Id = "other", Name = "Other", Url = "https://other.example", Enabled = true, ApiKey = "k" };
+        _plugin.Configuration.RemoteServers.Add(sibling);
+        _entry.Sources.Single().Size = 1000;
+        // Different servers can use the same item id and byte length for different encodings.
+        _entry.Sources.Add(new FederatedSource { ServerId = sibling.Id, RemoteItemId = _remoteId, Size = 1000, Priority = 1 });
+        var handler = new PermitHandler();
+        var service = Service(handler);
+        using var availability = new FederationAvailabilityService(NullLogger<FederationAvailabilityService>.Instance,
+            Mock.Of<IRemoteServerClientFactory>(), new ExternalCatalogRegistry(Array.Empty<IExternalCatalogProvider>()), null!);
+        var previous = FederationItemPersistenceService.AvailabilityOverride;
+        FederationItemPersistenceService.AvailabilityOverride = availability;
+        try
+        {
+            var start = Assert.IsType<RedirectResult>(await DownloadAsync(service, "bytes=0-"));
+            Assert.Contains($"/{_remoteId:N}?", start.Url);
+            var phoneTag = _response.Headers.ETag.ToString();
+            Assert.Equal(409, Assert.IsType<ObjectResult>(await DownloadAsync(service, "bytes=500-")).StatusCode);
+            availability.RecordResult(_friend, false, "offline");
+            availability.RecordResult(_friend, false, "offline");
+            Assert.Equal(503, Assert.IsType<ObjectResult>(await DownloadAsync(service, "bytes=500-", ifRange: phoneTag)).StatusCode);
+            Assert.Equal(1, handler.Calls);
+            var fresh = Assert.IsType<RedirectResult>(await DownloadAsync(service, null, "tablet"));
+            Assert.StartsWith(sibling.Url, fresh.Url);
+            var tabletTag = _response.Headers.ETag.ToString();
+            availability.RecordResult(_friend, true, null);
+            var resume = Assert.IsType<RedirectResult>(await DownloadAsync(service, "bytes=500-", ifRange: phoneTag));
+            Assert.Contains($"/{_remoteId:N}?token=permit-3", resume.Url);
+            Assert.StartsWith(sibling.Url, Assert.IsType<RedirectResult>(await DownloadAsync(service, "bytes=500-", "tablet", tabletTag)).Url);
+        }
+        finally
+        {
+            FederationItemPersistenceService.AvailabilityOverride = previous;
+        }
+    }
+
+    [Fact]
+    public async Task DeviceResume_RechecksLocalAndRemoteConsentWithoutTryingAnotherItem()
+    {
+        var handler = new PermitHandler();
+        var service = Service(handler);
+        Assert.IsType<RedirectResult>(await DownloadAsync(service, null));
+        var tag = _response.Headers.ETag.ToString();
+        _entry.Sources.Add(new FederatedSource { ServerId = _friend.Id, RemoteItemId = Guid.NewGuid(), Priority = 1 });
+        _viewer.SetPermission(PermissionKind.EnableContentDownloading, false);
+        Assert.Equal(403, Assert.IsType<ObjectResult>(await DownloadAsync(service, "bytes=4-", ifRange: tag)).StatusCode);
+        _viewer.SetPermission(PermissionKind.EnableContentDownloading, true);
+        _friend.PeerAllowsDownloads = false;
+        Assert.Equal(403, Assert.IsType<ObjectResult>(await DownloadAsync(service, "bytes=4-", ifRange: tag)).StatusCode);
+        Assert.Equal(1, handler.Calls);
+        _friend.PeerAllowsDownloads = true;
+        _friend.FriendUserAccessRules.Add(new RemoteUserAccessRule { RemoteUserId = _viewer.Id.ToString("N"), AllowDownload = false });
+        Assert.Equal(403, Assert.IsType<ObjectResult>(await DownloadAsync(service, "bytes=4-", ifRange: tag)).StatusCode);
+        Assert.Equal(1, handler.Calls);
+        _friend.FriendUserAccessRules.Clear();
+        handler.Refuse = HttpStatusCode.Forbidden;
+        Assert.Equal(403, Assert.IsType<ObjectResult>(await DownloadAsync(service, "bytes=4-", ifRange: tag)).StatusCode);
+        Assert.Equal(2, handler.Calls);
+        handler.Refuse = null;
+        _entry.Sources.RemoveAt(0);
+        Assert.Equal(403, Assert.IsType<ObjectResult>(await DownloadAsync(service, "bytes=4-", ifRange: tag)).StatusCode);
+        Assert.Equal(2, handler.Calls);
+    }
+
+    [Fact]
+    public async Task DeviceResume_RawSingleSourceStillAcceptsNativeRangeButNotStaleValidator()
+    {
+        var handler = new PermitHandler();
+        var service = Service(handler);
+        Assert.IsType<RedirectResult>(await DownloadAsync(service, null));
+        Assert.Equal(409, Assert.IsType<ObjectResult>(await DownloadAsync(service, "bytes=4-", ifRange: "\"wrong\"")).StatusCode);
+        var resume = Assert.IsType<RedirectResult>(await DownloadAsync(service, "bytes=4-"));
+        Assert.Contains($"/{_remoteId:N}?token=permit-2", resume.Url);
+    }
+
+    [Fact]
+    public async Task DeviceResume_UnknownOrConflictingStartsRequireRestart()
+    {
+        var handler = new PermitHandler();
+        var service = Service(handler);
+        Assert.Equal(409, Assert.IsType<ObjectResult>(await DownloadAsync(service, "bytes=-99")).StatusCode);
+        Assert.IsType<RedirectResult>(await DownloadAsync(service, null));
+        _entry.Sources.Single().RemoteItemId = Guid.NewGuid();
+        Assert.IsType<RedirectResult>(await DownloadAsync(service, null));
+        Assert.Equal(409, Assert.IsType<ObjectResult>(await DownloadAsync(service, "bytes=99-")).StatusCode);
+        Assert.Equal(2, handler.Calls);
     }
 
     [Fact]

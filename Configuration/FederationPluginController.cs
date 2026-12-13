@@ -3312,6 +3312,10 @@ namespace Jellyfin.Plugin.Federation.Api
                             : await externalProvider.GetLibrariesAsync(server, token).ConfigureAwait(false);
                         if (externalLibraries == null)
                             return (object)new { serverId = server.Id, serverName = server.Name, error = "Flex server is unavailable or the login expired.", libraries = Array.Empty<object>() };
+                        _syncService.EnsureStatusLoaded();
+                        var imported = _syncService.Status.Snapshot()
+                            .Where(s => s.ServerId == server.Id && s.LastSuccessUtc.HasValue)
+                            .OrderByDescending(s => s.LastSuccessUtc).ToList();
                         return (object)new
                         {
                             serverId = server.Id,
@@ -3321,7 +3325,7 @@ namespace Jellyfin.Plugin.Federation.Api
                                 id = lib.Id,
                                 name = lib.Name,
                                 collectionType = lib.MediaType,
-                                itemCount = 0
+                                itemCount = imported.FirstOrDefault(s => s.RemoteLibraryId == lib.Id)?.LastTotal
                             }).ToList()
                         };
                     }
@@ -5946,6 +5950,7 @@ namespace Jellyfin.Plugin.Federation.Api
                     remoteLibraryName = s.RemoteLibraryName,
                     localLibraryName = s.LocalLibraryName,
                     state = s.State,
+                    reused = s.Reused,
                     mode = s.Mode,
                     total = s.Total,
                     toDownload = s.ToDownload,
@@ -6181,28 +6186,44 @@ namespace Jellyfin.Plugin.Federation.Api
         // minute. Failures are never cached; the map is small and self-bounding.
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime FetchedUtc, IReadOnlyList<ExternalItem> Items)> BrowseExternalItemsCache = new(StringComparer.Ordinal);
         internal static readonly TimeSpan BrowseExternalItemsTtl = TimeSpan.FromSeconds(60);
+        private static readonly PlaybackRequestGate BrowseFetches = new();
+
+        // A saved server can be reconnected to a different account under the same id.
+        // Scope both completed snapshots and concurrent fetches to the actual account.
+        private static string BrowseKey(RemoteServer server, string libraryId) => Convert.ToHexString(
+            System.Security.Cryptography.SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                server.Kind, server.Id, server.Url, server.UserId, server.ApiKey, libraryId
+            })));
 
         internal static async Task<IReadOnlyList<ExternalItem>?> GetBrowseExternalItemsAsync(
             IExternalCatalogProvider provider, RemoteServer server, string libraryId, CancellationToken cancellationToken)
         {
-            var key = server.Id + "\n" + libraryId;
-            if (BrowseExternalItemsCache.TryGetValue(key, out var hit) && DateTime.UtcNow - hit.FetchedUtc < BrowseExternalItemsTtl)
+            cancellationToken.ThrowIfCancellationRequested();
+            var key = BrowseKey(server, libraryId);
+            var ttl = FlexPrivacy.IsFlex(server) ? TimeSpan.FromMinutes(10) : BrowseExternalItemsTtl;
+            using (await BrowseFetches.EnterAsync(key, cancellationToken).ConfigureAwait(false))
             {
-                return hit.Items;
-            }
-
-            var items = await provider.GetAllItemsAsync(server, libraryId, cancellationToken).ConfigureAwait(false);
-            if (items != null)
-            {
-                if (BrowseExternalItemsCache.Count >= 32)
+                cancellationToken.ThrowIfCancellationRequested();
+                if (key != BrowseKey(server, libraryId)) return null;
+                if (BrowseExternalItemsCache.TryGetValue(key, out var hit) && DateTime.UtcNow - hit.FetchedUtc < ttl)
                 {
-                    BrowseExternalItemsCache.Clear();
+                    return hit.Items;
                 }
-
-                BrowseExternalItemsCache[key] = (DateTime.UtcNow, items);
+                var items = await provider.GetAllItemsAsync(server, libraryId, cancellationToken).ConfigureAwait(false);
+                if (items == null || key != BrowseKey(server, libraryId)) return null;
+                lock (BrowseExternalItemsCache)
+                {
+                    if (BrowseExternalItemsCache.Count >= 32 && !BrowseExternalItemsCache.ContainsKey(key))
+                    {
+                        var oldest = BrowseExternalItemsCache.ToArray().MinBy(p => p.Value.FetchedUtc);
+                        if (oldest.Key != null) BrowseExternalItemsCache.TryRemove(oldest.Key, out _);
+                    }
+                    BrowseExternalItemsCache[key] = (DateTime.UtcNow, items);
+                }
+                return items;
             }
 
-            return items;
         }
 
         internal static void ClearBrowseExternalItemsCache() => BrowseExternalItemsCache.Clear();
@@ -6572,7 +6593,9 @@ namespace Jellyfin.Plugin.Federation.Api
             }
 
             var remoteImages = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-            if (pending.Count > 0)
+            // Never turn a Flex grid into a per-card metadata + image burst.
+            // A deliberate single-title detail request can still fetch its artwork.
+            if (pending.Count > 0 && !FlexPrivacy.IsFlex(server))
             {
                 if (server.Kind != ServerKind.Jellyfin)
                 {

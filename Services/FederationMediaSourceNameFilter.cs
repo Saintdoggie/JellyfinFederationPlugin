@@ -3,7 +3,9 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Jellyfin.Plugin.Federation.Configuration;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Net;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.MediaInfo;
 using Microsoft.AspNetCore.Mvc;
@@ -22,12 +24,17 @@ namespace Jellyfin.Plugin.Federation.Services
     {
         private readonly ILibraryManager _libraryManager;
         private readonly FederationLibraryManager _federation;
+        private readonly IAuthorizationContext _authorization;
+        private readonly RemoteAccessControlService _accessControl;
 
         /// <summary>Initializes a new instance of the <see cref="FederationMediaSourceNameFilter"/> class.</summary>
-        public FederationMediaSourceNameFilter(ILibraryManager libraryManager, FederationLibraryManager federation)
+        public FederationMediaSourceNameFilter(ILibraryManager libraryManager, FederationLibraryManager federation,
+            IAuthorizationContext authorization, RemoteAccessControlService accessControl)
         {
             _libraryManager = libraryManager;
             _federation = federation;
+            _authorization = authorization;
+            _accessControl = accessControl;
         }
 
         /// <inheritdoc />
@@ -35,9 +42,12 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             try
             {
-                if (context.Result is ObjectResult { Value: { } value })
+                if (context.Result is ObjectResult { Value: { } value }
+                    && value is not string
+                    && (value is BaseItemDto or PlaybackInfoResponse or IEnumerable || value.GetType().GetProperty("Items") != null))
                 {
-                    Visit(value);
+                    var info = await _authorization.GetAuthorizationInfo(context.HttpContext).ConfigureAwait(false);
+                    Visit(value, info?.UserId ?? Guid.Empty);
                 }
             }
             catch (Exception)
@@ -48,12 +58,12 @@ namespace Jellyfin.Plugin.Federation.Services
             await next().ConfigureAwait(false);
         }
 
-        private void Visit(object value)
+        private void Visit(object value, Guid viewer)
         {
             switch (value)
             {
                 case BaseItemDto dto:
-                    if (Rename(dto.Id, dto.MediaSources, addAlternates: true) is { } withAlternates)
+                    if (Rename(dto.Id, dto.MediaSources, viewer, addAlternates: true) is { } withAlternates)
                     {
                         dto.MediaSources = withAlternates.ToArray();
                     }
@@ -65,7 +75,11 @@ namespace Jellyfin.Plugin.Federation.Services
                     {
                         if (Guid.TryParse(source.Id, out var id))
                         {
-                            Rename(id, playback.MediaSources, addAlternates: false);
+                            if (Rename(id, playback.MediaSources, viewer, addAlternates: false) is { } filtered)
+                            {
+                                playback.MediaSources = filtered;
+                            }
+
                             break;
                         }
                     }
@@ -78,7 +92,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     {
                         if (element is BaseItemDto)
                         {
-                            Visit(element);
+                            Visit(element, viewer);
                         }
                     }
 
@@ -92,7 +106,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         {
                             if (element is BaseItemDto)
                             {
-                                Visit(element);
+                                Visit(element, viewer);
                             }
                         }
                     }
@@ -107,7 +121,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// version dropdown from the item's own sources, and the plugin's extra sources otherwise only appear once
         /// playback starts, so the dropdown never showed the other copies.
         /// </summary>
-        private List<MediaSourceInfo>? Rename(Guid itemId, IEnumerable<MediaSourceInfo>? sources, bool addAlternates)
+        private List<MediaSourceInfo>? Rename(Guid itemId, IEnumerable<MediaSourceInfo>? sources, Guid viewer, bool addAlternates)
         {
             var list = sources?.ToList();
             if (list == null || list.Count == 0)
@@ -121,53 +135,67 @@ namespace Jellyfin.Plugin.Federation.Services
                 return null;
             }
 
+            // A previous response may still contain selectors for peers (or even
+            // titles) that no longer exist in the current catalogue.
+            var cleaned = addAlternates && list.Count > 1 && list.RemoveAll(s =>
+                !ReferenceEquals(s, own) && (s is CatalogueCopy { Type: MediaSourceType.Grouping }
+                    || WasCatalogueSelector(s.Id))) > 0 ? list : null;
             var item = _libraryManager.GetItemById(itemId);
             var key = FederationLibraryManager.GetFederationKey(item);
             if (key == null)
             {
-                return addAlternates && item != null ? WithOtherServersCopies(item, own, list) : null;
+                var owned = addAlternates && item != null ? WithOtherServersCopies(item, own, list, viewer) : null;
+                return owned ?? cleaned;
             }
 
             var entry = _federation.Cache.GetEntryByKey(key);
             if (entry == null)
             {
-                return null;
+                return cleaned;
+            }
+
+            if (addAlternates)
+            {
+                RemoveCatalogueCopies(list, entry);
+            }
+
+            var available = AvailableCopies(entry, viewer).ToList();
+            if (available.Count == 0)
+            {
+                return new List<MediaSourceInfo>();
             }
 
             var primary = _federation.GetPlaybackSource(entry);
-            var server = primary == null ? null : _federation.GetServer(primary.ServerId);
-            if (server == null)
+            var server = available.FirstOrDefault(c => ReferenceEquals(c.Source, primary)).Server;
+            if (server != null)
             {
+                own.Name = CopyLabel(own.MediaStreams, own.Bitrate, server.Name);
+            }
+            else if (addAlternates)
+            {
+                // The stored file belongs to a server this viewer cannot use.
+                // Describe the available fallback, never the stored path or tracks.
+                (primary, server) = available[0];
+                var fallback = DescribeCopy(primary, server, entry.Metadata.RunTimeTicks);
+                fallback.Id = own.Id;
+                fallback.Type = MediaSourceType.Default;
+                list[list.IndexOf(own)] = fallback;
+            }
+
+            if (!addAlternates)
+            {
+                // PlaybackInfo already has the provider's live, ranked fallback.
                 return null;
             }
 
-            var all = entry.GetSourcesSnapshot();
-            own.Name = CopyLabel(own.MediaStreams, own.Bitrate, server.Name);
-            if (!addAlternates || all.Length < 2)
-            {
-                return null;
-            }
-
-            var serverCounts = all.GroupBy(x => x.ServerId).ToDictionary(g => g.Key, g => g.Count());
-            foreach (var source in all)
+            foreach (var (source, other) in available)
             {
                 if (ReferenceEquals(source, primary))
                 {
                     continue;
                 }
 
-                var other = _federation.GetServer(source.ServerId);
-                if (other is not { Enabled: true })
-                {
-                    continue;
-                }
-
-                // A copy on a server that is down right now is still listed, so you can see where else the title
-                // lives; it is marked so you know it will not play until that server is back.
-                var offline = FederationItemPersistenceService.AvailabilityOverride?.IsOffline(source.ServerId) == true;
-                var cap = _federation.GetEffectiveWanCapMbps(other);
-                var fits = source.Bitrate is > 0 && (!cap.HasValue || source.Bitrate.Value <= cap.Value * 1_000_000L);
-                var alternate = BuildAlternate(source, other.Name, entry.Metadata.RunTimeTicks, offline, serverCounts[source.ServerId] > 1 || source.ServerId == primary!.ServerId, fits);
+                var alternate = DescribeCopy(source, other, entry.Metadata.RunTimeTicks);
                 if (list.All(existing => existing.Id != alternate.Id))
                 {
                     list.Add(alternate);
@@ -177,13 +205,77 @@ namespace Jellyfin.Plugin.Federation.Services
             return list;
         }
 
+        // Mark only the DTOs we create. Native Jellyfin versions can also be
+        // pathless HTTP groupings with GUID ids, so their shape isn't enough.
+        private sealed class CatalogueCopy : MediaSourceInfo { }
+
+        // Jellyfin can rematerialize a DTO as plain MediaSourceInfo retaining
+        // only its id. Remember ids actually issued by this process, not a
+        // guess based on the shape of native multi-version sources. No URLs,
+        // user identities or access decisions are retained here.
+        private static readonly HashSet<Guid> IssuedSelectors = new();
+        private static readonly Queue<Guid> SelectorOrder = new();
+
+        private static string CatalogueSelector(FederatedSource source)
+        {
+            var value = FederationMediaSourceProvider.BuildSourceId(source);
+            var id = Guid.ParseExact(value, "N");
+            lock (IssuedSelectors)
+            {
+                if (IssuedSelectors.Add(id))
+                {
+                    SelectorOrder.Enqueue(id);
+                    if (SelectorOrder.Count > 131_072) IssuedSelectors.Remove(SelectorOrder.Dequeue());
+                }
+            }
+            return value;
+        }
+
+        private static bool WasCatalogueSelector(string? value)
+        {
+            if (!Guid.TryParse(value, out var id)) return false;
+            lock (IssuedSelectors) return IssuedSelectors.Contains(id);
+        }
+
+        // Also match selectors materialized as plain MediaSourceInfo by id.
+        private static void RemoveCatalogueCopies(List<MediaSourceInfo> list, FederatedCacheEntry entry)
+        {
+            if (list.Count > 1)
+            {
+                var ids = entry.GetSourcesSnapshot().Select(s => FederationMediaSourceProvider.BuildSourceId(s)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                list.RemoveAll(s => ids.Contains(s.Id));
+            }
+        }
+
+        // Match provider eligibility using only local catalogue and availability data.
+        private IEnumerable<(FederatedSource Source, RemoteServer Server)> AvailableCopies(FederatedCacheEntry entry, Guid viewer)
+        {
+            foreach (var source in entry.GetSourcesSnapshot())
+            {
+                var server = _federation.GetServer(source.ServerId);
+                if (server is { Enabled: true } && !LinkCatalog.IsHiddenLinkedSource(server)
+                    && FederationItemPersistenceService.AvailabilityOverride?.IsOffline(source.ServerId) != true
+                    && FederationMediaSourceProvider.AllowedForViewer(_accessControl, _federation.Cache, server, viewer, entry, source))
+                {
+                    yield return (source, server);
+                }
+            }
+        }
+
+        private MediaSourceInfo DescribeCopy(FederatedSource source, RemoteServer server, long? runtime)
+        {
+            var cap = _federation.GetEffectiveWanCapMbps(server);
+            var fits = source.Bitrate is > 0 && (!cap.HasValue || source.Bitrate.Value <= cap.Value * 1_000_000L);
+            return BuildAlternate(source, server.Name, runtime, fitsBandwidth: fits);
+        }
+
         /// <summary>
         /// A title this server owns that other servers also hold: their copies are added to the version list, so
         /// one card stands for the title everywhere and the copy is chosen on its page. The own file stays first
         /// unless a linked server's copy is clearly better (see <see cref="OwnedTitleFriendCopies.IsBetterCopy"/>);
         /// then that copy leads, and with it the player's default. Costs no call to another server.
         /// </summary>
-        private List<MediaSourceInfo>? WithOtherServersCopies(MediaBrowser.Controller.Entities.BaseItem item, MediaSourceInfo own, List<MediaSourceInfo> list)
+        private List<MediaSourceInfo>? WithOtherServersCopies(MediaBrowser.Controller.Entities.BaseItem item, MediaSourceInfo own, List<MediaSourceInfo> list, Guid viewer)
         {
             var config = Plugin.Instance?.Configuration;
             if (!OwnedTitleFriendCopies.Listed(config) || item is not MediaBrowser.Controller.Entities.Video)
@@ -197,30 +289,29 @@ namespace Jellyfin.Plugin.Federation.Services
                 return null;
             }
 
-            var copies = entry.GetSourcesSnapshot()
-                .Select(source => (Source: source, Server: _federation.GetServer(source.ServerId)))
-                .Where(c => c.Server is { Enabled: true, Kind: Configuration.ServerKind.Jellyfin } && !LinkCatalog.IsHiddenLinkedSource(c.Server))
-                .ToList();
+            RemoveCatalogueCopies(list, entry);
+            if (viewer == Guid.Empty)
+            {
+                return list;
+            }
+
+            var copies = AvailableCopies(entry, viewer).Where(c => c.Server.Kind == ServerKind.Jellyfin).ToList();
             if (copies.Count == 0)
             {
-                return null;
+                return list;
             }
 
             var ownCount = list.Count;
-            var serverCounts = copies.GroupBy(c => c.Source.ServerId).ToDictionary(g => g.Key, g => g.Count());
             var leading = new List<MediaSourceInfo>();
             foreach (var (source, server) in copies)
             {
-                var offline = FederationItemPersistenceService.AvailabilityOverride?.IsOffline(source.ServerId) == true;
-                var cap = _federation.GetEffectiveWanCapMbps(server!);
-                var fits = source.Bitrate is > 0 && (!cap.HasValue || source.Bitrate.Value <= cap.Value * 1_000_000L);
-                var alternate = BuildAlternate(source, server!.Name, entry.Metadata.RunTimeTicks, offline, serverCounts[source.ServerId] > 1, fits);
+                var alternate = DescribeCopy(source, server, entry.Metadata.RunTimeTicks);
                 if (list.Any(existing => existing.Id == alternate.Id) || leading.Any(existing => existing.Id == alternate.Id))
                 {
                     continue;
                 }
 
-                if (server.Linked && !offline && OwnedTitleFriendCopies.IsBetterCopy(own.MediaStreams, own.Bitrate, source.MediaStreams, source.Bitrate))
+                if (server.Linked && OwnedTitleFriendCopies.IsBetterCopy(own.MediaStreams, own.Bitrate, source.MediaStreams, source.Bitrate))
                 {
                     leading.Add(alternate);
                 }
@@ -249,9 +340,9 @@ namespace Jellyfin.Plugin.Federation.Services
         /// one the playback path uses, so choosing it in the dropdown plays exactly that server's copy.
         /// </summary>
         internal static MediaSourceInfo BuildAlternate(FederatedSource source, string serverName, long? fallbackRuntime, bool offline = false, bool needsDetail = false, bool fitsBandwidth = true)
-            => new()
+            => new CatalogueCopy
             {
-                Id = FederationMediaSourceProvider.BuildSourceId(source),
+                Id = CatalogueSelector(source),
                 Name = AlternateName(source, serverName, offline, needsDetail),
                 Protocol = MediaBrowser.Model.MediaInfo.MediaProtocol.Http,
                 Type = MediaBrowser.Model.Dto.MediaSourceType.Grouping,

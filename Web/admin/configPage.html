@@ -1166,6 +1166,7 @@
                                 <div class="inputContainer fed-grow">
                                     <label class="inputLabel" for="fedTxtRefreshHours">Sync every (hours)</label>
                                     <input type="number" id="fedTxtRefreshHours" class="emby-input" min="1" max="168" />
+                                    <div class="fieldDescription">Flex reuses successful imports for six hours. Refresh manually to check sooner.</div>
                                 </div>
                             </div>
                             <div class="inputContainer">
@@ -5976,7 +5977,7 @@
                                         libraryId: lib.id,
                                         libraryName: lib.name,
                                         collectionType: lib.collectionType,
-                                        itemCount: lib.itemCount || 0,
+                                        itemCount: lib.itemCount,
                                         mediaType: selectedType || inferMediaType(lib.collectionType) || 'Video',
                                         knownType: !!inferMediaType(lib.collectionType),
                                         selected: selected
@@ -6056,7 +6057,7 @@
                                     meta.push(ft);
                                 }
 
-                                meta.push(lib.itemCount + ' items');
+                                if (lib.itemCount != null) { meta.push(lib.itemCount + ' items'); }
                                 meta.push('→ ' + localDestinationName(lib.mediaType));
                                 html += '<label class="fed-librow">';
                                 html += '<input type="checkbox" class="fed-check fedPickLib" data-idx="' + idx + '"' + (lib.selected ? ' checked' : '') + ' />';
@@ -6689,7 +6690,7 @@
 
                                 (srv.libraries || []).forEach(function (lib) {
                                     var checked = mp.RemoteLibrarySources.some(function (x) { return x.ServerId === srv.serverId && x.RemoteLibraryId === lib.id; });
-                                    html += '<label class="fed-check-label"><input type="checkbox" class="fed-check fedChkLib" data-mi="' + currentIndex + '" data-sid="' + escapeHtml(srv.serverId) + '" data-sname="' + escapeHtml(srv.serverName) + '" data-lid="' + escapeHtml(lib.id) + '" data-lname="' + escapeHtml(lib.name) + '" ' + (checked ? 'checked' : '') + ' /> ' + escapeHtml(lib.name) + ' (' + escapeHtml(lib.collectionType) + ', ' + (lib.itemCount || 0) + ')</label>';
+                                    html += '<label class="fed-check-label"><input type="checkbox" class="fed-check fedChkLib" data-mi="' + currentIndex + '" data-sid="' + escapeHtml(srv.serverId) + '" data-sname="' + escapeHtml(srv.serverName) + '" data-lid="' + escapeHtml(lib.id) + '" data-lname="' + escapeHtml(lib.name) + '" ' + (checked ? 'checked' : '') + ' /> ' + escapeHtml(lib.name) + ' (' + escapeHtml(lib.collectionType) + (lib.itemCount == null ? '' : ', ' + syncCount(lib.itemCount)) + ')</label>';
                                 });
                             });
                             html += '</div><button is="emby-button" type="button" class="raised emby-button" data-fed-action="apply-libs" data-i="' + currentIndex + '" style="margin-top:0.6em;">Apply</button>';
@@ -6853,7 +6854,7 @@
                                 label = 'Adding to Jellyfin…';
                                 break;
                             case 'done':
-                                label = 'Up to date';
+                                label = lib.reused ? 'Using saved catalog' : 'Up to date';
                                 tone = 'ok';
                                 break;
                             case 'failed':
@@ -6868,7 +6869,7 @@
                         var total = lib.total != null ? lib.total : lib.lastTotal;
                         if (total != null) { facts.push(syncCount(total) + ' items'); }
                         var finished = lib.state === 'done' || lib.state === 'saving';
-                        if (lib.state === 'checking' || lib.state === 'waiting') {
+                        if (lib.reused || lib.state === 'checking' || lib.state === 'waiting') {
                             // Counts belong to the run that is about to start.
                         } else if (finished) {
                             // What the run did, not what it planned.

@@ -15,6 +15,11 @@ using MediaBrowser.Model.Dlna;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Abstractions;
+using Microsoft.AspNetCore.Mvc.Filters;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Xunit;
@@ -35,6 +40,9 @@ public sealed class OwnedPlaybackProviderTests : IDisposable
         Client = "Jellyfin Android TV", DeviceId = "tv"
     };
     private readonly FederationMediaSourceProvider _provider;
+    private readonly FederationLibraryManager _manager;
+    private readonly Mock<ILibraryManager> _library = new();
+    private readonly Mock<IAuthorizationContext> _auth = new();
     private readonly ITestOutputHelper _output;
     private DefaultHttpContext _context = new();
 
@@ -44,15 +52,15 @@ public sealed class OwnedPlaybackProviderTests : IDisposable
         _plugin.Configuration.LocalTranscodeRestriction = LocalTranscodeRestriction.BlockAll;
         _plugin.Configuration.LibraryMappings.Add(new LibraryMapping { LocalLibraryName = "Movies", Enabled = true });
         _movie.ProviderIds["Imdb"] = "tt7700001";
-        var manager = new FederationLibraryManager(Mock.Of<ILibraryManager>(), NullLogger<FederationLibraryManager>.Instance,
+        _library.Setup(l => l.GetItemById(_movie.Id)).Returns(_movie);
+        _manager = new FederationLibraryManager(_library.Object, NullLogger<FederationLibraryManager>.Instance,
             _clients.Object, _cache, new WanBandwidthMonitor(NullLogger<WanBandwidthMonitor>.Instance, _clients.Object),
             Mock.Of<IMediaStreamRepository>());
         var accessor = new Mock<IHttpContextAccessor>();
         accessor.SetupGet(a => a.HttpContext).Returns(() => _context);
-        var auth = new Mock<IAuthorizationContext>();
-        auth.Setup(a => a.GetAuthorizationInfo(It.IsAny<HttpContext>())).ReturnsAsync(_viewer);
-        _provider = new FederationMediaSourceProvider(NullLogger<FederationMediaSourceProvider>.Instance, manager,
-            accessor.Object, auth.Object, new RemoteAccessControlService(NullLogger<RemoteAccessControlService>.Instance))
+        _auth.Setup(a => a.GetAuthorizationInfo(It.IsAny<HttpContext>())).ReturnsAsync(_viewer);
+        _provider = new FederationMediaSourceProvider(NullLogger<FederationMediaSourceProvider>.Instance, _manager,
+            accessor.Object, _auth.Object, new RemoteAccessControlService(NullLogger<RemoteAccessControlService>.Instance, _cache))
         {
             OwnStreams = _ => [new MediaStream { Type = MediaStreamType.Video, Codec = "hevc", Height = 1080 },
                 new MediaStream { Type = MediaStreamType.Audio, Codec = "aac", Channels = 2 }]
@@ -61,6 +69,7 @@ public sealed class OwnedPlaybackProviderTests : IDisposable
 
     public void Dispose()
     {
+        ViewerCopyBinding.Shared.Forget(_viewer.UserId, _viewer.DeviceId, _movie.Id);
         OwnedTitleFriendCopies.Shared.Forget(_viewer.UserId, _viewer.DeviceId, _movie.Id);
         _plugin.Dispose();
     }
@@ -139,6 +148,280 @@ public sealed class OwnedPlaybackProviderTests : IDisposable
         Assert.Contains("mediaSourceId=main", picked.Path);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task FederatedVersionPick_ResolvesCatalogueAndExactIds(bool managerLookup, bool exact)
+    {
+        if (!managerLookup) AddPeer("primary", new Peer(0));
+        var remote = AddPeer("versions", new Peer(0, multiple: true));
+        _movie.ProviderIds["FederationKey"] = _cache.GetEntriesForMapping("Movies").Single().Key;
+        var id = exact ? FederationMediaSourceProvider.BuildSourceId(remote, "alternate")
+            : FederationMediaSourceNameFilter.BuildAlternate(remote, "versions", null).Id;
+        var inner = new Mock<IMediaSourceManager>();
+        inner.Setup(m => m.GetPlaybackMediaSources(_movie, null!, false, false, It.IsAny<CancellationToken>()))
+            .Returns(async () => (await _provider.GetMediaSources(_movie, CancellationToken.None)).ToList());
+        var manager = new FederationMediaSourceManager(inner.Object, Mock.Of<IHttpContextAccessor>(c => c.HttpContext == _context));
+        MediaSourceInfo? chosen;
+        if (managerLookup)
+        {
+            _plugin.Configuration.LocalTranscodeRestriction = LocalTranscodeRestriction.AlwaysAllow;
+            chosen = await manager.GetMediaSource(_movie, id, null!, false, CancellationToken.None);
+        }
+        else
+        {
+            SetProfile();
+            _context.Request.QueryString = new QueryString($"?MediaSourceId={id}");
+            chosen = (await _provider.GetMediaSources(_movie, CancellationToken.None)).SingleOrDefault(s => s.Id == id);
+        }
+        Assert.NotNull(chosen);
+        Assert.Equal(id, chosen.Id);
+        Assert.Contains("versions.example", chosen.Path);
+        Assert.Contains(exact ? "mediaSourceId=alternate" : "mediaSourceId=main", chosen.Path);
+    }
+
+    private async Task<MediaSourceInfo[]> VersionList(params MediaSourceInfo[] extras)
+    {
+        using var services = new ServiceCollection().AddSingleton(_auth.Object).AddSingleton(_library.Object)
+            .AddSingleton(_manager).AddSingleton(new RemoteAccessControlService(NullLogger<RemoteAccessControlService>.Instance, _cache))
+            .AddTransient<FederationMediaSourceNameFilter>().BuildServiceProvider();
+        _context.RequestServices = services;
+        var dto = new BaseItemDto { Id = _movie.Id, MediaSources = [new MediaSourceInfo { Id = _movie.Id.ToString("N"), Name = "Original" }, .. extras] };
+        var action = new ActionContext(_context, new RouteData(), new ActionDescriptor());
+        var result = new ObjectResult(new[] { dto });
+        var executing = new ResultExecutingContext(action, [], result, this);
+        await services.GetRequiredService<FederationMediaSourceNameFilter>().OnResultExecutionAsync(executing,
+            () => Task.FromResult(new ResultExecutedContext(action, [], result, this)));
+        return dto.MediaSources!.ToArray();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task VersionList_OnlyShowsAvailableCopiesForThisViewer(bool federated)
+    {
+        var peer = new Peer(0);
+        AddPeer("primary", peer);
+        AddPeer("blocked", peer, linked: true);
+        AddPeer("hidden", peer, linked: true);
+        AddPeer("offline", peer);
+        var visible = AddPeer("available", peer);
+        if (federated) _movie.ProviderIds["FederationKey"] = _cache.GetEntriesForMapping("Movies").Single().Key;
+        _manager.GetServer("blocked")!.FriendUserAccessRules.Add(new RemoteUserAccessRule
+        {
+            RemoteUserId = _viewer.UserId.ToString("N"), Mode = RemoteUserAccessMode.Blocked
+        });
+        _manager.GetServer("hidden")!.LinkCatalog = LinkCatalogDirection.OnlyMineGoes;
+        var persistence = new FederationItemPersistenceService(_library.Object, NullLogger<FederationItemPersistenceService>.Instance,
+            _manager, Mock.Of<IItemPersistenceService>());
+        using var availability = new FederationAvailabilityService(NullLogger<FederationAvailabilityService>.Instance, _clients.Object,
+            new ExternalCatalogRegistry([]), persistence);
+        availability.RecordResult(_manager.GetServer("offline")!, false, "offline");
+        availability.RecordResult(_manager.GetServer("offline")!, false, "offline");
+        FederationItemPersistenceService.AvailabilityOverride = availability;
+        try
+        {
+            var listed = await VersionList();
+            Assert.Contains(listed, s => s.Id == FederationMediaSourceProvider.BuildSourceId(visible));
+            Assert.Equal(federated ? 2 : 3, listed.Length);
+            Assert.DoesNotContain(listed, s => s.Name.Contains("BLOCKED") || s.Name.Contains("HIDDEN") || s.Name.Contains("OFFLINE"));
+            _viewer.User!.Id = Guid.NewGuid();
+            Assert.Contains(await VersionList(), s => s.Name.Contains("BLOCKED"));
+            Assert.Equal(0, peer.Calls);
+        }
+        finally { FederationItemPersistenceService.AvailabilityOverride = null; }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeniedPrimary_NeverDescribesOrPlaysTheDeniedFile(bool hasFallback)
+    {
+        var blocked = new Peer(0);
+        AddPeer("blocked", blocked);
+        _manager.GetServer("blocked")!.FriendUserAccessRules.Add(new RemoteUserAccessRule
+        {
+            RemoteUserId = _viewer.UserId.ToString("N"), Mode = RemoteUserAccessMode.Blocked
+        });
+        if (hasFallback) AddPeer("allowed", new Peer(0));
+        _movie.ProviderIds["FederationKey"] = _cache.GetEntriesForMapping("Movies").Single().Key;
+        var listed = await VersionList();
+        SetProfile();
+        var playable = await _provider.GetMediaSources(_movie, CancellationToken.None);
+        Assert.Equal(0, blocked.Calls);
+        if (hasFallback)
+        {
+            var auto = Assert.Single(playable);
+            Assert.Equal(_movie.Id.ToString("N"), auto.Id);
+            Assert.Contains("allowed.example", auto.Path);
+            Assert.Equal(auto.Id, Assert.Single(listed).Id);
+            Assert.Contains("ALLOWED", listed[0].Name);
+        }
+        else
+        {
+            Assert.Empty(playable);
+            Assert.Empty(listed);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OwnedCatalogueSelector_ResolvesOnlyNamedPeerEvenBeforeAnOffer(bool profile)
+    {
+        var unused = new Peer(0);
+        AddPeer("unused", unused, linked: true);
+        var remote = AddPeer("versions", new Peer(0, multiple: true));
+        var id = (await VersionList()).Single(s => s.Name.Contains("VERSIONS")).Id;
+        if (profile) SetProfile("h264,hevc");
+        _context.Request.RouteValues["mediaSourceId"] = id;
+        var selected = Assert.Single(await _provider.GetMediaSources(_movie, CancellationToken.None));
+        Assert.Equal(id, selected.Id);
+        Assert.Contains("versions.example", selected.Path);
+        Assert.Contains("mediaSourceId=main", selected.Path);
+        Assert.Equal(0, unused.Calls);
+
+        _context = new DefaultHttpContext();
+        _context.Request.QueryString = new QueryString($"?MediaSourceId={id}");
+        Assert.Contains("mediaSourceId=main", Assert.Single(await _provider.GetMediaSources(_movie, CancellationToken.None)).Path);
+        _manager.GetServer(remote.ServerId)!.FriendUserAccessRules.Add(new RemoteUserAccessRule
+        {
+            RemoteUserId = _viewer.UserId.ToString("N"), Mode = RemoteUserAccessMode.Blocked
+        });
+        Assert.Empty(await _provider.GetMediaSources(_movie, CancellationToken.None));
+        Assert.Equal(0, unused.Calls);
+    }
+
+    [Fact]
+    public async Task ManagerLookup_OtherLocalVersionDoesNotRefreshRemoteOffers()
+    {
+        var peer = new Peer(0);
+        var remote = AddPeer("unused", peer);
+        OwnedTitleFriendCopies.Shared.Remember(_viewer.UserId, _viewer.DeviceId, _movie.Id, [FederationMediaSourceProvider.BuildSourceId(remote)]);
+        var localId = Guid.NewGuid().ToString("N");
+        var inner = new Mock<IMediaSourceManager>();
+        inner.Setup(m => m.GetMediaSource(_movie, localId, null!, false, It.IsAny<CancellationToken>()))
+            .Returns(async () => (await _provider.GetMediaSources(_movie, CancellationToken.None)).SingleOrDefault(s => s.Id == localId));
+        await new FederationMediaSourceManager(inner.Object).GetMediaSource(_movie, localId, null!, false, CancellationToken.None);
+        Assert.Equal(0, peer.Calls);
+    }
+
+    [Fact]
+    public async Task OwnedUntaggedCataloguePick_ResolvesWithoutProbingOnLocalPlayback()
+    {
+        var peer = new Peer(0, multiple: true);
+        var remote = AddPeer("versions", peer);
+        _movie.ProviderIds.Clear();
+        _movie.ProductionYear = 2000;
+        _movie.RunTimeTicks = TimeSpan.FromMinutes(95).Ticks;
+        _cache.LocalMovies.Add(_movie);
+        _cache.UpsertRaw("Movies", remote.ServerId, Guid.NewGuid(), new BaseItemDto
+        {
+            Name = _movie.Name, ProductionYear = _movie.ProductionYear, RunTimeTicks = _movie.RunTimeTicks
+        }, 0, "Movie");
+        var id = (await VersionList()).Single(s => s.Name.Contains("VERSIONS")).Id;
+        SetProfile();
+        Assert.Empty(await _provider.GetMediaSources(_movie, CancellationToken.None));
+        Assert.Equal(0, peer.Calls);
+        _context.Items[OwnedTitleFriendCopies.PickKey] = id;
+        Assert.Contains(await _provider.GetMediaSources(_movie, CancellationToken.None),
+            s => s.Id == id && s.Path.Contains("mediaSourceId=main"));
+        _context = new DefaultHttpContext();
+        _context.Request.QueryString = new QueryString($"?MediaSourceId={id}");
+        Assert.Equal(id, Assert.Single(await _provider.GetMediaSources(_movie, CancellationToken.None)).Id);
+    }
+
+    [Fact]
+    public async Task UnresolvedViewer_OnlyGetsUnrestrictedFederatedSources()
+    {
+        var restricted = new Peer(0);
+        AddPeer("restricted", restricted);
+        _manager.GetServer("restricted")!.FriendUserAccessRules.Add(new RemoteUserAccessRule
+        {
+            RemoteUserId = _viewer.UserId.ToString("N"), Mode = RemoteUserAccessMode.Blocked
+        });
+        AddPeer("available", new Peer(0));
+        _movie.ProviderIds["FederationKey"] = _cache.GetEntriesForMapping("Movies").Single().Key;
+        _auth.Setup(a => a.GetAuthorizationInfo(It.IsAny<HttpContext>())).ReturnsAsync(new AuthorizationInfo());
+        Assert.Contains("AVAILABLE", Assert.Single(await VersionList()).Name);
+        var playable = await _provider.GetMediaSources(_movie, CancellationToken.None);
+        Assert.Equal(0, restricted.Calls);
+        Assert.Contains("available.example", Assert.Single(playable).Path);
+    }
+
+    [Fact]
+    public async Task FederatedAuto_StaysOnPlayableEncodingAfterExplicitMainPick()
+    {
+        var remote = AddPeer("versions", new Peer(0, multiple: true, hevcMain: true));
+        _movie.ProviderIds["FederationKey"] = _cache.GetEntriesForMapping("Movies").Single().Key;
+        var itemId = _movie.Id.ToString("N");
+        var baseId = FederationMediaSourceProvider.BuildSourceId(remote);
+        SetProfile();
+        var initial = await _provider.GetMediaSources(_movie, CancellationToken.None);
+        Assert.Contains("mediaSourceId=alternate", initial.Single(s => s.Id == itemId).Path);
+        _context.Request.QueryString = new QueryString($"?MediaSourceId={baseId}");
+        var named = await _provider.GetMediaSources(_movie, CancellationToken.None);
+        Assert.Contains("mediaSourceId=main", named.Single(s => s.Id == baseId).Path);
+        _context = new DefaultHttpContext();
+        var followUp = await _provider.GetMediaSources(_movie, CancellationToken.None);
+        Assert.Contains("mediaSourceId=alternate", followUp.Single(s => s.Id == itemId).Path);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task VersionList_DropsPreviouslyListedPeerAfterRevocation(bool federated)
+    {
+        if (federated) AddPeer("primary", new Peer(0));
+        var remote = AddPeer("revoked", new Peer(0));
+        if (federated) _movie.ProviderIds["FederationKey"] = _cache.GetEntriesForMapping("Movies").Single().Key;
+        var previous = (await VersionList()).Single(s => s.Id == FederationMediaSourceProvider.BuildSourceId(remote));
+        _manager.GetServer("revoked")!.FriendUserAccessRules.Add(new RemoteUserAccessRule
+        {
+            RemoteUserId = _viewer.UserId.ToString("N"), Mode = RemoteUserAccessMode.Blocked
+        });
+        var otherLocal = new MediaSourceInfo { Id = Guid.NewGuid().ToString("N") };
+        // An already materialized copy may only retain the original selector id.
+        var materialized = new MediaSourceInfo { Id = previous.Id };
+        var refreshed = await VersionList(previous, otherLocal, materialized);
+        Assert.DoesNotContain(previous.Id, refreshed.Select(s => s.Id));
+        Assert.Contains(otherLocal, refreshed);
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public async Task VersionList_DropsSelectorAbsentFromSnapshotButKeepsNativeVersions(bool federated, bool hasEntry)
+    {
+        if (hasEntry) AddPeer("primary", new Peer(0));
+        if (federated) _movie.ProviderIds["FederationKey"] = hasEntry ? _cache.GetEntriesForMapping("Movies").Single().Key : "removed";
+        var removed = new FederatedSource { ServerId = "removed", RemoteItemId = Guid.NewGuid() };
+        var stale = FederationMediaSourceNameFilter.BuildAlternate(removed, "Removed", null);
+        var native = new MediaSourceInfo { Id = Guid.NewGuid().ToString("N"), Name = "Director's cut", Type = MediaSourceType.Grouping };
+
+        var nativeHttp = new MediaSourceInfo
+        {
+            Id = Guid.NewGuid().ToString("N"), Type = MediaSourceType.Grouping,
+            Protocol = MediaBrowser.Model.MediaInfo.MediaProtocol.Http,
+            SupportsDirectPlay = false, SupportsTranscoding = true, SupportsProbing = true
+        };
+        // A DTO round trip loses the CLR subclass, and the originating peer
+        // may already be absent from the current cache snapshot.
+        var materialized = new MediaSourceInfo { Id = stale.Id };
+        var refreshed = await VersionList(stale, native, nativeHttp, materialized);
+
+        Assert.DoesNotContain(stale.Id, refreshed.Select(s => s.Id));
+        Assert.Contains(nativeHttp, refreshed);
+        Assert.Equal(_movie.Id.ToString("N"), refreshed[0].Id);
+        Assert.Same(native, refreshed[1]);
+        Assert.Equal("Director's cut", native.Name);
+        if (!federated) Assert.Equal("Original", refreshed[0].Name);
+    }
+
     [Fact]
     public async Task AutomaticFallback_WaitsForPlayableVersionAndSeeksByItsExactId()
     {
@@ -185,13 +468,13 @@ public sealed class OwnedPlaybackProviderTests : IDisposable
         var entry = _cache.UpsertByProviderId("Movies", "imdb", "tt7700001", new BaseItemDto
         {
             Id = remoteId, Name = "Owned", MediaStreams = [new MediaStream { Type = MediaStreamType.Video, Height = 2160 }]
-        }, server.Id, remoteId, 0, "Movie");
+        }, server.Id, remoteId, _plugin.Configuration.RemoteServers.Count, "Movie");
         _clients.Setup(f => f.GetClient(server.Id)).Returns(new RemoteServerClient(server, NullLogger.Instance,
             new HttpClient(peer) { BaseAddress = new Uri(server.Url) }));
         return entry.GetSourcesSnapshot().Single(s => s.ServerId == server.Id);
     }
 
-    private sealed class Peer(int delayMs, bool multiple = false) : HttpMessageHandler
+    private sealed class Peer(int delayMs, bool multiple = false, bool hevcMain = false) : HttpMessageHandler
     {
         public int Calls;
         public int Cancellations;
@@ -209,7 +492,8 @@ public sealed class OwnedPlaybackProviderTests : IDisposable
                 throw;
             }
             const string Main = """{"Id":"main","Container":"mp4","MediaStreams":[{"Type":"Video","Codec":"h264"},{"Type":"Audio","Codec":"aac","Channels":2}]}""";
-            var versions = multiple ? Main + "," + Main.Replace("main", "alternate", StringComparison.Ordinal) : Main;
+            var versions = hevcMain ? Main.Replace("h264", "hevc", StringComparison.Ordinal) : Main;
+            if (multiple) versions += "," + Main.Replace("main", "alternate", StringComparison.Ordinal);
             var body = request.Method == HttpMethod.Post ? """{"Token":"test"}""" : "{\"MediaSources\":[" + versions + "]}";
             return new HttpResponseMessage { Content = new StringContent(body) };
         }

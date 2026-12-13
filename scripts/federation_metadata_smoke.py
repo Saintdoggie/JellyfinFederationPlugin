@@ -268,7 +268,14 @@ def smoke(companion_files=False):
         cache_candidates = list(config.rglob('federation-cache.json'))
         check(cache_candidates, 'Catalog cache missing')
         before_cache = json.loads(cache_candidates[0].read_text())
-        run(['podman', 'stop', '-t', '2', plex_name])
+        # A forced kill leaves the standalone entry point's PID 1 file behind;
+        # on restart it mistakes its own new PID for an already-running server.
+        run(['podman', 'stop', '-t', '30', plex_name])
+        check(run(['podman', 'inspect', '--format', '{{.State.Running}}', plex_name]) == 'false', 'Plex fixture did not stop')
+        if not companion_files:
+            for pid_file in plex_config.rglob('plexmediaserver.pid'):
+                if pid_file.is_file() and pid_file.resolve().is_relative_to(plex_config.resolve()):
+                    pid_file.unlink()
         for _ in range(2):
             request(jf, '/Plugins/Federation/Availability/Rescan', admin, {})
         check(not movies() and not movies(viewer_headers), 'Offline media still visible')

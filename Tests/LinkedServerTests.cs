@@ -72,12 +72,22 @@ public sealed class LinkedServerServiceTests
 
         public Func<string, string?, (HttpStatusCode, string)> Answer { get; set; } = (_, _) => (HttpStatusCode.OK, "{\"ok\":true}");
 
+        private Task _beforeReply = Task.CompletedTask;
+
+        public TaskCompletionSource HoldReply()
+        {
+            var reply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _beforeReply = reply.Task;
+            return reply;
+        }
+
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var body = request.Content == null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
             request.Headers.TryGetValues(RemoteServerClient.OwnerKeyHeader, out var keys);
             Calls.Add((request.Method, request.RequestUri!.AbsolutePath, body, keys?.FirstOrDefault()));
             var (status, text) = Answer(request.RequestUri!.AbsolutePath, body);
+            await _beforeReply.WaitAsync(cancellationToken);
             return new HttpResponseMessage(status) { Content = new StringContent(text, Encoding.UTF8, "application/json") };
         }
     }
@@ -93,6 +103,16 @@ public sealed class LinkedServerServiceTests
         IssuedApiKey = FederationTokenAuth.GenerateToken(),
         FederationId = Guid.NewGuid().ToString()
     };
+
+    private static RemoteServer LinkedPeer(PluginConfiguration config)
+    {
+        var linked = Friend("Linked");
+        linked.Linked = true;
+        linked.LinkKey = FederationTokenAuth.GenerateToken();
+        linked.IssuedLinkKey = FederationTokenAuth.GenerateToken();
+        config.RemoteServers.Add(linked);
+        return linked;
+    }
 
     private static (LinkedServerService Service, Handler Handler) NewService()
     {
@@ -279,6 +299,170 @@ public sealed class LinkedServerServiceTests
         Assert.Equal(1, await service.ApplyAsync(linked, Array.Empty<LinkedFriend>(), CancellationToken.None));
         Assert.DoesNotContain(config.RemoteServers, s => s.IsThroughLink);
         Assert.DoesNotContain(mapping.RemoteLibrarySources, s => s.ServerId == row.Id);
+    }
+
+    [Fact]
+    public async Task RefreshStatus_ReplyAfterUnlinkCannotRestorePeerState()
+    {
+        using var plugin = new RealPluginInstance();
+        var linked = LinkedPeer(plugin.Configuration);
+        var (service, handler) = NewService();
+        var reply = handler.HoldReply();
+        handler.Answer = (_, _) => (HttpStatusCode.OK, "{\"direction\":2}");
+        var refresh = service.RefreshStatusAsync(linked, CancellationToken.None);
+        Assert.Single(handler.Calls);
+        await service.PeerRemovedAsync(linked, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        reply.SetResult();
+
+        Assert.Null(await refresh);
+        Assert.Null(linked.LinkCatalogPeer);
+        Assert.False(service.PeerStatus.ContainsKey(linked.Id));
+    }
+
+    [Fact]
+    public async Task Import_ReplyAfterPeerUnlinkCannotRestoreFriendsOrLibraries()
+    {
+        using var plugin = new RealPluginInstance();
+        var config = plugin.Configuration;
+        var linked = LinkedPeer(config);
+        var (service, handler) = NewService();
+        handler.Answer = (_, _) => (HttpStatusCode.OK, """
+            [{"federationId":"fed-c","url":"https://c.example.com","key":"friend-key","libraries":[{"id":"m1","mediaType":"Movie"}]}]
+            """);
+        Assert.Equal(1, await service.ImportFromAsync(linked, CancellationToken.None));
+        var mapping = Assert.Single(config.LibraryMappings);
+        Assert.Single(mapping.RemoteLibrarySources);
+
+        var reply = handler.HoldReply();
+        var refresh = service.ImportFromAsync(linked, CancellationToken.None);
+        Assert.Equal(2, handler.Calls.Count);
+        await service.PeerRemovedAsync(linked, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        reply.SetResult();
+
+        Assert.Equal(-1, await refresh);
+        Assert.Same(linked, Assert.Single(config.RemoteServers));
+        Assert.Empty(mapping.RemoteLibrarySources);
+        Assert.Empty(mapping.RemoteServerIds);
+    }
+
+    [Fact]
+    public async Task Import_RechecksLiveLinkAfterWaitingToApply()
+    {
+        using var plugin = new RealPluginInstance();
+        var config = plugin.Configuration;
+        var linked = LinkedPeer(config);
+        var (service, handler) = NewService();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.AfterImport = (_, _) => release.Task;
+        var first = service.ApplyAsync(linked, new[]
+        {
+            new LinkedFriend { FederationId = "fed-c", Url = "https://c.example.com", Key = "friend-key" }
+        }, CancellationToken.None);
+        var row = Assert.Single(config.RemoteServers, s => s.IsThroughLink);
+
+        // The empty reply has arrived but is queued behind the first apply.
+        handler.Answer = (_, _) => (HttpStatusCode.OK, "[]");
+        var queued = service.ImportFromAsync(linked, CancellationToken.None);
+        Assert.Single(handler.Calls);
+        Assert.False(queued.IsCompleted);
+        linked.Enabled = false;
+        release.SetResult();
+
+        Assert.Equal(1, await first);
+        Assert.Equal(-1, await queued);
+        Assert.Contains(row, config.RemoteServers);
+    }
+
+    [Fact]
+    public async Task Import_ReplyFromPreviousLinkCannotPruneNewLinksFriends()
+    {
+        using var plugin = new RealPluginInstance();
+        var linked = LinkedPeer(plugin.Configuration);
+        var (service, handler) = NewService();
+        var reply = handler.HoldReply();
+        handler.Answer = (_, _) => (HttpStatusCode.OK, "[]");
+        var refresh = service.ImportFromAsync(linked, CancellationToken.None);
+        Assert.Single(handler.Calls);
+        await service.PeerRemovedAsync(linked, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+
+        // A new handshake reuses this same mutable row, but not the link keys.
+        linked.Linked = true;
+        linked.LinkKey = FederationTokenAuth.GenerateToken();
+        linked.IssuedLinkKey = FederationTokenAuth.GenerateToken();
+        var current = Friend("Current", "https://current.example.com");
+        current.ViaLinkedServerId = linked.Id;
+        plugin.Configuration.RemoteServers.Add(current);
+        reply.SetResult();
+
+        Assert.Equal(-1, await refresh);
+        Assert.Contains(current, plugin.Configuration.RemoteServers);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Unlink_CancellationAfterRemoveRevokesOnlyTheOriginalLink(bool relinked)
+    {
+        using var plugin = new RealPluginInstance();
+        using var request = new CancellationTokenSource();
+        var config = plugin.Configuration;
+        var linked = LinkedPeer(config);
+        var (service, handler) = NewService();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.AfterImport = (_, _) => release.Task;
+        var importing = service.ApplyAsync(linked, new[]
+        {
+            new LinkedFriend { FederationId = "fed-c", Url = "https://c.example.com", Key = "friend-key" }
+        }, CancellationToken.None);
+        var row = Assert.Single(config.RemoteServers, s => s.IsThroughLink);
+
+        // The peer replies synchronously, but applying the removal must wait for import.
+        var unlink = service.UnlinkAsync(linked.Id, request.Token);
+        Assert.EndsWith("/Peer/Linked/Remove", Assert.Single(handler.Calls).Path);
+        Assert.False(unlink.IsCompleted);
+        request.Cancel();
+        if (relinked)
+        {
+            linked.LinkKey = FederationTokenAuth.GenerateToken();
+            linked.IssuedLinkKey = FederationTokenAuth.GenerateToken();
+        }
+
+        var key = linked.LinkKey;
+        var issued = linked.IssuedLinkKey;
+        release.SetResult();
+        await importing;
+        var result = await unlink.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(!relinked, result.Ok);
+        Assert.Equal(relinked, linked.Linked);
+        Assert.Equal(relinked ? key : string.Empty, linked.LinkKey);
+        Assert.Equal(relinked ? issued : string.Empty, linked.IssuedLinkKey);
+        Assert.Equal(relinked, config.RemoteServers.Contains(row));
+        Assert.Contains(linked, config.RemoteServers);
+    }
+
+    [Fact]
+    public async Task Unlink_RevokesTheLiveLinkWhenConfigReplacedTheRowDuringRemove()
+    {
+        using var plugin = new RealPluginInstance();
+        var linked = LinkedPeer(plugin.Configuration);
+        var (service, handler) = NewService();
+        var reply = handler.HoldReply();
+        var unlink = service.UnlinkAsync(linked.Id, CancellationToken.None);
+        Assert.Single(handler.Calls);
+
+        var current = Friend("Updated");
+        current.Id = linked.Id;
+        current.FederationId = linked.FederationId;
+        current.Linked = true;
+        current.LinkKey = linked.LinkKey;
+        current.IssuedLinkKey = linked.IssuedLinkKey;
+        plugin.Configuration.RemoteServers[0] = current;
+        reply.SetResult();
+
+        Assert.True((await unlink).Ok);
+        Assert.False(current.Linked);
+        Assert.Empty(current.LinkKey);
+        Assert.Empty(current.IssuedLinkKey);
     }
 
     [Fact]

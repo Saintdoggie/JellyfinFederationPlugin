@@ -520,7 +520,8 @@ namespace Jellyfin.Plugin.Federation.Services
         }
 
         /// <summary>Peer: the linked server unlinked; forget the link and the friends used through it.</summary>
-        internal Task PeerRemovedAsync(RemoteServer caller, CancellationToken cancellationToken) => UnlinkLocallyAsync(caller, cancellationToken);
+        internal Task PeerRemovedAsync(RemoteServer caller, CancellationToken cancellationToken)
+            => RemoveThroughAsync(new LinkSnapshot(caller), unlink: true, cancellationToken);
 
         /// <summary>Admin: unlinks <paramref name="friendId"/> on both servers (the other side best effort).</summary>
         internal async Task<(bool Ok, string Message)> UnlinkAsync(string friendId, CancellationToken cancellationToken)
@@ -531,8 +532,16 @@ namespace Jellyfin.Plugin.Federation.Services
                 return (false, "This server is not linked.");
             }
 
-            await _clientFactory.GetClient(friend).SendLinkAsync<LinkAnswer>(HttpMethod.Post, "Remove", new { }, friend.LinkKey, cancellationToken).ConfigureAwait(false);
-            var removed = await UnlinkLocallyAsync(friend, cancellationToken).ConfigureAwait(false);
+            var link = new LinkSnapshot(friend);
+            await _clientFactory.GetClient(friend).SendLinkAsync<LinkAnswer>(HttpMethod.Post, "Remove", new { }, link.Key, cancellationToken).ConfigureAwait(false);
+            // The peer may already have revoked the link. Finish locally even if
+            // the request ends while we wait for an import to release the lock.
+            var removed = await RemoveThroughAsync(link, unlink: true, CancellationToken.None).ConfigureAwait(false);
+            if (removed < 0)
+            {
+                return (false, "The link changed while unlinking. Refresh and try again.");
+            }
+
             return (true, $"Unlinked from {friend.Name}. {removed} friend(s) used through it were removed here; the friendship with {friend.Name} itself stays.");
         }
 
@@ -545,7 +554,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             if (server.Linked)
             {
-                await RemoveThroughAsync(server.Id, cancellationToken).ConfigureAwait(false);
+                await RemoveThroughAsync(new LinkSnapshot(server), unlink: false, cancellationToken).ConfigureAwait(false);
             }
             else if (!server.IsThroughLink)
             {
@@ -608,47 +617,30 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         internal async Task<LinkPeerStatus?> RefreshStatusAsync(RemoteServer linked, CancellationToken cancellationToken)
         {
-            if (!linked.Linked || !linked.Enabled)
+            var link = new LinkSnapshot(linked);
+            if (!linked.Linked || CannotLink(linked) != null || string.IsNullOrEmpty(link.Key))
             {
                 return null;
             }
 
-            var (status, body) = await _clientFactory.GetClient(linked).SendLinkAsync<LinkPeerStatus>(HttpMethod.Get, "Status", null, linked.LinkKey, cancellationToken).ConfigureAwait(false);
-            var ok = status is >= 200 and < 300 && body != null;
-            PeerStatus[linked.Id] = (UtcNow(), ok ? body : null, status);
-            if (ok)
-            {
-                await NotePeerDirectionAsync(linked, body!.Direction).ConfigureAwait(false);
-            }
-
-            return ok ? body : null;
-        }
-
-        /// <summary>
-        /// Fetches <paramref name="linked"/>'s friends and makes this server's
-        /// friends-through-the-link match them: added, updated (renamed, new key),
-        /// or removed. Their libraries go into this server's libraries of the
-        /// same type. Returns how many rows changed, or -1 when the linked server
-        /// did not answer (nothing is removed then).
-        /// </summary>
-        internal async Task<int> ImportFromAsync(RemoteServer linked, CancellationToken cancellationToken)
-        {
-            if (!linked.Linked || !linked.Enabled)
-            {
-                return -1;
-            }
-
-            var (status, friends) = await _clientFactory.GetClient(linked).SendLinkAsync<List<LinkedFriend>>(HttpMethod.Get, "Friends", null, linked.LinkKey, cancellationToken).ConfigureAwait(false);
-            if (status is < 200 or >= 300 || friends == null)
-            {
-                _logger.LogInformation("[Federation] Linked server {Name} did not list its friends (HTTP {Status}); keeping what is here", linked.Name, status);
-                return -1;
-            }
-
+            var (status, body) = await _clientFactory.GetClient(linked).SendLinkAsync<LinkPeerStatus>(HttpMethod.Get, "Status", null, link.Key, cancellationToken).ConfigureAwait(false);
             await _importLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                return await ApplyAsync(linked, friends, cancellationToken).ConfigureAwait(false);
+                var current = link.Resolve(Config);
+                if (current == null || CannotLink(current) != null)
+                {
+                    return null;
+                }
+
+                var ok = status is >= 200 and < 300 && body != null;
+                PeerStatus[current.Id] = (UtcNow(), ok ? body : null, status);
+                if (ok)
+                {
+                    await NotePeerDirectionAsync(current, body!.Direction).ConfigureAwait(false);
+                }
+
+                return ok ? body : null;
             }
             finally
             {
@@ -656,11 +648,74 @@ namespace Jellyfin.Plugin.Federation.Services
             }
         }
 
-        /// <summary>The reconciliation step of <see cref="ImportFromAsync"/>, on an already fetched list.</summary>
-        internal async Task<int> ApplyAsync(RemoteServer linked, IReadOnlyList<LinkedFriend> friends, CancellationToken cancellationToken)
+        /// <summary>
+        /// Fetches <paramref name="linked"/>'s friends and makes this server's
+        /// friends-through-the-link match them: added, updated (renamed, new key),
+        /// or removed. Their libraries go into this server's libraries of the
+        /// same type. Returns how many rows changed, or -1 for an unavailable
+        /// or stale response (nothing is removed then).
+        /// </summary>
+        internal async Task<int> ImportFromAsync(RemoteServer linked, CancellationToken cancellationToken)
         {
-            var config = Config;
-            config.RemoteServers ??= new List<RemoteServer>();
+            var link = new LinkSnapshot(linked);
+            if (!linked.Linked || CannotLink(linked) != null || string.IsNullOrEmpty(link.Key))
+            {
+                return -1;
+            }
+
+            var (status, friends) = await _clientFactory.GetClient(linked).SendLinkAsync<List<LinkedFriend>>(HttpMethod.Get, "Friends", null, link.Key, cancellationToken).ConfigureAwait(false);
+            if (status is < 200 or >= 300 || friends == null)
+            {
+                _logger.LogInformation("[Federation] Linked server {Name} did not list its friends (HTTP {Status}); keeping what is here", linked.Name, status);
+                return -1;
+            }
+
+            return await ApplyAsync(link, friends, cancellationToken).ConfigureAwait(false);
+        }
+
+        // A config save can replace the row, and a new handshake can reuse it.
+        // Bind the reply to the keys in effect when the request was sent.
+        private readonly struct LinkSnapshot(RemoteServer server)
+        {
+            public string Id { get; } = server.Id;
+            public string Key { get; } = server.LinkKey;
+            private string IssuedKey { get; } = server.IssuedLinkKey;
+
+            public RemoteServer? Resolve(PluginConfiguration config)
+            {
+                var id = Id;
+                var current = config.RemoteServers?.FirstOrDefault(s => s.Id == id);
+                return current != null && current.Linked
+                    && current.LinkKey == Key && current.IssuedLinkKey == IssuedKey ? current : null;
+            }
+        }
+
+        /// <summary>The reconciliation step of <see cref="ImportFromAsync"/>, on an already fetched list.</summary>
+        internal Task<int> ApplyAsync(RemoteServer linked, IReadOnlyList<LinkedFriend> friends, CancellationToken cancellationToken)
+            => ApplyAsync(new LinkSnapshot(linked), friends, cancellationToken);
+
+        private async Task<int> ApplyAsync(LinkSnapshot link, IReadOnlyList<LinkedFriend> friends, CancellationToken cancellationToken)
+        {
+            await _importLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var config = Config;
+                var current = link.Resolve(config);
+                if (current == null || CannotLink(current) != null)
+                {
+                    return -1;
+                }
+
+                return await ReconcileAsync(config, current, friends).ConfigureAwait(false);
+            }
+            finally
+            {
+                _importLock.Release();
+            }
+        }
+
+        private async Task<int> ReconcileAsync(PluginConfiguration config, RemoteServer linked, IReadOnlyList<LinkedFriend> friends)
+        {
             config.LibraryMappings ??= new List<LibraryMapping>();
             var selfId = config.LocalFederationId ?? string.Empty;
             var selfUrl = (config.ServerUrl ?? string.Empty).TrimEnd('/');
@@ -831,13 +886,34 @@ namespace Jellyfin.Plugin.Federation.Services
             return affected;
         }
 
-        private async Task<int> RemoveThroughAsync(string linkedId, CancellationToken cancellationToken)
+        private async Task<int> RemoveThroughAsync(LinkSnapshot link, bool unlink, CancellationToken cancellationToken)
         {
             await _importLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 var config = Config;
-                var rows = (config.RemoteServers ?? new List<RemoteServer>()).Where(s => s.ViaLinkedServerId == linkedId).ToList();
+                // Revoke the live link and remove its rows in one critical section
+                // with apply. On server removal the direct row is already gone.
+                if (unlink)
+                {
+                    var friend = link.Resolve(config);
+                    if (friend == null)
+                    {
+                        return -1;
+                    }
+
+                    friend.Linked = false;
+                    friend.LinkedAtUtc = null;
+                    friend.LinkKey = string.Empty;
+                    friend.IssuedLinkKey = string.Empty;
+                    friend.LinkCatalog = LinkCatalogDirection.BothWays;
+                    friend.LinkCatalogPeer = null;
+                    PeerStatus.TryRemove(friend.Id, out _);
+                    Cancel(friend.Id);
+                    _logger.LogInformation("[Federation] Unlinked from {Name}", friend.Name);
+                }
+
+                var rows = (config.RemoteServers ?? new List<RemoteServer>()).Where(s => s.ViaLinkedServerId == link.Id).ToList();
                 var mappings = new HashSet<LibraryMapping>();
                 foreach (var row in rows)
                 {
@@ -847,9 +923,13 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
                 }
 
-                if (rows.Count > 0)
+                if (unlink || rows.Count > 0)
                 {
                     Plugin.Instance!.SaveConfiguration();
+                }
+
+                if (rows.Count > 0)
+                {
                     await AfterChangeAsync(Array.Empty<string>(), mappings.ToList()).ConfigureAwait(false);
                 }
 
@@ -859,21 +939,6 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 _importLock.Release();
             }
-        }
-
-        private async Task<int> UnlinkLocallyAsync(RemoteServer friend, CancellationToken cancellationToken)
-        {
-            friend.Linked = false;
-            friend.LinkedAtUtc = null;
-            friend.LinkKey = string.Empty;
-            friend.IssuedLinkKey = string.Empty;
-            friend.LinkCatalog = LinkCatalogDirection.BothWays;
-            friend.LinkCatalogPeer = null;
-            PeerStatus.TryRemove(friend.Id, out _);
-            Plugin.Instance!.SaveConfiguration();
-            Cancel(friend.Id);
-            _logger.LogInformation("[Federation] Unlinked from {Name}", friend.Name);
-            return await RemoveThroughAsync(friend.Id, cancellationToken).ConfigureAwait(false);
         }
 
         private async Task AfterChangeAsync(IReadOnlyList<string> servers, IReadOnlyList<LibraryMapping> mappings)

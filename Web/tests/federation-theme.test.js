@@ -17,7 +17,7 @@ const badgeScript = fs.readFileSync(path.join(root, 'Web/client/federation-badge
 function makeWindow(css) {
   const dom = new JSDOM(
     '<!doctype html><html><head><style id="theme">' + (css || '') + '</style></head><body></body></html>',
-    { runScripts: 'outside-only', url: 'http://localhost/web/index.html' }
+    { runScripts: 'outside-only', pretendToBeVisual: true, url: 'http://localhost/web/index.html' }
   );
   dom.window.ApiClient = {
     getCurrentUser: () => Promise.resolve({ Policy: { IsAdministrator: false } }),

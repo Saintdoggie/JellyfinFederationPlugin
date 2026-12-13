@@ -1322,7 +1322,10 @@ public class FederationStreamHandlerTests : IDisposable
     [InlineData(false, false)]
     [InlineData(true, true)]
     [InlineData(false, true)]
-    public async Task RejectedStaticStreamToken_OnlyFallsBackToASiblingAllowedForEveryUser(bool restricted, bool grouped)
+    [InlineData(false, false, false, "bytes=1234-")]
+    [InlineData(false, true, false, null)]
+    [InlineData(false, false, true, "bytes=1234-")]
+    public async Task RejectedStaticStreamToken_OnlyFallsBackToASiblingAllowedForEveryUser(bool restricted, bool grouped, bool auto = true, string? range = null)
     {
         var primary = _plugin.Configuration.RemoteServers.Single();
         var sibling = new RemoteServer { Id = "sibling", Url = "https://sibling.example", ApiKey = "peer-token", Enabled = true };
@@ -1361,7 +1364,8 @@ public class FederationStreamHandlerTests : IDisposable
 
         var primaryMints = 0;
         var siblingMints = 0;
-        using var primaryHttp = new HttpClient(new FakeHandler(_ => ++primaryMints == 1
+        using var primaryHttp = new HttpClient(new FakeHandler(req => req.RequestUri!.AbsolutePath.Contains("/PlaybackInfo/")
+            ? Json("{\"MediaSources\":[{\"Container\":\"mkv\"}]}") : ++primaryMints == 1
             ? Json("{\"token\":\"stale\"}")
             : new HttpResponseMessage(HttpStatusCode.Forbidden))) { BaseAddress = new Uri(primary.Url) };
         using var siblingHttp = new HttpClient(new FakeHandler(_ =>
@@ -1389,15 +1393,51 @@ public class FederationStreamHandlerTests : IDisposable
                 : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("sibling bytes") };
         }));
         FederationStreamHandler.HttpClientOverride = relayHttp;
-        var (request, response, body) = MakeContext(null);
+        var (request, response, body) = MakeContext(range);
 
-        await handler.HandleProxyAsync(primary.Id, primaryId.ToString("N"), request, response, CancellationToken.None);
+        await handler.HandleProxyAsync(primary.Id, primaryId.ToString("N"), request, response, CancellationToken.None, autoSelect: auto);
 
         Assert.Equal(2, primaryMints);
+        if (!auto || range != null)
+        {
+            Assert.Equal(0, siblingMints);
+            Assert.Single(relayHosts);
+            Assert.Equal(StatusCodes.Status403Forbidden, response.StatusCode);
+            Assert.Empty(body.ToArray());
+            return;
+        }
         Assert.Equal(restricted ? 0 : 1, siblingMints);
         Assert.Equal(restricted ? new[] { "friend.example" } : new[] { "friend.example", "sibling.example" }, relayHosts);
         Assert.Equal(restricted ? StatusCodes.Status500InternalServerError : StatusCodes.Status200OK, response.StatusCode);
         Assert.Equal(restricted ? string.Empty : "sibling bytes", Encoding.UTF8.GetString(body.ToArray()));
+    }
+
+    [Fact]
+    public async Task StaleLookupRepairsExactIndexEvenWithSameGuidOnAnotherServer()
+    {
+        var server = _plugin.Configuration.RemoteServers.Single();
+        server.Kind = ServerKind.Plex;
+        var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+        var id = Guid.NewGuid();
+        var entry = cache.UpsertRaw("Movies", "other", id, new MediaBrowser.Model.Dto.BaseItemDto { Id = id }, 0, "Movie");
+        var target = cache.UpsertRaw("Movies", server.Id, id, new MediaBrowser.Model.Dto.BaseItemDto { Id = id }, 0, "Movie");
+        target.SetNativeId(server.Id, id, "target");
+        entry.SetNativeId("other", id, "other");
+        var index = (System.Collections.Concurrent.ConcurrentDictionary<(string, Guid), string>)typeof(FederationItemCache)
+            .GetField("_remoteIndex", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(cache)!;
+        Assert.True(index.TryRemove((server.Id, id), out _));
+        var factory = Moq.Mock.Of<IRemoteServerClientFactory>();
+        var monitor = new WanBandwidthMonitor(NullLogger<WanBandwidthMonitor>.Instance, factory);
+        var manager = new FederationLibraryManager(Moq.Mock.Of<MediaBrowser.Controller.Library.ILibraryManager>(),
+            NullLogger<FederationLibraryManager>.Instance, factory, cache, monitor, Moq.Mock.Of<MediaBrowser.Controller.Persistence.IMediaStreamRepository>());
+        var provider = new Moq.Mock<IExternalCatalogProvider>();
+        provider.SetupGet(p => p.Kind).Returns(ServerKind.Plex);
+        provider.Setup(p => p.ResolveStreamUrlAsync(server, "target", Moq.It.IsAny<CancellationToken>())).Returns(Task.FromResult<string?>("https://media.example/target"));
+        var handler = new FederationStreamHandler(_handlerLogger, manager, new RemoteAccessControlService(NullLogger<RemoteAccessControlService>.Instance, cache),
+            factory, new ExternalCatalogRegistry(new[] { provider.Object }), monitor);
+        Assert.Equal("https://media.example/target", await handler.BuildDirectStreamUrlAsync(server.Id, id.ToString("N"), false, CancellationToken.None));
+        Assert.Equal(target.Key, cache.TryGetLocalKeyForRemoteItem(server.Id, id));
+        Assert.Equal(entry.Key, cache.TryGetLocalKeyForRemoteItem("other", id));
     }
 
     private sealed class SpyRequestLifetimeFeature : IHttpRequestLifetimeFeature

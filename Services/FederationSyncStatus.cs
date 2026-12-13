@@ -104,6 +104,9 @@ namespace Jellyfin.Plugin.Federation.Services
         /// its last outcome, and libraries no longer configured are dropped.
         /// </summary>
         public void BeginRun(IEnumerable<LibrarySyncState> sources, bool replaceAll)
+            => BeginRun(sources, replaceAll, null);
+
+        internal void BeginRun(IEnumerable<LibrarySyncState> sources, bool replaceAll, IReadOnlySet<string>? skipped)
         {
             lock (_sync)
             {
@@ -124,6 +127,15 @@ namespace Jellyfin.Plugin.Federation.Services
                     state.RemoteLibraryId = source.RemoteLibraryId;
                     state.RemoteLibraryName = source.RemoteLibraryName;
                     state.LocalLibraryName = source.LocalLibraryName;
+                    state.Reused = skipped?.Contains(source.Key) == true;
+                    if (state.Reused)
+                    {
+                        // Not another attempt. Keep the last outcome and pending removals.
+                        state.ToDownload = state.Downloaded = state.ToRemove = state.Removed = 0;
+                        state.BytesReceived = 0;
+                        continue;
+                    }
+
                     state.State = Waiting;
                     state.Mode = null;
                     state.Total = null;
@@ -162,12 +174,14 @@ namespace Jellyfin.Plugin.Federation.Services
                 s.LastAttemptUtc = DateTime.UtcNow;
             });
 
-        public void Succeed(string key)
+        public void Succeed(string key) => Succeed(key, DateTime.UtcNow);
+
+        internal void Succeed(string key, DateTime savedUtc)
             => Update(key, s =>
             {
                 s.State = Done;
                 s.Error = null;
-                s.LastAttemptUtc = DateTime.UtcNow;
+                s.LastAttemptUtc = savedUtc;
                 s.LastSuccessUtc = s.LastAttemptUtc;
                 s.LastTotal = s.Total ?? s.Downloaded;
             });
@@ -302,6 +316,7 @@ namespace Jellyfin.Plugin.Federation.Services
         public DateTime? LastSuccessUtc { get; set; }
 
         public int? LastTotal { get; set; }
+        public bool Reused { get; set; }
 
         public LibrarySyncState Clone() => (LibrarySyncState)MemberwiseClone();
     }

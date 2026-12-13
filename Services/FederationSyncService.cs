@@ -39,6 +39,8 @@ namespace Jellyfin.Plugin.Federation.Services
         // download phase never asks a friend for its title list twice.
         private Dictionary<string, SourcePlan>? _currentPlans;
 
+        // A skipped server must stay out of both planning and pruning.
+        private HashSet<string>? _freshFlexSources;
         private int _statusLoaded;
 
         /// <summary>Per friend library sync state shown on the settings page.</summary>
@@ -391,7 +393,83 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
             }
 
-            Status.BeginRun(states, replaceAll: onlyServerId == null);
+            Status.BeginRun(states, replaceAll: onlyServerId == null, skipped: _freshFlexSources);
+        }
+
+        private static string FlexIndexKey(LibraryMapping mapping, string serverId)
+            => $"{mapping.LocalLibraryName}|{serverId}|Flex";
+
+        // Keep the digest with the item cache, not the public status. Never store the account
+        // details. Removing one sibling library (even after its status row is forgotten),
+        // changing consent or changing import filters invalidates the whole prune group.
+        private static string FlexContext(LibraryMapping mapping, RemoteServer server, IEnumerable<RemoteLibrarySource> sources, PluginConfiguration config)
+        {
+            var bytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                Import = SyncContext(mapping, server, config, "Flex"),
+                mapping.LocalLibraryName,
+                server.Id,
+                server.Url,
+                server.UserId,
+                server.ApiKey,
+                Grants = server.AllowedExternalLibraryIds?.Order(StringComparer.Ordinal),
+                Libraries = sources.Select(s => s.RemoteLibraryId).Order(StringComparer.Ordinal)
+            });
+            return Convert.ToHexString(SHA256.HashData(bytes));
+        }
+
+        private static string FlexFingerprint(string context, HashSet<Guid> held)
+        {
+            // Fixed-width IDs in canonical order: a replacement can't hide behind
+            // an unchanged count. Even an empty set needs a matching saved stamp.
+            var ids = held.Order().ToArray();
+            var digest = SHA256.HashData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(ids.AsSpan()));
+            return $"{context}:{Convert.ToHexString(digest)}";
+        }
+
+        // Match JellyfinAccountCatalogProvider's allow-list semantics. A failed
+        // request to a granted library is never evidence that consent was denied.
+        private static bool FlexDenied(RemoteServer server, RemoteLibrarySource source)
+            => server.AllowedExternalLibraryIds?.Contains(source.RemoteLibraryId, StringComparer.OrdinalIgnoreCase) == false;
+
+        private HashSet<string> FreshFlexSources(IEnumerable<LibraryMapping> mappings, PluginConfiguration config)
+        {
+            EnsureStatusLoaded();
+            var previous = Status.Snapshot().ToDictionary(s => s.Key, StringComparer.OrdinalIgnoreCase);
+            var now = DateTime.UtcNow;
+            var fresh = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var mapping in mappings)
+            {
+                // All granted siblings must be fresh together. Denied siblings still
+                // participate in the context and block pruning, never in success.
+                foreach (var group in (mapping.RemoteLibrarySources ?? new List<RemoteLibrarySource>()).GroupBy(s => s.ServerId))
+                {
+                    var server = config.RemoteServers?.Find(s => s.Id == group.Key);
+                    if (server is not { Enabled: true, Kind: ServerKind.JellyfinAccount }
+                        || LinkCatalog.IsHiddenLinkedSource(server) || _externalCatalogs.For(server) == null)
+                    {
+                        continue;
+                    }
+
+                    var keys = group.Where(s => !FlexDenied(server, s)).Select(s => StatusKey(mapping, s)).ToList();
+                    var stamp = _cache.GetSyncIndex(FlexIndexKey(mapping, server.Id));
+                    if (keys.Count == 0 || stamp == null || !keys.All(key => previous.TryGetValue(key, out var state)
+                        && state.State == FederationSyncStatus.Done && state.Mode == "external"
+                        && state.LastSuccessUtc is DateTime success && success == state.LastAttemptUtc
+                        && success == stamp.FullRefreshUtc && success <= now && now - success < TimeSpan.FromHours(6)))
+                    {
+                        continue;
+                    }
+
+                    var held = _cache.RemoteIdsHeldFor(mapping.LocalLibraryName, server.Id);
+                    if (stamp.Context == FlexFingerprint(FlexContext(mapping, server, group, config), held))
+                    {
+                        fresh.UnionWith(keys);
+                    }
+                }
+            }
+
+            return fresh;
         }
 
         /// <summary>
@@ -412,7 +490,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
 
                     var server = config.RemoteServers?.Find(s => s.Id == source.ServerId);
-                    if (server != null && server.Enabled && !LinkCatalog.IsHiddenLinkedSource(server))
+                    if (server != null && server.Enabled && !LinkCatalog.IsHiddenLinkedSource(server)
+                        && _freshFlexSources?.Contains(StatusKey(mapping, source)) != true)
                     {
                         work.Add((mapping, source, server));
                     }
@@ -444,15 +523,58 @@ namespace Jellyfin.Plugin.Federation.Services
             _currentPlans = new Dictionary<string, SourcePlan>(plans, StringComparer.OrdinalIgnoreCase);
         }
 
+        private int FinishMappingPersistence(LibraryMapping mapping, bool saved, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (saved)
+            {
+                MarkMappingSaved(mapping);
+                return 0;
+            }
+
+            // Only fail sources that were awaiting this write (or reused a warm
+            // catalog). Keep specific fetch errors and unrelated servers' history.
+            var states = Status.Snapshot();
+            var saving = states.Where(s => s.State == FederationSyncStatus.Saving)
+                .Select(s => s.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var failed = new HashSet<string>();
+            foreach (var source in mapping.RemoteLibrarySources ?? new List<RemoteLibrarySource>())
+            {
+                var key = StatusKey(mapping, source);
+                if (saving.Contains(key) || _freshFlexSources?.Contains(key) == true)
+                {
+                    Status.Fail(key, "Jellyfin couldn't save this library. Check the library folder and the server log.");
+                    _cache.RemoveSyncIndex(FlexIndexKey(mapping, source.ServerId));
+                    failed.Add(source.ServerId);
+                }
+            }
+
+            // RefreshMappingAsync already counted groups with a failed sibling.
+            failed.ExceptWith(states.Where(s => s.LocalLibraryName == mapping.LocalLibraryName && s.State == FederationSyncStatus.Failed)
+                .Select(s => s.ServerId));
+            return failed.Count;
+        }
+
         /// <summary>A library counts as synced once Jellyfin has stored its titles.</summary>
         private void MarkMappingSaved(LibraryMapping mapping)
         {
+            // A page requested while import was in progress may have seen the old posters.
+            FederationLocalOnlyItemsFilter.ResetMemo();
+            var savedUtc = DateTime.UtcNow;
             foreach (var source in mapping.RemoteLibrarySources ?? new List<RemoteLibrarySource>())
             {
                 var key = StatusKey(mapping, source);
                 if (Status.Snapshot().FirstOrDefault(s => string.Equals(s.Key, key, StringComparison.OrdinalIgnoreCase))?.State == FederationSyncStatus.Saving)
                 {
-                    Status.Succeed(key);
+                    // Match the two files exactly: a partial cache save or a restored older
+                    // cache cannot borrow a newer success from the status history.
+                    var stamp = _cache.GetSyncIndex(FlexIndexKey(mapping, source.ServerId));
+                    if (stamp != null && stamp.FullRefreshUtc == default)
+                    {
+                        stamp.FullRefreshUtc = savedUtc;
+                    }
+
+                    Status.Succeed(key, savedUtc);
                 }
             }
         }
@@ -743,7 +865,14 @@ namespace Jellyfin.Plugin.Federation.Services
         /// Refreshes all mappings from all configured remote servers.
         /// Failed servers leave their existing cache entries intact.
         /// </summary>
-        public async Task<SyncResult> SyncAllAsync(CancellationToken cancellationToken = default)
+        public Task<SyncResult> SyncAllAsync(CancellationToken cancellationToken = default)
+            => SyncAllCoreAsync(cancellationToken, automatic: false);
+
+        /// <summary>Startup and scheduled refreshes can reuse recent Flex imports. Explicit refreshes never do.</summary>
+        internal Task<SyncResult> SyncAutomaticallyAsync(CancellationToken cancellationToken)
+            => SyncAllCoreAsync(cancellationToken, automatic: true);
+
+        private async Task<SyncResult> SyncAllCoreAsync(CancellationToken cancellationToken, bool automatic)
         {
             if (!await _syncLock.WaitAsync(0, cancellationToken).ConfigureAwait(false))
             {
@@ -773,6 +902,10 @@ namespace Jellyfin.Plugin.Federation.Services
                 PruneOrphanedServerSources(mappings, config.RemoteServers ?? new List<RemoteServer>());
                 PruneUnselectedServerSources();
 
+                // A corrupt cache needs one complete pass: staggered partial
+                // successes must not keep skipping one another indefinitely.
+                _freshFlexSources = automatic && !_cache.DestructiveReconcileBlocked
+                    ? FreshFlexSources(mappings, config) : null;
                 BeginStatusRun(mappings, config, null);
                 await RefreshWanBandwidthAsync(config.RemoteServers ?? new List<RemoteServer>(), cancellationToken).ConfigureAwait(false);
                 await PullFriendUserRulesAsync(config.RemoteServers ?? new List<RemoteServer>(), cancellationToken).ConfigureAwait(false);
@@ -861,13 +994,13 @@ namespace Jellyfin.Plugin.Federation.Services
                         continue;
                     }
 
-                    await _persistence.ReconcileMappingAsync(
+                    var saved = await _persistence.TryReconcileMappingAsync(
                         mapping,
                         cancellationToken,
                         forceRecreateNested: needsNestedMigration || needsSeasonIndexMigration,
                         sweepSyntheticSeasons: needsSeasonIndexMigration,
                         forceRecreateAll: needsRemoteLocationMigration || needsRemotePathMigration || needsStockTypeMigration || needsRemoveShortcutMigration || needsPlaceholderPathMigration || needsContainerMigration).ConfigureAwait(false);
-                    MarkMappingSaved(mapping);
+                    failedSources += FinishMappingPersistence(mapping, saved, cancellationToken);
                 }
 
                 if (needsNestedMigration || needsSeasonIndexMigration)
@@ -923,12 +1056,22 @@ namespace Jellyfin.Plugin.Federation.Services
                 await ApplyVisibilityPoliciesAsync(config, cancellationToken).ConfigureAwait(false);
                 await DiscoverFriendsOfFriendsAsync(cancellationToken).ConfigureAwait(false);
 
-                await _cache.SaveAsync(cancellationToken).ConfigureAwait(false);
+                await _cache.SaveAfterFullSyncAsync(
+                    Status,
+                    allowRecovery: failedSources == 0
+                        && _freshFlexSources is not { Count: > 0 }
+                        && ReferenceEquals(config, Plugin.Instance?.Configuration),
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
 
                 var success = failedSources == 0;
                 var message = success
                     ? $"Refreshed {totalItems} items across {mappings.Count} mapping(s)"
                     : $"Refreshed {totalItems} items across {mappings.Count} mapping(s); {failedSources} source(s) failed (cached data preserved)";
+                if (_freshFlexSources is { Count: > 0 })
+                {
+                    message += $"; skipped {_freshFlexSources.Count} fresh Flex source(s)";
+                }
+
                 SyncProgressTracker.Complete(operationId, success, message);
                 RecordSyncOutcome(success, message, totalItems, failedSources);
                 return new SyncResult
@@ -954,6 +1097,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
             finally
             {
+                _freshFlexSources = null;
                 _currentPlans = null;
                 _sharedLibrariesThisRun = null;
                 if (Status.Running)
@@ -1145,13 +1289,13 @@ namespace Jellyfin.Plugin.Federation.Services
                         continue;
                     }
 
-                    await _persistence.ReconcileMappingAsync(
+                    var saved = await _persistence.TryReconcileMappingAsync(
                         mapping,
                         cancellationToken,
                         forceRecreateNested: needsNestedMigration || needsSeasonIndexMigration,
                         sweepSyntheticSeasons: needsSeasonIndexMigration,
                         forceRecreateAll: needsRemoteLocationMigration || needsRemotePathMigration || needsStockTypeMigration || needsRemoveShortcutMigration || needsPlaceholderPathMigration || needsContainerMigration).ConfigureAwait(false);
-                    MarkMappingSaved(mapping);
+                    failedSources += FinishMappingPersistence(mapping, saved, cancellationToken);
                 }
 
                 await ApplyVisibilityPoliciesAsync(config!, cancellationToken).ConfigureAwait(false);
@@ -1283,12 +1427,29 @@ namespace Jellyfin.Plugin.Federation.Services
                     continue;
                 }
 
+                var flexContext = server.Kind == ServerKind.JellyfinAccount ? FlexContext(mapping, server, serverSources, config) : null;
+                var anyDenied = false;
+                var anySkipped = false;
+                var anyFetched = false;
                 var seenAcrossServer = new HashSet<Guid>();
                 var anyFailed = false;
                 var pluginMissing = false;
 
                 foreach (var source in serverSources)
                 {
+                    if (flexContext != null && FlexDenied(server, source))
+                    {
+                        Status.Fail(StatusKey(mapping, source), "This Flex library is not allowed. Its cached titles were kept.");
+                        anyDenied = true;
+                        continue;
+                    }
+
+                    if (_freshFlexSources?.Contains(StatusKey(mapping, source)) == true)
+                    {
+                        anySkipped = true;
+                        continue;
+                    }
+
                     SourceSyncResult result;
                     try
                     {
@@ -1325,6 +1486,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         continue;
                     }
 
+                    anyFetched = true;
                     total += result.Count;
                     seenAcrossServer.UnionWith(result.SeenRemoteItemIds);
                 }
@@ -1349,19 +1511,38 @@ namespace Jellyfin.Plugin.Federation.Services
                     continue;
                 }
 
-                if (anyFailed)
+                if (anyFailed || anyDenied)
                 {
-                    // Keep the existing cache for this whole server untouched:
-                    // pruning with a partial seen set (only the sources that
-                    // happened to succeed) would delete the failed source's
-                    // content as a side effect of an unrelated fetch's success -
-                    // exactly the kind of stale/ambiguous situation this
-                    // failure-preserves-cache design exists to avoid.
                     failedSources++;
+                }
+
+                // Never prune or renew a stamp from an incomplete fetch. A known
+                // denial is different: all granted libraries can still be stamped,
+                // but the server-wide seen set cannot authorize any removals.
+                if (anyFailed || anySkipped || !anyFetched)
+                {
                     continue;
                 }
 
-                var pruned = PruneSafely(mapping, server, seenAcrossServer, IsRemovalAuthoritative(mapping, server));
+                var pruned = anyDenied ? 0 : PruneSafely(mapping, server, seenAcrossServer, IsRemovalAuthoritative(mapping, server));
+                if (flexContext != null)
+                {
+                    var groupKey = FederationItemCache.RemovalKey(mapping.LocalLibraryName, server.Id);
+                    if (anyDenied)
+                    {
+                        seenAcrossServer.UnionWith(_cache.RemoteIdsHeldFor(mapping.LocalLibraryName, server.Id));
+                    }
+                    else if (_cache.GetPendingRemoval(groupKey) is { } pending)
+                    {
+                        seenAcrossServer.UnionWith(pending.Missing);
+                    }
+
+                    _cache.SetSyncIndex(FlexIndexKey(mapping, server.Id), new SyncIndexSnapshot
+                    {
+                        Context = FlexFingerprint(flexContext, seenAcrossServer)
+                    });
+                }
+
                 if (pruned > 0)
                 {
                     _logger.LogInformation("[Federation] Pruned {Count} stale entries for {Server} in {Mapping}", pruned, server.Name, mapping.LocalLibraryName);

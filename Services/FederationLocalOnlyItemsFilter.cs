@@ -71,6 +71,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             Memo.Clear();
             _unavailableMemo = default;
+            lock (CoverGate) _coverMemo = null;
         }
 
         /// <inheritdoc />
@@ -130,11 +131,13 @@ namespace Jellyfin.Plugin.Federation.Services
             // Titles whose every server is offline are left out by the server, so a
             // page is full and the count is right. The browser used to hide their
             // cards after the page had been filled, which left short pages.
+            HashSet<Guid>? coverless = null;
             if (IsItemsQuery(context) && context.ActionArguments.ContainsKey("excludeItemIds"))
             {
                 try
                 {
-                    var unavailable = UnavailableItemIds();
+                    coverless = CanContainPosters(context) ? CoverlessFlexIds() : new();
+                    var unavailable = MergeExcluded(UnavailableItemIds(), coverless);
                     if (unavailable.Length > 0)
                     {
                         context.ActionArguments["excludeItemIds"] = MergeExcluded(
@@ -152,12 +155,13 @@ namespace Jellyfin.Plugin.Federation.Services
             var executed = await next().ConfigureAwait(false);
 
             // When neither side fits, only filter Jellyfin's authorized response.
-            if (residual != null && executed.Result is Microsoft.AspNetCore.Mvc.ObjectResult
+            if ((residual != null || coverless?.Count > 0) && executed.Result is Microsoft.AspNetCore.Mvc.ObjectResult
                 { Value: MediaBrowser.Model.Querying.QueryResult<BaseItemDto> page } filtered)
             {
-                var kept = page.Items.Where(i => residual(i.Id)).ToList();
-                filtered.Value = new MediaBrowser.Model.Querying.QueryResult<BaseItemDto>(
-                    page.StartIndex, Math.Max(0, page.TotalRecordCount - (page.Items.Count - kept.Count)), kept);
+                var kept = page.Items.Where(i => (residual == null || residual(i.Id)) && coverless?.Contains(i.Id) != true).ToList();
+                if (kept.Count != page.Items.Count)
+                    filtered.Value = new MediaBrowser.Model.Querying.QueryResult<BaseItemDto>(
+                        page.StartIndex, Math.Max(0, page.TotalRecordCount - (page.Items.Count - kept.Count)), kept);
             }
 
             // A search does not honour the id list (Jellyfin answers it from the
@@ -250,6 +254,64 @@ namespace Jellyfin.Plugin.Federation.Services
         internal Func<FederatedCacheEntry, Guid>? ItemIdOf { get; set; }
 
         private static (DateTime AtUtc, Guid[] Ids) _unavailableMemo;
+
+        // Only look at this Jellyfin's image store. A primary tag from upstream
+        // can mean a video still or an image that failed to download. Never fetch
+        // artwork while building a library page or delete an item for missing art.
+        private static readonly object CoverGate = new();
+        private static (FederationItemCache Cache, DateTime Until, HashSet<Guid> Ids)? _coverMemo;
+
+        private static bool CanContainPosters(ActionExecutingContext context)
+        {
+            if (context.ActionDescriptor.RouteValues.TryGetValue("action", out var action) && action == "GetNextUp") return false;
+            return !context.ActionArguments.TryGetValue("includeItemTypes", out var types)
+                || types is not BaseItemKind[] { Length: > 0 } kinds
+                || kinds.Any(k => k is BaseItemKind.Movie or BaseItemKind.Series);
+        }
+
+        private HashSet<Guid> CoverlessFlexIds()
+        {
+            try { return ReadCoverlessFlexIds(); }
+            catch (Exception ex)
+            {
+                // An unavailable image index must not remove the offline or server-tab rules.
+                _logger.LogDebug(ex, "[Federation] Could not read local poster information");
+                return new();
+            }
+        }
+
+        private HashSet<Guid> ReadCoverlessFlexIds()
+        {
+            var cache = CacheOverride ?? _federation?.Cache;
+            var idOf = ItemIdOf ?? (_federation == null ? null : new Func<FederatedCacheEntry, Guid>(_federation.ComputeItemId));
+            var flex = Settings()?.RemoteServers?.Where(FlexPrivacy.IsFlex).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (cache == null || idOf == null || flex == null || flex.Count == 0) return new();
+            lock (CoverGate)
+            {
+                if (_coverMemo is { } memo && memo.Cache == cache && memo.Until > DateTime.UtcNow) return memo.Ids;
+                var kinds = new[] { BaseItemKind.Movie, BaseItemKind.Series };
+                var primary = _library.GetItemIds(new InternalItemsQuery
+                {
+                    Recursive = true, IncludeItemTypes = kinds, ImageTypes = new[] { MediaBrowser.Model.Entities.ImageType.Primary }
+                }).ToHashSet();
+                primary.ExceptWith(_library.GetItemIds(new InternalItemsQuery
+                {
+                    Recursive = true, IncludeItemTypes = kinds,
+                    HasAnyProviderId = new Dictionary<string, string> { [FederationArtworkService.PrimaryImageTagProviderId] = "placeholder:1" }
+                }));
+                var ids = new HashSet<Guid>();
+                foreach (var entry in cache.GetEntriesForAvailability())
+                {
+                    if (entry.ItemType is not ("Movie" or "Series")) continue;
+                    var sources = entry.GetSourcesSnapshot();
+                    if (sources.Length == 0 || !sources.All(s => flex.Contains(s.ServerId))) continue;
+                    var id = idOf(entry);
+                    if (!primary.Contains(id)) ids.Add(id);
+                }
+                _coverMemo = (cache, DateTime.UtcNow.AddMinutes(2), ids);
+                return ids;
+            }
+        }
 
         /// <summary>
         /// Library ids of the titles nobody can play right now: every server that
@@ -381,8 +443,12 @@ namespace Jellyfin.Plugin.Federation.Services
             int? wanted = null;
             try
             {
-                keep = HomeRowRule(origin, AsksForLocalOnly(context.HttpContext.Request.Query["ExcludeItemTags"]));
-                if (keep != null && context.ActionArguments.TryGetValue("limit", out var limit) && limit is int asked && asked > 0)
+                var localOnly = AsksForLocalOnly(context.HttpContext.Request.Query["ExcludeItemTags"]);
+                keep = HomeRowRule(origin, localOnly, CanContainPosters(context));
+                // Only Latest is unpaged. Pulling matches from the next window
+                // of Next Up or Resume repeats them when the client advances.
+                var widen = context.ActionDescriptor.RouteValues["controller"] == "UserLibrary";
+                if (keep != null && widen && context.ActionArguments.TryGetValue("limit", out var limit) && limit is int asked && asked > 0)
                 {
                     wanted = asked;
                     context.ActionArguments["limit"] = WidenedLimit(asked);
@@ -404,8 +470,15 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 if (answer.Value is MediaBrowser.Model.Querying.QueryResult<BaseItemDto> page)
                 {
-                    var items = NarrowRow(page.Items, keep, wanted);
-                    answer.Value = new MediaBrowser.Model.Querying.QueryResult<BaseItemDto>(page.StartIndex, items.Count, items);
+                    var matches = page.Items.Where(keep).ToList();
+                    var removed = page.Items.Count - matches.Count;
+                    if (removed == 0 && (wanted == null || matches.Count <= wanted)) return;
+                    var items = wanted is { } count ? matches.Take(count).ToList() : matches;
+                    // Partial results use Jellyfin's raw cursor space. Only an
+                    // entire result set can tell us the global filtered count.
+                    var total = page.StartIndex == 0 && page.Items.Count == page.TotalRecordCount
+                        ? matches.Count : page.TotalRecordCount;
+                    answer.Value = new MediaBrowser.Model.Querying.QueryResult<BaseItemDto>(page.StartIndex, total, items);
                 }
                 else if (answer.Value is IEnumerable<BaseItemDto> list)
                 {
@@ -434,9 +507,10 @@ namespace Jellyfin.Plugin.Federation.Services
         /// nothing whose every server is offline. An episode or a track goes by its
         /// show or album. Null when there is nothing to take out.
         /// </summary>
-        internal Func<BaseItemDto, bool>? HomeRowRule(string? origin, bool localOnly)
+        internal Func<BaseItemDto, bool>? HomeRowRule(string? origin, bool localOnly, bool checkPosters = true)
         {
             var unavailable = UnavailableItemIds();
+            var coverless = checkPosters ? CoverlessFlexIds() : new HashSet<Guid>();
             HashSet<Guid>? onServer = null;
             HashSet<Guid>? shownFromElsewhere = null;
             if (!string.IsNullOrEmpty(origin))
@@ -448,7 +522,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 shownFromElsewhere = _library.GetItemIds(new InternalItemsQuery { Tags = new[] { Marker }, Recursive = true }).ToHashSet();
             }
 
-            if (onServer == null && shownFromElsewhere == null && unavailable.Length == 0)
+            if (onServer == null && shownFromElsewhere == null && unavailable.Length == 0 && coverless.Count == 0)
             {
                 return null;
             }
@@ -460,6 +534,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     || (dto.AlbumId is { } album && set.Contains(album));
 
             return dto => dto != null
+                && !coverless.Contains(dto.Id)
                 && !In(offline, dto)
                 && (onServer == null || In(onServer, dto))
                 && (shownFromElsewhere == null || !In(shownFromElsewhere, dto));

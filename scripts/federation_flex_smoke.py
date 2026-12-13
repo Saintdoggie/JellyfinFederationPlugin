@@ -30,7 +30,11 @@ def smoke():
         payload = movie.read_bytes()
         episode = media / 'Shows/QA Series/Season 01/QA Series - S01E01.mkv'
         episode.parent.mkdir(parents=True)
-        shutil.copyfile(movie, episode)
+        qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=240x160:rate=20', '-t', '3', '-c:v', 'libx264', '-y', episode])
+        episode_payload = episode.read_bytes()
+        qa.check(episode_payload[137:649] != payload[137:649], 'Episode fixture needs distinct bytes')
+        poster = episode.parents[1] / 'poster.jpg'
+        qa.run(['ffmpeg','-v','error','-f','lavfi','-i','color=c=blue:s=200x300','-frames:v','1','-y',poster])
         qa.run(['podman', 'network', 'create', network])
         servers = []
         for number, name in enumerate(names):
@@ -101,6 +105,10 @@ def smoke():
         libraries = qa.request(base, '/Plugins/Federation/GetRemoteLibraries', admin)['servers']
         library = next(lib for s in libraries if s['serverId']==friend for lib in s['libraries'] if lib['name']=='QA Native')
         tv = next(lib for s in libraries if s['serverId']==friend for lib in s['libraries'] if lib['name']=='QA TV')
+        native_show = qa.request(source_base, '/Items?Recursive=true&IncludeItemTypes=Series', source_viewer)['Items'][0]
+        qa.check(native_show.get('ImageTags', {}).get('Primary'), 'Fixture needs an actual show poster')
+        batch = qa.request(base, f'/Plugins/Federation/Browse/{friend}/Images', admin, {'ItemIds':[native_show['Id']]})
+        qa.check(len(batch)==1 and not batch[0].get('dataUrl') and not batch[0].get('local'), 'Admin grid fetched unmirrored Flex art')
         settings = qa.request(base,'/Plugins/Federation/Configuration',admin)
         settings['LibraryMappings'] = [{'LocalLibraryName':'QA Flex','MediaType':'Movie','Enabled':True,'AutoProvision':True,
             'RemoteLibrarySources':[{'ServerId':friend,'RemoteLibraryId':library['id']}]},
@@ -108,18 +116,31 @@ def smoke():
             'RemoteLibrarySources':[{'ServerId':friend,'RemoteLibraryId':tv['id']}]}]
         qa.request(base,'/Plugins/Federation/Configuration',admin,settings)
         qa.request(base,'/Plugins/Federation/ProvisionLibraries',admin,{})
+        qa.request(base,'/Plugins/Federation/Refresh',admin,{})
         def refreshed():
-            qa.request(base,'/Plugins/Federation/Refresh',admin,{})
-            return movies(base,admin)
+            # A startup sync may already own the lock. A movie row alone is
+            # visible before artwork and series have finished persisting.
+            status = qa.request(base, '/Plugins/Federation/Sync/Status', admin)
+            states = [r['state'] for r in status['libraries'] if r['serverId'] == friend]
+            if status['running'] or states != ['done', 'done']:
+                return None
+            return qa.request(base, '/Plugins/Federation/BrowseLocalItems?type=Movie&incoming=true&startIndex=0&limit=1', admin)['items']
         imported = qa.wait_for(refreshed,'Flex catalog did not import')[0]
+        imported = {'Id':imported['id']}
         stage = 'incoming catalog and poster'
         page = qa.request(base, '/Plugins/Federation/BrowseLocalItems?type=Movie&incoming=true&startIndex=0&limit=1', admin)
         qa.check(len(page['items']) == 1 and page['items'][0]['id'] == imported['Id'], 'Incoming hide picker did not list the Flex film')
         qa.request(base, '/Plugins/Federation/BrowseLocalItems?incoming=true', viewer, expected=403, raw=True)
         qa.check(not qa.request(base, '/Plugins/Federation/BrowseLocalItems?type=Movie', admin)['items'], 'Incoming item leaked into outgoing sharing')
-        if not native.get('ImageTags', {}).get('Primary'):
-            _, cover = qa.request(base, f'/Items/{imported["Id"]}/Images/Primary', viewer, raw=True)
-            qa.check(cover == (qa.REPO / 'Web/cover-unavailable.png').read_bytes(), 'Missing art did not use the neutral local cover')
+        # Stock Jellyfin can supply a landscape video frame as Primary. It is not a poster.
+        _, cover = qa.request(base, f'/Items/{imported["Id"]}/Images/Primary', viewer, raw=True)
+        qa.check(cover == (qa.REPO / 'Web/cover-unavailable.png').read_bytes(), 'Missing art did not use the neutral local cover')
+        for sort in ('SortName','DateCreated','CommunityRating','Random'):
+            for order in ('Ascending', 'Descending'):
+                grid = qa.request(base, f'/Items?Recursive=true&IncludeItemTypes=Movie,Series&SortBy={sort}&SortOrder={order}&Limit=1', viewer)
+                qa.check(grid['TotalRecordCount']==1 and len(grid['Items'])==1 and grid['Items'][0]['Type']=='Series',
+                         'Expected only the postered show before paging: '+sort+' '+order)
+        print('FLEX PASS: placeholder hidden, real cover kept before four sorts both ways, still manageable by admin',flush=True)
         stage = 'encrypted address restart'
         qa.run(['podman','stop','-t','20',names[1]])
         # Simulate a previous failed restamp on the disposable receiver only.
@@ -130,6 +151,8 @@ def smoke():
         qa.wait_for(lambda: qa.request(base, '/Plugins/Federation/TestServer', admin, {'Id':friend}).get('success'), 'Encrypted address failed after restart')
         stage = 'library consent after restart'
         again = qa.request(base, '/Plugins/Federation/GetRemoteLibraries', admin)['servers']
+        counts = {lib['id']:lib.get('itemCount') for s in again if s['serverId']==friend for lib in s['libraries']}
+        qa.check(counts.get(library['id']) == 1 and counts.get(tv['id']) == 3, 'Wrong saved counts for separate Flex libraries')
         qa.check(any(s['serverId'] == friend and any(l['id'] == library['id'] for l in s['libraries']) for s in again),
                  'Receiver restart lost Flex library access')
         qa.check(qa.request(base, '/Plugins/Federation/RefreshServer', admin, {'ServerId':friend})['Success'],
@@ -142,7 +165,7 @@ def smoke():
         eps = qa.request(base, f'/Shows/{show["Id"]}/Episodes?UserId={viewer_id}&SeasonId={seasons[0]["Id"]}&Fields=MediaSources', viewer)['Items']
         qa.check(len(eps)==1 and eps[0].get('LocationType')=='Remote' and eps[0]['MediaSources'][0].get('Type')!='Placeholder', 'Episode is not playable on its season page')
         _, part = qa.request(base, f'/Videos/{eps[0]["Id"]}/stream?Static=true', {**viewer,'Range':'bytes=137-648'}, expected=206, raw=True)
-        qa.check(part==payload[137:649], 'Recovered episode returned incorrect bytes')
+        qa.check(part==episode_payload[137:649], 'Recovered episode returned incorrect bytes')
         print('FLEX PASS: repaired pathless episode and populated virtual season, viewer navigation and seek bytes', flush=True)
         stage = 'playback'
         for headers in (admin, viewer):

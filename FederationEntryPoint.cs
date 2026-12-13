@@ -283,7 +283,7 @@ namespace Jellyfin.Plugin.Federation
                         }
                         await _downloads.ResumeIncompleteDownloadsAsync(shutdownToken).ConfigureAwait(false);
                         _logger.LogInformation("[Federation] Starting background startup sync");
-                        var result = await _syncService.SyncAllAsync(shutdownToken).ConfigureAwait(false);
+                        var result = await _syncService.SyncAutomaticallyAsync(shutdownToken).ConfigureAwait(false);
                         if (result.Success)
                         {
                             _logger.LogInformation("[Federation] Startup sync complete: {Message}", result.Message);

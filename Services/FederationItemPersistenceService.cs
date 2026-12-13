@@ -69,7 +69,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
         /// <summary>
         /// Creates/removes persisted virtual items so the mapping's library folder
-        /// mirrors the cache. Never throws; failures are logged.
+        /// mirrors the cache. Failures are logged; cancellation propagates.
         /// </summary>
         /// <param name="mapping">The mapping to reconcile.</param>
         /// <param name="cancellationToken">Cancellation token.</param>
@@ -95,16 +95,24 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <paramref name="forceRecreateNested"/> deliberately leaves out (they have no
         /// Series-matching mechanism).
         /// </param>
-        public async Task ReconcileMappingAsync(
+        public Task ReconcileMappingAsync(
             LibraryMapping mapping,
             CancellationToken cancellationToken = default,
             bool forceRecreateNested = false,
             bool sweepSyntheticSeasons = false,
             bool forceRecreateAll = false)
+            => TryReconcileMappingAsync(mapping, cancellationToken, forceRecreateNested, sweepSyntheticSeasons, forceRecreateAll);
+
+        // Best-effort callers keep the Task API; sync needs to distinguish a completed
+        // reconciliation from a skipped or failed write before recording success.
+        internal async Task<bool> TryReconcileMappingAsync(
+            LibraryMapping mapping,
+            CancellationToken cancellationToken,
+            bool forceRecreateNested,
+            bool sweepSyntheticSeasons,
+            bool forceRecreateAll)
         {
             await _reconcileGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
             try
             {
                 var root = _libraryManager.GetUserRootFolder();
@@ -114,7 +122,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 if (libraryFolder == null)
                 {
                     _logger.LogDebug("[Federation] Library {Name} is not provisioned; skipping item persistence", mapping.LocalLibraryName);
-                    return;
+                    return false;
                 }
 
                 var desired = _federationManager.GetEntriesForMapping(mapping.LocalLibraryName).ToList();
@@ -139,7 +147,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 var itemParent = (libraryFolder as CollectionFolder)?.GetPhysicalFolders().FirstOrDefault() as Folder
                     ?? libraryFolder;
 
-                if (ReferenceEquals(itemParent, libraryFolder))
+                if (libraryFolder is CollectionFolder && ReferenceEquals(itemParent, libraryFolder))
                 {
                     // No physical folder found - anything created here would repeat
                     // the pre-0.0.9 invisible-items bug (see the comment above).
@@ -148,7 +156,10 @@ namespace Jellyfin.Plugin.Federation.Services
                     _logger.LogWarning(
                         "[Federation] Library {Name} has no physical folder yet; items would not be visible if created. Check that it was provisioned correctly.",
                         mapping.LocalLibraryName);
+                    return false;
                 }
+
+                var complete = true;
 
                 List<BaseItem> allChildren;
                 try
@@ -732,6 +743,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         batch, itemParent, ItemUpdateType.MetadataEdit, cancellationToken), cancellationToken).ConfigureAwait(false);
                     if (skipped.Count > 0)
                     {
+                        complete = false;
                         artworkCandidates.RemoveAll(x => skipped.Contains(x.Item.Id));
                         _logger.LogWarning("[Federation] Deferred {Count} stale item references until the next reconciliation", skipped.Count);
                     }
@@ -881,11 +893,17 @@ namespace Jellyfin.Plugin.Federation.Services
                     desired.Count);
 
                 await EnsureArtistsAsync(desired, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                return complete;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "[Federation] Failed to reconcile library items for {Name}", mapping.LocalLibraryName);
-            }
+                return false;
             }
             finally
             {

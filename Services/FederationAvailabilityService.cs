@@ -416,7 +416,8 @@ namespace Jellyfin.Plugin.Federation.Services
             _schedule.RememberReachability(server.Id, state);
 
             var failuresNow = _consecutiveFailures.GetValueOrDefault(server.Id);
-            var seconds = online ? ProbeInterval.TotalSeconds : failuresNow == 1 ? ConfirmInterval.TotalSeconds
+            var healthyInterval = FlexPrivacy.IsFlex(server) ? TimeSpan.FromMinutes(10) : ProbeInterval;
+            var seconds = online ? healthyInterval.TotalSeconds : failuresNow == 1 ? ConfirmInterval.TotalSeconds
                 : Math.Min(480, ProbeInterval.TotalSeconds * Math.Pow(2, Math.Min(failuresNow - 2, 2)));
             _nextProbe[server.Id] = DateTime.UtcNow.AddSeconds(seconds * (0.9 + Random.Shared.NextDouble() * 0.2));
 

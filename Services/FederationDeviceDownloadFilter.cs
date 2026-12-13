@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Linq;
+using System.Net.Http.Headers;
 using System.Threading.Tasks;
 using Jellyfin.Database.Implementations.Entities;
 using MediaBrowser.Controller.Entities;
@@ -99,7 +101,14 @@ namespace Jellyfin.Plugin.Federation.Services
                     return;
                 }
 
-                var plan = await _downloads.PlanAsync(user, item!, FederationDirectStreamRedirectFilter.RequestScheme(http.Request), http.RequestAborted).ConfigureAwait(false);
+                // Only a single range starting at zero can safely start a new copy.
+                var headers = http.Request.Headers;
+                var resume = headers.Range.Count != 0 && (headers.IfRange.Count != 0
+                    || !RangeHeaderValue.TryParse(headers.Range.ToString(), out var range)
+                    || !string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase)
+                    || range.Ranges.Count != 1 || range.Ranges.First().From != 0);
+                var plan = await _downloads.PlanRequestAsync(user, item!, FederationDirectStreamRedirectFilter.RequestScheme(http.Request),
+                    info?.DeviceId, resume, headers.IfRange.Count == 0 ? null : headers.IfRange.ToString(), http.RequestAborted).ConfigureAwait(false);
                 if (plan.Status != 200 || plan.Url == null)
                 {
                     context.Result = Refuse(http, plan);
@@ -108,6 +117,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 await LogActivityAsync(user, item!, info, plan.ServerName).ConfigureAwait(false);
                 http.Response.Headers.CacheControl = "private, no-store";
+                http.Response.Headers.ETag = plan.ETag;
                 if (plan.Route == DeviceDownloadRoute.Redirect)
                 {
                     // The URL carries the viewer's download permit; never log it.
@@ -118,6 +128,8 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 _logger.LogInformation("[Federation] {User} is downloading {Item} from {Server} through this server because {Reason}", user.Username, item!.Name, plan.ServerName, plan.RelayReason ?? "a direct link wasn't possible");
                 http.Response.Headers.ContentDisposition = DeviceDownload.AttachmentHeader(plan.FileName);
+                // If-Range was checked against our representation, not the friend's.
+                headers.IfRange = default;
                 await _streams.HandleDirectGatewayAsync(plan.Url, http.Request, http.Response, http.RequestAborted).ConfigureAwait(false);
                 if (http.Response.StatusCode is 401 or 403 && !http.Response.HasStarted)
                 {
@@ -178,6 +190,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 http.Response.Headers.RetryAfter = plan.RetryAfterSeconds.Value.ToString(CultureInfo.InvariantCulture);
             }
 
+            http.Response.Headers.ETag = default;
             http.Response.Headers.CacheControl = "no-store";
             return new ObjectResult(new { error = plan.Error, retryAfterSeconds = plan.RetryAfterSeconds })
             {
