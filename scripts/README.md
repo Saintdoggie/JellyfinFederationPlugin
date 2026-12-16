@@ -83,6 +83,10 @@ makes the test media on the Windows machine, stops both servers at the end and d
 nothing there. `--scenario paired` needs the unlocked build described above; run it
 until Windows has had both roles (the first check prints the role).
 
+## Linked native catalog and activity
+
+Run `federation_linked_smoke.py` normally, then with `FEDERATION_QA_LINKED_DIRECT=1` and `FEDERATION_QA_RELINK=1` separately. The first checks both directions of a three-server link, original playback, range seeks, viewer isolation and revocation. The second checks a pre-existing direct friendship; the third checks that an old player URL cannot be used after a new link. `FEDERATION_QA_VIEWER_ACTIVITY_ONLY=1` shortens the peer smoke for diagnosis, not for the final gate.
+
 ## Two-server federation checks
 
 After a Release build:

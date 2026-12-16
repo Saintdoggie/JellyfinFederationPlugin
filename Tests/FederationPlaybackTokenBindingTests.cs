@@ -43,6 +43,30 @@ public class FederationPlaybackTokenBindingTests
     }
 
     [Fact]
+    public void LinkedGrants_AreNotNativeAndCannotBeReusedForAnotherLinkAfterRestart()
+    {
+        var path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var before = new FederationPlaybackTokenService(path);
+            Assert.True(before.TryIssue("item", "peer", FederationTokenPurpose.Playback, "viewer", out var first, out _, "first"));
+            Assert.True(before.TryIssue("item", "peer", FederationTokenPurpose.Playback, "viewer", out var second, out _, "second"));
+            Assert.NotEqual(first, second);
+            Assert.NotEqual(first, before.Issue("item", "peer", FederationTokenPurpose.Playback, "viewer"));
+            before.Save();
+            using var after = new FederationPlaybackTokenService(path);
+            Assert.False(after.TryValidate(first, "item", out _));
+            Assert.True(after.TryReadScope(first, "item", out var friend, out var purpose, out var viewer, out var scope));
+            Assert.Equal(("peer", FederationTokenPurpose.Playback, "viewer", "first"), (friend, purpose, viewer, scope));
+            Assert.False(after.TryReadScope(first, "different", out _, out _, out _, out _));
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void Issue_BindsTokenToMintingFriend_TryValidateReturnsIt()
     {
         var service = new FederationPlaybackTokenService();

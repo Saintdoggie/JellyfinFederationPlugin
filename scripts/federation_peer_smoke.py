@@ -32,6 +32,44 @@ def no_redirect(base, path, headers):
 OLD_SOURCE = os.environ.get('FEDERATION_SOURCE_DLL')
 
 
+def viewer_activity(source, receiver, native_id, imported_id):
+    """A friend's play is live on the owner, not a local device connection."""
+    source_base, source_admin, _, _, _ = source
+    base, admin, _, _, _ = receiver
+
+    def login(url, username, device, device_id):
+        header = {'Authorization': f'MediaBrowser Client="Federation QA", Device="{device}", DeviceId="{device_id}", Version="1"'}
+        auth = qa.request(url, '/Users/AuthenticateByName', header, {'Username': username, 'Pw': ''})
+        return {'Authorization': header['Authorization'] + ', Token="' + auth['AccessToken'] + '"'}
+
+    def activity(device):
+        entries = qa.request(source_base, '/System/ActivityLog/Entries?limit=100', source_admin)['Items']
+        return {e['Type'] for e in entries if device in e['Name']}
+
+    def peer_session():
+        return next((s for s in qa.request(source_base, '/Sessions', source_admin)
+                     if s.get('DeviceName', '').startswith('qa-remote-device · via ')), None)
+
+    # Use a dedicated viewer so stopping this tiny clip cannot change Latest
+    # for the viewer used by the rest of the peer smoke.
+    qa.request(base, '/Users/New', admin, {'Name': 'qa-activity-viewer'})
+    remote = login(base, 'qa-activity-viewer', 'qa-remote-device', 'qa-remote-device')
+    play = {'ItemId': imported_id, 'MediaSourceId': imported_id, 'PlaySessionId': 'qa-activity', 'PlayMethod': 'DirectPlay'}
+    qa.request(base, '/Sessions/Playing', remote, play, expected=204)
+    active = qa.wait_for(peer_session, 'Federated viewer did not appear in the owner dashboard')
+    qa.check((active.get('NowPlayingItem') or {}).get('Id') == native_id, 'Dashboard did not show the owner title')
+    qa.request(base, '/Sessions/Playing/Stopped', remote, play, expected=204)
+    qa.wait_for(lambda: peer_session() is None, 'Federated viewer did not leave the owner dashboard')
+    # A real local user must still be logged even if their application picks a prefixed device ID.
+    local = login(source_base, 'qa-viewer', 'qa-local-device', 'federation-viewer-qa-local-device')
+    qa.request(source_base, '/Sessions/Logout', local, {}, expected=204)
+    qa.wait_for(lambda: {'SessionStarted', 'SessionEnded'} <= activity('qa-local-device'),
+                'Genuine local login/logout disappeared from the owner activity log', seconds=10)
+    leaked = activity('qa-remote-device')
+    qa.check(not leaked, f'Federated device leaked into owner activity log: {sorted(leaked)}')
+    print('PEER PASS: federated viewer appears live without owner activity entries; local login/logout still logged', flush=True)
+
+
 def smoke():
     work = Path(tempfile.mkdtemp(prefix='federation-peer-qa-')); os.chmod(work, 0o700)
     suffix = secrets.token_hex(5)
@@ -158,6 +196,11 @@ def smoke():
             qa.request(base, '/Plugins/Federation/Refresh', admin, {})
             return movies(base, admin)
         imported = qa.wait_for(refreshed, 'Friend catalog did not import')[0]; item_id = imported['Id']
+        if not OLD_SOURCE:
+            stage = 'federated viewer activity isolation'
+            viewer_activity(source, receiver, native['Id'], item_id)
+            if os.environ.get('FEDERATION_QA_VIEWER_ACTIVITY_ONLY') == '1':
+                return
         if truehd_fallback:
             stage = 'Moonfin TrueHD capability change'
             qa.request(source_base, f'/Plugins/Federation/Friends/{source_friend}/RemoteTranscode',

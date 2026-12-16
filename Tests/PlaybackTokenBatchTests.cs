@@ -17,7 +17,7 @@ namespace Jellyfin.Plugin.Federation.Tests;
 public class PlaybackTokenBatchTests
 {
     [Fact]
-    public void BatchRequest_WithOnlyItemIds_IsNotRejectedAsInvalidItemId()
+    public async System.Threading.Tasks.Task BatchRequest_WithOnlyItemIds_IsNotRejectedAsInvalidItemId()
     {
         using var plugin = new RealPluginInstance();
         plugin.Configuration.RemoteServers.Add(new RemoteServer { Enabled = true, IssuedApiKey = "abc123", FederationId = "fed-1" });
@@ -30,7 +30,7 @@ public class PlaybackTokenBatchTests
         http.Request.Headers[FederationTokenAuth.Header] = "abc123";
         controller.ControllerContext = new ControllerContext { HttpContext = http };
 
-        var result = controller.IssuePlaybackToken(new IssuePlaybackTokenRequest
+        var result = await controller.IssuePlaybackToken(new IssuePlaybackTokenRequest
         {
             ItemIds = new List<string> { Guid.NewGuid().ToString("N") },
             Purpose = "Image"

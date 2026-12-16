@@ -836,9 +836,9 @@ namespace Jellyfin.Plugin.Federation.Services
             return changed;
         }
 
-        private static bool SameServer(RemoteServer s, string? federationId, string? url)
-            => (!string.IsNullOrEmpty(federationId) && string.Equals(s.FederationId, federationId, StringComparison.OrdinalIgnoreCase))
-                || (!string.IsNullOrEmpty(url) && string.Equals(s.Url.TrimEnd('/'), url.TrimEnd('/'), StringComparison.OrdinalIgnoreCase));
+        internal static bool SameServer(RemoteServer s, string? federationId, string? url)
+            => FederationPeerAccessService.IdsEqual(s.FederationId, federationId)
+                || (!string.IsNullOrEmpty(url) && string.Equals(s.Url?.TrimEnd('/'), url.TrimEnd('/'), StringComparison.OrdinalIgnoreCase));
 
         // This server's own library of that type (as the library picker would choose), or a new one.
         private static LibraryMapping MappingFor(PluginConfiguration config, string? mediaType)

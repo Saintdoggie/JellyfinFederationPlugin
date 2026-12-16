@@ -920,7 +920,7 @@ test('Hide titles keeps its action bar before the infinite grid and exposes an i
   const dom = new JSDOM(configPage);
   const document = dom.window.document;
   const scope = document.getElementById('fedCatalogScope');
-  assert.deepEqual(Array.from(scope.options, option => option.value), ['outgoing', 'incoming']);
+  assert.deepEqual(Array.from(scope.options, option => option.value), ['incoming', 'outgoing']);
   const bar = document.getElementById('fedCatalogActionBar');
   const grid = document.getElementById('fedCatalogGrid');
   assert.ok(bar.compareDocumentPosition(grid) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING);
@@ -928,10 +928,10 @@ test('Hide titles keeps its action bar before the infinite grid and exposes an i
   dom.window.close();
 });
 
-test('Hide titles submits selections from unloaded result pages and keeps failed IDs for retry', async () => {
+test('Hide titles submits one incoming batch across result pages and keeps failed IDs for retry', async () => {
   const posts = [];
   const writes = [];
-  const source = ['catalogSelectedIds', 'applyCatalogHideBatch'].map(extractConfigFunction).join('\n');
+  const source = ['catalogSelectedIds', 'sendCatalogHide', 'applyCatalogHideBatch'].map(extractConfigFunction).join('\n');
   const state = new Function('fedFetch', 'writes', `
     var catalogScope = 'incoming', catalogBusy = false;
     var catalogSelected = {'earlier-page': true, 'current-page': true, 'failed-page': true};
@@ -943,14 +943,41 @@ test('Hide titles submits selections from unloaded result pages and keeps failed
     ${source}
     return { apply: applyCatalogHideBatch, selection: catalogSelectedIds };
   `)((url, options) => {
-    const id = JSON.parse(options.body).ItemId;
-    posts.push([url, id]);
-    return Promise.resolve({ json: async () => ({ success: id !== 'failed-page' }) });
+    const { ItemIds } = JSON.parse(options.body);
+    posts.push([url, ItemIds]);
+    return Promise.resolve({ json: async () => ({ hiddenItemIds: (ItemIds || []).filter(id => id !== 'failed-page') }) });
   }, writes);
   await state.apply('incoming');
-  assert.deepEqual(posts, ['earlier-page', 'current-page', 'failed-page'].map(id => ['/Plugins/Federation/HiddenItems/Hide', id]));
+  assert.deepEqual(posts, [['/Plugins/Federation/HiddenItems/HideBatch', ['earlier-page', 'current-page', 'failed-page']]]);
   assert.deepEqual(state.selection(), ['failed-page']);
   assert.match(writes.at(-1), /2 hidden.*1.*retry/i);
+});
+
+test('Hide titles offers a review and a manual next batch without replacing the selection', () => {
+  const dom = new JSDOM(configPage);
+  const document = dom.window.document;
+  assert.equal(document.querySelector('#fedCatalogScope').value, 'incoming');
+  assert.ok(document.querySelector('#fedCatalogReview summary'));
+  assert.ok(document.querySelector('#fedCatalogReview ul'));
+  assert.ok(document.querySelector('[data-fed-action="catalog-load-more"]'));
+  const source = ['catalogSelectedIds', 'toggleCatalogSelect', 'catalogReviewHtml'].map(extractConfigFunction).join('\n');
+  const state = new Function(`
+    var catalogBusy = false, catalogSelected = Object.create(null), catalogItems = [];
+    function updateCatalogActionBar() {}
+    function escapeHtml(value) {return String(value).replace(/</g, '&lt;');}
+    ${source}
+    return { page: items => { catalogItems = items; }, pick: toggleCatalogSelect, ids: catalogSelectedIds,
+      review: catalogReviewHtml };
+  `)();
+  const card = document.createElement('button');
+  state.page([{id: 'first', name: 'First <movie>', year: 2001}]);
+  state.pick('first', card);
+  state.page([{id: 'next', name: 'Next movie'}]);
+  state.pick('next', card);
+  assert.deepEqual(state.ids(), ['first', 'next']);
+  assert.match(state.review(), /First &lt;movie> \(2001\)/);
+  assert.match(state.review(), /Next movie/);
+  dom.window.close();
 });
 
 for (const kind of ['catalog', 'browse']) {

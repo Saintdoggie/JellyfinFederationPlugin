@@ -109,9 +109,10 @@ namespace Jellyfin.Plugin.Federation.Services
     /// <summary>
     /// Viewer side: tells each friend what this server's viewers are watching of
     /// theirs. Start and stop go out at once; progress every 15 s, or sooner on
-    /// pause, resume or a seek. One ordered queue, never blocking playback.
+    /// pause, resume or a seek. Ordered queues never block playback; anonymous
+    /// borrowed receipts travel separately from direct friend reports.
     /// </summary>
-    public sealed class FederationViewerReporter : IHostedService
+    public sealed partial class FederationViewerReporter : IHostedService
     {
         internal static readonly TimeSpan ProgressSpacing = TimeSpan.FromSeconds(15);
         private static readonly TimeSpan UnsupportedBackoff = TimeSpan.FromMinutes(10);
@@ -120,10 +121,10 @@ namespace Jellyfin.Plugin.Federation.Services
         private readonly FederationLibraryManager _federationManager;
         private readonly RemoteTranscodeHandoffs _handoffs;
         private readonly ILogger<FederationViewerReporter> _logger;
-        private readonly ConcurrentDictionary<string, Sent> _sent = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, Sent> _sent = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, DateTime> _unsupported = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, string> _playSessions = new(StringComparer.Ordinal);
-        private Channel<(RemoteServer Server, PeerViewerReport Report)>? _queue;
+        private Channel<(Destination Server, PeerViewerReport Report)>? _queue;
         private CancellationTokenSource? _stopping;
         private Task? _worker;
 
@@ -149,8 +150,10 @@ namespace Jellyfin.Plugin.Federation.Services
         public Task StartAsync(CancellationToken cancellationToken)
         {
             _stopping = new CancellationTokenSource();
-            _queue = Channel.CreateBounded<(RemoteServer, PeerViewerReport)>(new BoundedChannelOptions(500) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true });
-            _worker = Task.Run(() => SendLoopAsync(_queue.Reader, _stopping.Token));
+            _queue = Channel.CreateBounded<(Destination, PeerViewerReport)>(new BoundedChannelOptions(500) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true });
+            _borrowedQueue = Channel.CreateBounded<BorrowedSend>(new BoundedChannelOptions(100) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true });
+            _worker = Task.WhenAll(Task.Run(() => SendLoopAsync(_queue.Reader, _stopping.Token)),
+                Task.Run(() => SendBorrowedAsync(_borrowedQueue.Reader, _stopping.Token)));
             _sessions.PlaybackStart += OnStart;
             _sessions.PlaybackProgress += OnProgress;
             _sessions.PlaybackStopped += OnStopped;
@@ -164,6 +167,7 @@ namespace Jellyfin.Plugin.Federation.Services
             _sessions.PlaybackProgress -= OnProgress;
             _sessions.PlaybackStopped -= OnStopped;
             _queue?.Writer.TryComplete();
+            _borrowedQueue?.Writer.TryComplete();
             _stopping?.Cancel();
             if (_worker != null)
             {
@@ -207,52 +211,77 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
                 }
 
-                if (session == null || item == null || Plugin.Instance?.Configuration?.ShareViewersWithFriends == false)
+                // A live card created for a friend is not a second local viewer.
+                if (session == null || session.UserId == Guid.Empty || Plugin.Instance?.Configuration?.ShareViewersWithFriends != true)
                 {
                     return;
                 }
 
                 var key = ReportKey(session.Id, playSessionId);
-                if (kind == ViewerEvents.Stop)
+                var handoff = _handoffs.HandedOffTo(playSessionId);
+                var source = kind == ViewerEvents.Stop || item == null ? null : ResolveSource(item, session, mediaSourceId, handoff);
+                var server = source == null ? null : _federationManager.GetServer(source.ServerId);
+                BorrowedSend? borrowed = null;
+                if (server is { IsThroughLink: true } && source != null && item != null && handoff == null)
                 {
-                    // Only playbacks already reported are stopped; anything else never reached the friend.
-                    if (_sent.TryRemove(key, out var last))
+                    borrowed = BorrowedGrant(server, source, session.UserId, item.Id, mediaSourceId);
+                    if (borrowed == null) server = null;
+                }
+                else if (server is not { Enabled: true, Kind: ServerKind.Jellyfin, IsThroughLink: false }
+                    || LinkCatalog.IsHiddenLinkedSource(server) || IsUnsupported(server.Id))
+                {
+                    server = null;
+                }
+
+                // Serialize changes of owner with the ordered queue. A change of
+                // server matters even when two copies have identical Jellyfin ids.
+                lock (_sent)
+                {
+                    _sent.TryGetValue(key, out var previous);
+                    if (previous != null && (server?.Id != previous.Server.Id || source?.RemoteItemId != previous.ItemId || previous.Borrowed != borrowed))
                     {
-                        Enqueue(last.Server, Build(kind, key, last.ItemId, session, playSessionId, positionTicks, false, last.Route, last.Server));
+                        _sent.Remove(key);
+                        if (previous.Borrowed is { } old)
+                        {
+                            // The owner keeps one anonymous card per grant. The same
+                            // viewer may be playing that grant on several devices.
+                            var nowUtc = UtcNow();
+                            if (!_sent.Values.Any(s => s.Borrowed == old && nowUtc - s.SentUtc <= FederationRemoteViewerService.Silence))
+                                _borrowedQueue?.Writer.TryWrite(old with { Pulse = old.Pulse with { Stopped = true } });
+                        }
+                        else
+                        {
+                            Enqueue(previous.Server, new PeerViewerReport
+                            {
+                                Event = ViewerEvents.Stop, Key = key, ItemId = previous.ItemId,
+                                PositionTicks = kind == ViewerEvents.Stop ? positionTicks : previous.PositionTicks
+                            });
+                        }
+
+                        previous = null;
                     }
 
-                    return;
-                }
+                    if (server == null || source == null)
+                    {
+                        return;
+                    }
 
-                var source = ResolveSource(item, mediaSourceId);
-                if (source == null)
-                {
-                    return;
-                }
+                    var route = FederatedRoute.Classify(server, session.PlayState?.PlayMethod, handoff != null, FederationPlaybackRoutes.Get(playSessionId));
+                    var now = UtcNow();
+                    if (kind == ViewerEvents.Progress && previous != null && !IsDue(previous, now, positionTicks, isPaused, route))
+                    {
+                        return;
+                    }
 
-                var server = _federationManager.GetServer(source.ServerId);
-                if (server == null || !server.Enabled || server.Kind != ServerKind.Jellyfin || IsUnsupported(server.Id))
-                {
-                    return;
-                }
+                    _sent[key] = new Sent(server, source.RemoteItemId, now, positionTicks, isPaused, route, borrowed);
+                    if (borrowed != null)
+                    {
+                        _borrowedQueue?.Writer.TryWrite(borrowed);
+                        return;
+                    }
 
-                var route = FederatedRoute.Classify(server, session.PlayState?.PlayMethod, _handoffs.HandedOffTo(playSessionId) != null, FederationPlaybackRoutes.Get(playSessionId));
-                var now = UtcNow();
-                _sent.TryGetValue(key, out var previous);
-                if (kind == ViewerEvents.Progress && previous != null && previous.ItemId == source.RemoteItemId && !IsDue(previous, now, positionTicks, isPaused, route))
-                {
-                    return;
+                    Enqueue(server, Build(previous == null ? ViewerEvents.Start : ViewerEvents.Progress, key, source.RemoteItemId, session, playSessionId, positionTicks, isPaused, route, server));
                 }
-
-                var sendKind = previous == null || previous.ItemId != source.RemoteItemId ? ViewerEvents.Start : ViewerEvents.Progress;
-                if (previous != null && previous.ItemId != source.RemoteItemId)
-                {
-                    // Next episode in the same session: close the old one on its owner first.
-                    Enqueue(previous.Server, Build(ViewerEvents.Stop, key, previous.ItemId, session, playSessionId, previous.PositionTicks, false, previous.Route, previous.Server));
-                }
-
-                _sent[key] = new Sent(server, source.RemoteItemId, now, positionTicks, isPaused, route);
-                Enqueue(server, Build(sendKind, key, source.RemoteItemId, session, playSessionId, positionTicks, isPaused, route, server));
             }
             catch (Exception ex)
             {
@@ -284,26 +313,40 @@ namespace Jellyfin.Plugin.Federation.Services
             return Math.Abs(position - expected) > TimeSpan.FromSeconds(10).Ticks;
         }
 
-        private FederatedSource? ResolveSource(BaseItem item, string? mediaSourceId)
+        private FederatedSource? ResolveSource(BaseItem item, SessionInfo session, string? mediaSourceId, string? handoff)
         {
             var key = FederationLibraryManager.GetFederationKey(item);
             var entry = key == null ? null : _federationManager.Cache.GetEntryByKey(key);
-            return entry == null ? null : PlayedSource(entry, item.Id, mediaSourceId, _federationManager.GetPlaybackSource(entry));
+            if (entry == null) return null;
+            var sources = entry.GetSourcesSnapshot();
+            if (handoff != null)
+            {
+                return sources.FirstOrDefault(s => s.ServerId == handoff);
+            }
+
+            // A selector is a hint for the UI, not evidence of where to send a
+            // viewer's name. Never substitute the highest-ranked friend here.
+            if (!string.IsNullOrEmpty(mediaSourceId) && !(Guid.TryParse(mediaSourceId, out var id) && id == item.Id))
+            {
+                var named = sources.FirstOrDefault(s => string.Equals(FederationMediaSourceProvider.BuildSourceId(s), mediaSourceId, StringComparison.OrdinalIgnoreCase));
+                if (named != null) return named;
+                var grant = PeerPlaybackGrants.FindDirect(session.UserId, item.Id, mediaSourceId)
+                    ?? PeerPlaybackGrants.Find(session.UserId, item.Id, mediaSourceId);
+                return grant == null ? null : sources.FirstOrDefault(s => s.ServerId == grant.ServerId && s.RemoteItemId == grant.RemoteItemId);
+            }
+
+            if (ViewerCopyBinding.Shared.Find(session.UserId, session.DeviceId, item.Id) is { } bound)
+            {
+                return sources.FirstOrDefault(s => SourceCandidateFactory.Key(s) == bound.CopyKey);
+            }
+
+            // Non-smart playback may use the signed static path instead of a
+            // device binding. Check the actual persisted path, not today's rank.
+            if (sources.Length == 1) return sources[0];
+            return string.IsNullOrEmpty(item.Path) ? null : sources.FirstOrDefault(s =>
+                _federationManager.IsStoredStaticPathCurrent(item.Path, _federationManager.BuildStaticPath(entry, s), TimeSpan.Zero));
         }
 
-        /// <summary>
-        /// The friend's copy a playback uses: the media source id is the item's
-        /// own id for the primary copy, or a hash of friend and remote id for the
-        /// others (see <see cref="FederationMediaSourceProvider.BuildSourceId"/>).
-        /// </summary>
-        /// <param name="entry">The catalog entry of the title.</param>
-        /// <param name="itemId">The local item id.</param>
-        /// <param name="mediaSourceId">The media source the player reported.</param>
-        /// <param name="defaultSource">
-        /// The copy the item's own id plays right now (the shared selector's answer).
-        /// It is not always the first by priority: a faster or better copy can be
-        /// the default, and the label must name the server actually playing.
-        /// </param>
         /// <summary>
         /// The copy the title's own id plays for this viewer's device, when the
         /// device-aware choice bound one (see <see cref="ViewerCopyBinding"/>); null otherwise.
@@ -356,16 +399,27 @@ namespace Jellyfin.Plugin.Federation.Services
         internal static string ReportKey(string sessionId, string? playSessionId)
             => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sessionId + "|" + (playSessionId ?? string.Empty)))).Substring(0, 24).ToLowerInvariant();
 
+        // RemoteServer objects may be edited in place while a report waits.
+        private readonly record struct Destination(string Id, string FederationId, string Url, string ApiKey);
+
         private void Enqueue(RemoteServer server, PeerViewerReport report)
-            => _queue?.Writer.TryWrite((server, report));
+            => _queue?.Writer.TryWrite((new Destination(server.Id, server.FederationId, server.Url, server.ApiKey), report));
 
         private bool IsUnsupported(string serverId)
             => _unsupported.TryGetValue(serverId, out var until) && until > UtcNow();
 
-        private async Task SendLoopAsync(ChannelReader<(RemoteServer Server, PeerViewerReport Report)> reader, CancellationToken token)
+        private async Task SendLoopAsync(ChannelReader<(Destination Server, PeerViewerReport Report)> reader, CancellationToken token)
         {
             await foreach (var (server, report) in reader.ReadAllAsync(token).ConfigureAwait(false))
             {
+                var current = _federationManager.GetServer(server.Id);
+                if (current is not { Enabled: true, Kind: ServerKind.Jellyfin, IsThroughLink: false }
+                    || current.FederationId != server.FederationId || current.Url != server.Url || current.ApiKey != server.ApiKey
+                    || Plugin.Instance?.Configuration?.ShareViewersWithFriends != true)
+                {
+                    continue;
+                }
+
                 var client = _federationManager.GetClient(server.Id);
                 if (client == null || IsUnsupported(server.Id))
                 {
@@ -391,13 +445,13 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
                 else if (status is not (>= 200 and < 300) and not 0)
                 {
-                    _logger.LogDebug("[Federation] {Friend} did not accept a viewer report (HTTP {Status})", server.Name, status);
+                    _logger.LogDebug("[Federation] {Friend} did not accept a viewer report (HTTP {Status})", current.Name, status);
                 }
             }
         }
 
         /// <summary>The last report sent for one playback.</summary>
-        internal sealed record Sent(RemoteServer Server, Guid ItemId, DateTime SentUtc, long? PositionTicks, bool IsPaused, string Route);
+        internal sealed record Sent(RemoteServer Server, Guid ItemId, DateTime SentUtc, long? PositionTicks, bool IsPaused, string Route, BorrowedSend? Borrowed = null);
     }
 
     /// <summary>
@@ -407,9 +461,10 @@ namespace Jellyfin.Plugin.Federation.Services
     /// recorded against anyone's watch history here. A viewer that goes quiet
     /// for 90 s is stopped.
     /// </summary>
-    public sealed class FederationRemoteViewerService : IHostedService
+    public sealed partial class FederationRemoteViewerService : IHostedService
     {
         internal static readonly TimeSpan Silence = TimeSpan.FromSeconds(90);
+        internal const string DeviceIdPrefix = "federation-viewer-";
 
         private readonly ISessionManager _sessions;
         private readonly ILibraryManager _libraryManager;
@@ -453,6 +508,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             _sweep?.Dispose();
             _sweep = null;
+            _openedOriginals.Clear();
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
@@ -485,7 +541,12 @@ namespace Jellyfin.Plugin.Federation.Services
         /// Applies one report from <paramref name="caller"/>. Returns the HTTP
         /// status for the friend.
         /// </summary>
-        public async Task<int> ReceiveAsync(RemoteServer caller, PeerViewerReport report, string? remoteAddress)
+        public Task<int> ReceiveAsync(RemoteServer caller, PeerViewerReport report, string? remoteAddress)
+            => ReceiveAsync(caller, report, remoteAddress, caller);
+
+        // For a linked original, verify the viewer against their own server,
+        // but check file permissions on the authenticated owner-to-owner link.
+        internal async Task<int> ReceiveAsync(RemoteServer caller, PeerViewerReport report, string? remoteAddress, RemoteServer sharingWith)
         {
             if (Plugin.Instance?.Configuration?.ShowFriendsViewers == false)
             {
@@ -522,7 +583,9 @@ namespace Jellyfin.Plugin.Federation.Services
                     return 404;
                 }
 
-                if (!_peerAccess.IsItemVisible(caller, report.ViewerId, item.Id))
+                if (!_peerAccess.IsItemVisible(sharingWith, caller == sharingWith ? report.ViewerId : null, item.Id)
+                    || (caller != sharingWith && (!sharingWith.Enabled || !sharingWith.Linked || !LinkCatalog.SendsThere(sharingWith)
+                        || caller.ViaLinkedServerId != sharingWith.Id || !caller.Enabled)))
                 {
                     return 403;
                 }
@@ -645,7 +708,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// report to another friend's or a local device session.
         /// </summary>
         internal static string DeviceIdFor(RemoteServer caller, PeerViewerReport report)
-            => "federation-viewer-" + caller.Id + "-" + (Clean(report.DeviceId, 96) ?? report.Key);
+            => DeviceIdPrefix + caller.Id + "-" + (Clean(report.DeviceId, 96) ?? report.Key);
 
         private async Task SweepAsync()
         {

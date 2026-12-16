@@ -4,6 +4,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Data;
@@ -30,7 +31,7 @@ namespace Jellyfin.Plugin.Federation.Api
     /// </summary>
     [ApiController]
     [Route("Plugins/Federation")]
-    public class FederationController : ControllerBase
+    public partial class FederationController : ControllerBase
     {
         /// <summary>
         /// The first plugin version whose Peer/* endpoints accept a scoped
@@ -505,12 +506,6 @@ namespace Jellyfin.Plugin.Federation.Api
                     // legacy persisted field empty on ordinary configuration saves.
                     config.InternalRelayApiKey = string.Empty;
 
-                    // Same class of field again: the hide list is managed exclusively
-                    // through the HiddenItems/* endpoints (the item detail page's Hide
-                    // chip, and Unhide in the config page's own Hidden Items section),
-                    // never sent as part of the main Save form - without this, saving
-                    // any unrelated setting would silently un-hide everything.
-                    config.HiddenFederatedItemIds = existing.HiddenFederatedItemIds;
                     config.IncomingFilter = existing.IncomingFilter ?? new IncomingContentFilter();
                     config.MigratedIncomingFilterV12 = existing.MigratedIncomingFilterV12;
 
@@ -592,7 +587,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 var retired = FederationLibraryTargets.Collapse(config, folders, _cache);
 
                 _logger.LogInformation("[Federation] Updating configuration with {ServerCount} servers", config.RemoteServers?.Count ?? 0);
-                Plugin.Instance?.UpdateConfiguration(config);
+                Plugin.Instance?.UpdateConfigurationPreservingHiddenItems(config);
                 _clientFactory.InvalidateAll();
                 SyncRefreshTaskTrigger();
 
@@ -1903,6 +1898,13 @@ namespace Jellyfin.Plugin.Federation.Api
             if (_remoteViewers == null || body == null)
             {
                 return NotFound();
+            }
+
+            // A sibling's original is served through here, but the live card
+            // belongs only to the server holding the file. Never fan it out.
+            if (FederationLibraryManager.GetFederationKey(_libraryManager.GetItemById(body.ItemId)) != null)
+            {
+                return await RouteLinkedViewerAsync(caller, body, HttpContext.RequestAborted).ConfigureAwait(false);
             }
 
             return StatusCode(await _remoteViewers.ReceiveAsync(caller, body, RemoteIp()).ConfigureAwait(false));
@@ -3560,7 +3562,9 @@ namespace Jellyfin.Plugin.Federation.Api
             // media kind, download purpose, Auto-selection authority, or claimed
             // user invalidates it. A play signature must not authorize downloads
             // or switching to a sibling source.
-            if (!_federationManager.ValidateProxySignature(serverId, itemGuid, audio, requestingUserId, sig, download, auto))
+            var revision = Request.Query["linkedRevision"].ToString();
+            if ((revision.Length != 0 && (!ValidDigest(revision) || auto || download))
+                || !_federationManager.ValidateProxySignature(serverId, itemGuid, audio, requestingUserId, sig, DateTimeOffset.UtcNow, download, auto, revision))
             {
                 return StatusCode(StatusCodes.Status403Forbidden);
             }
@@ -3577,7 +3581,7 @@ namespace Jellyfin.Plugin.Federation.Api
             var entry = cacheKey == null ? null : _federationManager.Cache.GetEntryByKey(cacheKey);
             if (entry == null || !entry.GetSourcesSnapshot().Any(source =>
                 string.Equals(source.ServerId, serverId, StringComparison.OrdinalIgnoreCase)
-                && source.RemoteItemId == itemGuid))
+                && source.RemoteItemId == itemGuid && (source.LinkedRevision ?? string.Empty) == revision))
             {
                 return NotFound();
             }
@@ -3686,7 +3690,7 @@ namespace Jellyfin.Plugin.Federation.Api
         /// </summary>
         [HttpPost("PlaybackToken")]
         [AllowAnonymous]
-        public IActionResult IssuePlaybackToken([FromBody] IssuePlaybackTokenRequest? request)
+        public async Task<IActionResult> IssuePlaybackToken([FromBody] IssuePlaybackTokenRequest? request)
         {
             var caller = FederationTokenAuth.ResolveCaller(Request);
             if (caller == null)
@@ -3714,7 +3718,9 @@ namespace Jellyfin.Plugin.Federation.Api
                 return BadRequest(new { error = "Invalid item id" });
             }
 
-            if (!_peerAccess.IsItemVisible(caller, remoteUserId, itemGuid))
+            LinkedCopy? linked = null;
+            if (!_peerAccess.IsItemVisible(caller, remoteUserId, itemGuid) && (request?.Purpose is "Download" or "BulkDownload"
+                || (linked = await ConfirmLinkedAsync(caller, remoteUserId, itemGuid, HttpContext.RequestAborted).ConfigureAwait(false)) == null))
             {
                 return StatusCode(StatusCodes.Status403Forbidden);
             }
@@ -3776,11 +3782,19 @@ namespace Jellyfin.Plugin.Federation.Api
                 });
             }
 
-            if (!_playbackTokens.TryIssue(itemGuid.ToString("N"), caller.FederationId, purpose, remoteUserId, out var token, out var mintRetryAfter))
+            if (!_playbackTokens.TryIssue(itemGuid.ToString("N"), caller.FederationId, purpose, remoteUserId, out var token, out var mintRetryAfter, linked?.Scope))
             {
                 var retrySeconds = Math.Max(1, (int)Math.Ceiling(mintRetryAfter.TotalSeconds));
                 Response.Headers.RetryAfter = retrySeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 return StatusCode(StatusCodes.Status429TooManyRequests, new { error = "Too many new playback tokens. Try again later.", retryAfterSeconds = retrySeconds });
+            }
+
+            if (linked != null)
+            {
+                // This capability opens only the checked original or artwork,
+                // never the native conversion gateway or the download routes.
+                return Ok(new { token, expiresUtc = DateTime.UtcNow.Add(FederationPlaybackTokenService.GetLifetime(purpose, viewerBound)),
+                    purpose = purpose.ToString(), linkedOriginal = true, linkedRevision = linked.Revision, remoteTranscode = false });
             }
 
             return Ok(new
@@ -3854,14 +3868,15 @@ namespace Jellyfin.Plugin.Federation.Api
             var tokens = new List<object>(distinct.Count);
             foreach (var rawId in distinct)
             {
+                LinkedCopy? linked = null;
                 if (!Guid.TryParse(rawId, out var itemGuid)
-                    || !_peerAccess.IsItemVisible(caller, remoteUserId, itemGuid))
+                    || (!_peerAccess.IsItemVisible(caller, remoteUserId, itemGuid) && (linked = LinkedSource(caller, remoteUserId, itemGuid)) == null))
                 {
                     tokens.Add(new { itemId = rawId, token = (string?)null });
                     continue;
                 }
 
-                if (!_playbackTokens.TryIssue(itemGuid.ToString("N"), caller.FederationId, FederationTokenPurpose.Image, remoteUserId, out var token, out _))
+                if (!_playbackTokens.TryIssue(itemGuid.ToString("N"), caller.FederationId, FederationTokenPurpose.Image, remoteUserId, out var token, out _, linked?.Scope))
                 {
                     return StatusCode(StatusCodes.Status429TooManyRequests, new { error = "Too many new image tokens. Try again later." });
                 }
@@ -4045,9 +4060,16 @@ namespace Jellyfin.Plugin.Federation.Api
                 return BadRequest("Invalid item id");
             }
 
+            LinkedCopy? linked = null;
             if (!IsStreamTokenAuthorized(token, itemGuid, download))
             {
-                return StatusCode(StatusCodes.Status403Forbidden);
+                if (download || !IsLinkedPlaybackToken(token, itemGuid, out var scope)
+                    || ResolveStreamFriend(token, itemGuid, out var user) is not { } recipient
+                    || (linked = await ConfirmLinkedAsync(recipient, user, itemGuid, cancellationToken).ConfigureAwait(false)) == null
+                    || linked.Scope != scope)
+                {
+                    return StatusCode(StatusCodes.Status403Forbidden);
+                }
             }
 
             if (download)
@@ -4078,6 +4100,27 @@ namespace Jellyfin.Plugin.Federation.Api
                 }
             }
 
+            if (linked != null)
+            {
+                if (limited == null || !StillLinked(limited, limitRemoteUserId, linked)) return StatusCode(403);
+                if (capMbps is > 0 || (!string.IsNullOrEmpty(mediaSourceId) && (!Guid.TryParse(mediaSourceId, out var selected) || selected != itemGuid)))
+                    return Conflict("A linked original must be requested as stored.");
+                var url = await LinkedUrlAsync(limited, limitRemoteUserId, linked, false, cancellationToken).ConfigureAwait(false);
+                if (url == null) return StatusCode(403);
+                if (HttpMethods.IsGet(Request.Method) && Guid.TryParse(limitRemoteUserId, out var viewer))
+                {
+                    Response.OnStarting(() =>
+                    {
+                        if (Response.StatusCode is 200 or 206 && Response.ContentLength != 0)
+                            ViewerPins.Opened(limited.Id, viewer, itemGuid, linked.Scope);
+                        return Task.CompletedTask;
+                    });
+                }
+                await RelayWithDataLimitAsync(limited, cancellationToken, ct => _streamHandler.HandleDirectGatewayAsync(
+                    url + (audio ? "&audio=true" : string.Empty), Request, Response, ct)).ConfigureAwait(false);
+                return new EmptyResult();
+            }
+
             var appliedCap = audio || download ? null : capMbps;
             if (appliedCap is > 0 && (limited?.AllowRemoteTranscode != true
                 || !Services.TranscodePolicy.FriendsMayConvertHere(Plugin.Instance?.Configuration)))
@@ -4090,6 +4133,7 @@ namespace Jellyfin.Plugin.Federation.Api
             var internalRelayKey = await _friends.GetOrCreateInternalRelayApiKeyAsync().ConfigureAwait(false);
             var localUrl = _federationManager.GetInternalPlaybackBaseUrl();
             var loopbackUrl = FederationLibraryManager.BuildDirectGatewayLoopbackUrl(localUrl, itemGuid, audio, appliedCap, maxHeight, mediaSourceId);
+            ObserveBorrowedOriginal(limited, itemGuid, token, limitRemoteUserId, download, appliedCap, mediaSourceId);
 
             await RelayWithDataLimitAsync(limited, cancellationToken, ct =>
                 !download && appliedCap is not > 0
@@ -4117,7 +4161,7 @@ namespace Jellyfin.Plugin.Federation.Api
         {
             remoteUserId = null;
             RemoteServer? friend = null;
-            if (_playbackTokens.TryValidate(token, itemGuid.ToString("N"), out var ownerId, out _, out remoteUserId))
+            if (_playbackTokens.TryReadScope(token, itemGuid.ToString("N"), out var ownerId, out _, out remoteUserId, out _))
             {
                 friend = _friends.FindByFederationId(ownerId);
             }
@@ -4454,7 +4498,16 @@ namespace Jellyfin.Plugin.Federation.Api
 
             if (!IsImageTokenAuthorized(token, itemGuid))
             {
-                return StatusCode(StatusCodes.Status403Forbidden);
+                if (!_playbackTokens.TryReadScope(token, itemGuid.ToString("N"), out var ownerId, out var purpose, out var user, out var scope)
+                    || !FederationPlaybackTokenService.AllowsDirectImage(purpose)
+                    || _friends.FindByFederationId(ownerId) is not { } recipient || !IsLinkFriendOrNotLinked(recipient)
+                    || await ConfirmLinkedAsync(recipient, user, itemGuid, cancellationToken).ConfigureAwait(false) is not { } linked
+                    || scope != linked.Scope || !Enum.TryParse<MediaBrowser.Model.Entities.ImageType>(imageType, true, out var type) || !Enum.IsDefined(type)) return StatusCode(403);
+                var url = await LinkedUrlAsync(recipient, user, linked, true, cancellationToken, type.ToString(), index).ConfigureAwait(false);
+                if (url == null) return StatusCode(403);
+                if (maxWidth is > 0) url += $"&maxWidth={Math.Clamp(maxWidth.Value, 64, 4096)}";
+                await _streamHandler.HandleDirectGatewayAsync(url, Request, Response, cancellationToken).ConfigureAwait(false);
+                return new EmptyResult();
             }
 
             var internalRelayKey = await _friends.GetOrCreateInternalRelayApiKeyAsync().ConfigureAwait(false);
@@ -4777,7 +4830,8 @@ namespace Jellyfin.Plugin.Federation.Api
 
             var remoteUserId = RequestingRemoteUserId();
             var items = _libraryManager.GetVirtualFolders()
-                .Where(f => !LibraryProvisioningService.IsEntirelyFederatedFolder(f, LibraryProvisioningService.GetFederationRoot()))
+                .Where(f => !LibraryProvisioningService.IsEntirelyFederatedFolder(f, LibraryProvisioningService.GetFederationRoot())
+                    || (MayReadLinkedTitles(caller) && HasLinkedMapping(f.Name)))
                 .Where(f => _peerAccess.IsLibraryVisible(caller, remoteUserId, f.ItemId))
                 .Select(f => new
                 {
@@ -5053,6 +5107,11 @@ namespace Jellyfin.Plugin.Federation.Api
                 }
 
                 var rawCount = rows.Count;
+                var linked = await ReadLinkedRowsAsync(caller, remoteUserId, rows.Select(row => row.Node), cancellationToken).ConfigureAwait(false);
+                if (linked == null)
+                {
+                    return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "A linked catalog is unavailable. Retry the sync." });
+                }
 
                 // Removing each kept node detaches it from the fetched page's
                 // array, so it can be re-parented into the response array below
@@ -5068,7 +5127,8 @@ namespace Jellyfin.Plugin.Federation.Api
                         continue;
                     }
 
-                    if (_peerAccess.IsItemVisible(caller, remoteUserId, itemGuid))
+                    var fromLink = linked.TryGetValue(itemGuid, out var native);
+                    if (fromLink || _peerAccess.IsItemVisible(caller, remoteUserId, itemGuid))
                     {
                         if (remainingSkip > 0)
                         {
@@ -5088,13 +5148,14 @@ namespace Jellyfin.Plugin.Federation.Api
                         }
 
                         items.Remove(item);
-                        if (compact && item is System.Text.Json.Nodes.JsonObject compactable)
+                        var outgoing = fromLink ? native : item;
+                        if (compact && outgoing is System.Text.Json.Nodes.JsonObject compactable)
                         {
                             PeerCatalogWire.CompactItem(compactable);
                             if (index)
                             {
                                 var hash = PeerCatalogWire.ItemHash(compactable);
-                                if (useRememberedHashes && stable!.Etags.TryGetValue(itemGuid, out var etag))
+                                if (!fromLink && useRememberedHashes && stable!.Etags.TryGetValue(itemGuid, out var etag))
                                 {
                                     if (IndexHashes.Count >= IndexHashCapacity)
                                     {
@@ -5114,7 +5175,7 @@ namespace Jellyfin.Plugin.Federation.Api
                             }
                         }
 
-                        pageItems.Add(item);
+                        pageItems.Add(outgoing);
                         if (pageItems.Count >= target)
                         {
                             break;
@@ -5203,7 +5264,7 @@ namespace Jellyfin.Plugin.Federation.Api
 
             if (!_peerAccess.IsItemVisible(caller, RequestingRemoteUserId(), itemGuid))
             {
-                return NotFound();
+                return await LinkedItemAsync(caller, RequestingRemoteUserId(), itemGuid, false, cancellationToken).ConfigureAwait(false);
             }
 
             var userId = ResolveInternalQueryUserId();
@@ -5251,7 +5312,7 @@ namespace Jellyfin.Plugin.Federation.Api
 
             if (!_peerAccess.IsItemVisible(caller, RequestingRemoteUserId(), itemGuid))
             {
-                return NotFound();
+                return await LinkedItemAsync(caller, RequestingRemoteUserId(), itemGuid, true, cancellationToken).ConfigureAwait(false);
             }
 
             var userId = ResolveInternalQueryUserId();
@@ -5565,30 +5626,85 @@ namespace Jellyfin.Plugin.Federation.Api
                 return NotFound(new { success = false, message = "Not a federated item" });
             }
 
-            var config = Plugin.Instance?.Configuration;
-            if (config != null)
+            if (Plugin.Instance is not { } plugin)
             {
-                config.HiddenFederatedItemIds ??= new List<string>();
-                if (!config.HiddenFederatedItemIds.Contains(key, StringComparer.OrdinalIgnoreCase))
+                return StatusCode(503, new { success = false, message = "Federation is unavailable" });
+            }
+
+            plugin.UpdateHiddenItems(new[] { key });
+            RemoveHiddenListing(item, key);
+            return Ok(new { success = true });
+        }
+
+        /// <summary>
+        /// Hides up to 200 exact incoming movie or series IDs in a single save.
+        /// Only receiver-side listings are removed; no media files or sources are changed.
+        /// </summary>
+        [HttpPost("HiddenItems/HideBatch")]
+        [Authorize(Policy = "RequiresElevation")]
+        public ActionResult<HideItemsResult> HideItems([FromBody] HideItemsBody body)
+        {
+            if (body?.ItemIds is not { Length: > 0 and <= 200 } rawIds
+                || rawIds.Any(id => !Guid.TryParse(id, out var parsed) || parsed == Guid.Empty))
+            {
+                return BadRequest(new { message = "Supply 1–200 valid item IDs" });
+            }
+
+            if (Plugin.Instance is not { } plugin)
+            {
+                return StatusCode(503, new { message = "Federation is unavailable" });
+            }
+
+            var listings = new List<(MediaBrowser.Controller.Entities.BaseItem Item, string Key)>();
+            var missing = new List<Guid>();
+            var unavailable = new List<Guid>();
+            foreach (var id in rawIds.Select(Guid.Parse).Distinct())
+            {
+                var item = _libraryManager.GetItemById(id);
+                if (item == null)
                 {
-                    config.HiddenFederatedItemIds.Add(key);
-                    Plugin.Instance?.SaveConfiguration();
+                    missing.Add(id);
+                }
+                else if (item is MediaBrowser.Controller.Entities.Movies.Movie or MediaBrowser.Controller.Entities.TV.Series
+                    && FederationLibraryManager.GetFederationKey(item) is { } key)
+                {
+                    listings.Add((item, key));
+                }
+                else
+                {
+                    unavailable.Add(id);
                 }
             }
 
+            // A retry after a lost response should still confirm IDs that were already hidden.
+            var alreadyHidden = missing.Count == 0 ? new HashSet<Guid>()
+                : (plugin.Configuration.HiddenFederatedItemIds ?? new List<string>())
+                    .Select(_cache.GetEntryByKey).OfType<FederatedCacheEntry>()
+                    .Where(entry => entry.ItemType is "Movie" or "Series")
+                    .Select(_federationManager.ComputeItemId).ToHashSet();
+
+            plugin.UpdateHiddenItems(listings.Select(entry => entry.Key));
+            foreach (var (item, key) in listings)
+            {
+                RemoveHiddenListing(item, key);
+            }
+
+            return Ok(new HideItemsResult(
+                listings.Select(entry => entry.Item.Id).Concat(missing.Where(alreadyHidden.Contains)).Select(id => id.ToString("N")).ToArray(),
+                unavailable.Concat(missing.Where(id => !alreadyHidden.Contains(id))).Select(id => id.ToString("N")).ToArray()));
+        }
+
+        private void RemoveHiddenListing(MediaBrowser.Controller.Entities.BaseItem item, string key)
+        {
             try
             {
-                _libraryManager.DeleteItem(item, new MediaBrowser.Controller.Library.DeleteOptions { DeleteFileLocation = false });
+                _libraryManager.DeleteItem(item, new DeleteOptions { DeleteFileLocation = false });
             }
             catch (Exception ex)
             {
-                // The hide list entry is already saved either way, so the next
-                // reconciliation pass will remove it even if this immediate delete
-                // failed for some reason - log and report success on that basis.
+                // The saved key also removes the listing on the next reconciliation pass.
                 _logger.LogWarning(ex, "[Federation] Hid {Key} but could not delete the local item immediately; it will be removed on the next sync", key);
             }
-
-            return Ok(new { success = true });
         }
 
         /// <summary>
@@ -5629,16 +5745,9 @@ namespace Jellyfin.Plugin.Federation.Api
         [Authorize(Policy = "RequiresElevation")]
         public IActionResult UnhideItem([FromBody] UnhideItemBody body)
         {
-            var config = Plugin.Instance?.Configuration;
-            if (config?.HiddenFederatedItemIds == null || string.IsNullOrEmpty(body?.Key))
+            if (!string.IsNullOrEmpty(body?.Key))
             {
-                return Ok(new { success = true });
-            }
-
-            var removed = config.HiddenFederatedItemIds.RemoveAll(k => string.Equals(k, body.Key, StringComparison.OrdinalIgnoreCase));
-            if (removed > 0)
-            {
-                Plugin.Instance?.SaveConfiguration();
+                Plugin.Instance?.UpdateHiddenItems(Array.Empty<string>(), remove: body.Key);
             }
 
             return Ok(new { success = true });
@@ -7725,6 +7834,12 @@ namespace Jellyfin.Plugin.Federation.Api
         /// <summary>Gets or sets the user's display name, for logging only.</summary>
         public string? RemoteUserName { get; set; }
     }
+
+    public record HideItemsBody(string[] ItemIds);
+
+    public record HideItemsResult(
+        [property: JsonPropertyName("hiddenItemIds")] string[] HiddenItemIds,
+        [property: JsonPropertyName("unavailableItemIds")] string[] UnavailableItemIds);
 
     public class HideItemBody
     {

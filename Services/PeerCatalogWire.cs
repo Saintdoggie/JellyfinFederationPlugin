@@ -31,7 +31,7 @@ internal static class PeerCatalogWire
         "PremiereDate", "DateCreated", "ProductionYear", "RunTimeTicks", "Container",
         "MediaSources", "MediaStreams", "Album", "AlbumId", "AlbumArtist", "Artists", "BackdropImageTags",
         "Genres", "ImageTags", "IndexNumber", "ParentIndexNumber", "People", "ProviderIds",
-        "SeasonId", "SeasonName", "SeriesId", "SeriesName", "Studios", "Tags"
+        "SeasonId", "SeasonName", "SeriesId", "SeriesName", "Studios", "Tags", "LinkedRevision"
     };
 
     private static readonly HashSet<string> MediaSourceFields = new(StringComparer.Ordinal)

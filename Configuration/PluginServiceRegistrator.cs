@@ -74,6 +74,7 @@ namespace Jellyfin.Plugin.Federation.Configuration
             serviceCollection.AddHostedService(sp => sp.GetRequiredService<FederationViewerReporter>());
             serviceCollection.AddSingleton<FederationRemoteViewerService>();
             serviceCollection.AddHostedService(sp => sp.GetRequiredService<FederationRemoteViewerService>());
+            FederationViewerActivityLog.Register(serviceCollection);
             serviceCollection.AddSingleton<FederationQualityAdvisorService>();
             serviceCollection.TryAddSingleton<IFederationPostSyncExport, NoopFederationPostSyncExport>();
             serviceCollection.TryAddSingleton<IPlexCompanionIntegration, UnavailablePlexCompanionIntegration>();

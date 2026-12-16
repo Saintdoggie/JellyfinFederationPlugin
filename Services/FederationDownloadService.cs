@@ -606,16 +606,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 // same outcome an admin hiding it by hand already gets.
                 try
                 {
-                    var config = Plugin.Instance?.Configuration;
-                    if (config != null)
-                    {
-                        config.HiddenFederatedItemIds ??= new List<string>();
-                        if (!config.HiddenFederatedItemIds.Contains(entry.Key, StringComparer.OrdinalIgnoreCase))
-                        {
-                            config.HiddenFederatedItemIds.Add(entry.Key);
-                            Plugin.Instance?.SaveConfiguration();
-                        }
-                    }
+                    Plugin.Instance?.UpdateHiddenItems(new[] { entry.Key });
                 }
                 catch (Exception ex)
                 {

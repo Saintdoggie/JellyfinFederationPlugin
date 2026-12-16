@@ -547,8 +547,11 @@ namespace Jellyfin.Plugin.Federation.Services
             var userFlag = string.IsNullOrEmpty(requestingUserId) ? string.Empty : $"&requestingUserId={Uri.EscapeDataString(requestingUserId)}";
             var downloadFlag = download ? "&download=true" : string.Empty;
             var autoFlag = autoSelect ? "&auto=true" : string.Empty;
-            var signature = CreateProxySignature(src.ServerId, src.RemoteItemId, IsAudioType(itemType), requestingUserId, download, autoSelect);
-            return $"{localUrl}/Plugins/Federation/Stream?serverId={Uri.EscapeDataString(src.ServerId)}&itemId={src.RemoteItemId:N}{audioFlag}{userFlag}{downloadFlag}{autoFlag}&sig={signature}";
+            var revision = src.LinkedRevision;
+            if (revision != null && (download || autoSelect)) return null;
+            var revisionFlag = revision == null ? string.Empty : "&linkedRevision=" + Uri.EscapeDataString(revision);
+            var signature = CreateProxySignature(src.ServerId, src.RemoteItemId, IsAudioType(itemType), requestingUserId, DateTimeOffset.UtcNow, download, autoSelect, revision);
+            return $"{localUrl}/Plugins/Federation/Stream?serverId={Uri.EscapeDataString(src.ServerId)}&itemId={src.RemoteItemId:N}{audioFlag}{userFlag}{downloadFlag}{autoFlag}{revisionFlag}&sig={signature}";
         }
 
         /// <summary>
@@ -577,7 +580,8 @@ namespace Jellyfin.Plugin.Federation.Services
             string? requestingUserId,
             DateTimeOffset utcNow,
             bool download = false,
-            bool autoSelect = false)
+            bool autoSelect = false,
+            string? linkedRevision = null)
         {
             var server = GetServer(serverId);
             if (server == null || !server.Enabled || string.IsNullOrEmpty(server.ApiKey))
@@ -587,7 +591,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
             var normalizedUser = Guid.TryParse(requestingUserId, out var userGuid) ? userGuid.ToString("N") : string.Empty;
             var expUnixHour = GetUtcUnixHour(utcNow) + ProxySignatureLifetimeHours;
-            var payload = BuildV2ProxySignaturePayload(serverId, remoteItemId, isAudio, normalizedUser, expUnixHour, download, autoSelect);
+            var payload = BuildV2ProxySignaturePayload(serverId, remoteItemId, isAudio, normalizedUser, expUnixHour, download, autoSelect, linkedRevision);
             return $"{ComputeProxySignatureMac(server.ApiKey, payload)}.{expUnixHour}";
         }
 
@@ -617,7 +621,8 @@ namespace Jellyfin.Plugin.Federation.Services
             string? signature,
             DateTimeOffset utcNow,
             bool download = false,
-            bool autoSelect = false)
+            bool autoSelect = false,
+            string? linkedRevision = null)
         {
             if (string.IsNullOrEmpty(signature)
                 || (!string.IsNullOrEmpty(requestingUserId) && !Guid.TryParse(requestingUserId, out _)))
@@ -649,7 +654,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 if (hexOk
                     && long.TryParse(signature.AsSpan(65), NumberStyles.None, CultureInfo.InvariantCulture, out var expUnixHour))
                 {
-                    var payload = BuildV2ProxySignaturePayload(serverId, remoteItemId, isAudio, normalizedUser, expUnixHour, download, autoSelect);
+                    var payload = BuildV2ProxySignaturePayload(serverId, remoteItemId, isAudio, normalizedUser, expUnixHour, download, autoSelect, linkedRevision);
                     var expectedMac = ComputeProxySignatureMac(server.ApiKey, payload);
                     var macOk = MacEquals(expectedMac, signature.Substring(0, 64));
                     var notExpired = GetUtcUnixHour(utcNow) < expUnixHour;
@@ -719,7 +724,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 storedSignature,
                 utcNow + minRemaining,
                 IsTrue(query, "download"),
-                IsTrue(query, "auto"));
+                IsTrue(query, "auto"),
+                query.TryGetValue("linkedRevision", out var revision) ? revision.ToString() : null);
 
             static bool IsTrue(Dictionary<string, Microsoft.Extensions.Primitives.StringValues> query, string name)
                 => query.TryGetValue(name, out var value) && string.Equals(value.ToString(), "true", StringComparison.OrdinalIgnoreCase);
@@ -751,8 +757,10 @@ namespace Jellyfin.Plugin.Federation.Services
             string normalizedUser,
             long expUnixHour,
             bool download,
-            bool autoSelect)
-            => $"v2\n{serverId}\n{remoteItemId:N}\n{(isAudio ? "1" : "0")}\n{normalizedUser}\n{expUnixHour}\n{(download ? "1" : "0")}{(autoSelect ? "\n1" : string.Empty)}";
+            bool autoSelect,
+            string? linkedRevision)
+            => $"v2\n{serverId}\n{remoteItemId:N}\n{(isAudio ? "1" : "0")}\n{normalizedUser}\n{expUnixHour}\n{(download ? "1" : "0")}{(autoSelect ? "\n1" : string.Empty)}"
+                + (string.IsNullOrEmpty(linkedRevision) ? string.Empty : "\nlinked:" + linkedRevision);
 
         private static bool MacEquals(string expected, string supplied)
         {

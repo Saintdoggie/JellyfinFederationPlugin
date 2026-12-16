@@ -150,6 +150,50 @@ namespace Jellyfin.Plugin.Federation
             base.SaveConfiguration(CloneWithEncryptedApiKeys(config));
         }
 
+        private readonly object _hiddenItemsLock = new();
+
+        internal void UpdateConfigurationPreservingHiddenItems(PluginConfiguration config)
+        {
+            lock (_hiddenItemsLock)
+            {
+                // Settings saves must not replace a hide selection committed by another request.
+                config.HiddenFederatedItemIds = Configuration.HiddenFederatedItemIds;
+                UpdateConfiguration(config);
+            }
+        }
+
+        internal void UpdateHiddenItems(IEnumerable<string> add, string? remove = null)
+        {
+            lock (_hiddenItemsLock)
+            {
+                var config = Configuration;
+                var previous = config.HiddenFederatedItemIds;
+                var next = new HashSet<string>(previous ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+                var changed = remove != null && next.Remove(remove);
+                foreach (var key in add)
+                {
+                    changed |= next.Add(key);
+                }
+
+                if (!changed)
+                {
+                    return;
+                }
+
+                // Publish a new snapshot so sync and catalog readers can safely enumerate the old one.
+                config.HiddenFederatedItemIds = new List<string>(next);
+                try
+                {
+                    SaveConfiguration();
+                }
+                catch
+                {
+                    config.HiddenFederatedItemIds = previous!;
+                    throw;
+                }
+            }
+        }
+
         private static PluginConfiguration CloneWithEncryptedApiKeys(PluginConfiguration source)
         {
             var clone = JsonSerializer.Deserialize<PluginConfiguration>(JsonSerializer.Serialize(source)) ?? new PluginConfiguration();

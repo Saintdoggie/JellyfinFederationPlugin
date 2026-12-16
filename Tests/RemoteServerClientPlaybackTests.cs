@@ -266,6 +266,19 @@ public class RemoteServerClientPlaybackTests
     }
 
     [Fact]
+    public async Task LinkedOriginal_DoesNotDisableTheFriendsNativeConversions()
+    {
+        var handler = new FakeHttpMessageHandler(playbackTokenJson: """{"token":"test","linkedOriginal":true,"remoteTranscode":false}""");
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("https://friend.example") };
+        var server = new RemoteServer { Id = Guid.NewGuid().ToString(), Name = "Friend", Url = "https://friend.example" };
+        using var client = new RemoteServerClient(server, NullLogger.Instance, http);
+        PeerTranscodeCapability.Record(server.Id, true);
+        var (token, _) = await client.GetPlaybackTokenAsync(Guid.NewGuid().ToString("N"));
+        Assert.NotNull(token);
+        Assert.True(PeerTranscodeCapability.IsAvailable(server.Id));
+    }
+
+    [Fact]
     public async Task GetPlaybackTokenAsync_NoLocalActingUserId_SendsNoHeader()
     {
         var handler = new FakeHttpMessageHandler();

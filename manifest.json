@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "1.0.2.0",
+        "changelog": "1.0.2: Only show live playback on the server supplying the file. Keep remote device connections out of the activity log. Include shared originals from linked servers through the existing friendship, without duplicating direct friends. Includes multi-page Hide titles.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-16T15:24:49Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/1.0.2/Jellyfin.Federation.zip",
+        "checksum": "7ca42841b3d36c5d3bb18c423b013006"
+      },
+      {
         "version": "1.0.0.0",
         "changelog": "1.0.0: First stable core release for Jellyfin 12. Hide Flex-only movies and series without real posters from library grids. Reuse recent successful Flex imports, pace poster requests and share dashboard catalog reads. Explicit refresh remains available.",
         "targetAbi": "12.0.0.0",

@@ -43,7 +43,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             if (!caller.ShareAllLibraries
                 && !(caller.SharedLibraryFolderIds ?? new System.Collections.Generic.List<string>())
-                    .Any(id => FolderIdsEqual(id, libraryFolderId)))
+                    .Any(id => IdsEqual(id, libraryFolderId)))
             {
                 return false;
             }
@@ -58,7 +58,7 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 RemoteUserAccessMode.Blocked => false,
                 RemoteUserAccessMode.AllLibraries => true,
-                RemoteUserAccessMode.CertainLibraries => rule.LibraryFolderIds.Any(id => FolderIdsEqual(id, libraryFolderId)),
+                RemoteUserAccessMode.CertainLibraries => rule.LibraryFolderIds.Any(id => IdsEqual(id, libraryFolderId)),
                 // A CertainItems rule narrows to specific items, not whole
                 // libraries - the library itself stays "visible" so a client can
                 // still browse into it; IsItemVisible is what actually filters
@@ -123,6 +123,17 @@ namespace Jellyfin.Plugin.Federation.Services
                 return false;
             }
 
+            return WithinSharingScope(caller, remoteUserId, itemId, libraryFolderIds);
+        }
+
+        // A linked title uses a local id for library/user policy only. It is
+        // never eligible for the ordinary native export or loopback gateway.
+        internal bool WithinLinkedScope(RemoteServer caller, string? remoteUserId, BaseItem item)
+            => WithinSharingScope(caller, remoteUserId, item.Id,
+                new Lazy<System.Collections.Generic.IReadOnlyCollection<string>>(() => ResolveLibraryFolderIds(item)));
+
+        private bool WithinSharingScope(RemoteServer caller, string? remoteUserId, Guid itemId, Lazy<System.Collections.Generic.IReadOnlyCollection<string>> libraryFolderIds)
+        {
             if (IsItemOrAncestorListed(itemId, Plugin.Instance?.Configuration?.GloballyExcludedItemIds))
             {
                 return false;
@@ -135,7 +146,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
             if (!caller.ShareAllLibraries
                 && !libraryFolderIds.Value.Any(folderId => (caller.SharedLibraryFolderIds ?? new System.Collections.Generic.List<string>())
-                    .Any(id => FolderIdsEqual(id, folderId))))
+                    .Any(id => IdsEqual(id, folderId))))
             {
                 return false;
             }
@@ -173,7 +184,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 RemoteUserAccessMode.Blocked => false,
                 RemoteUserAccessMode.AllLibraries => true,
                 RemoteUserAccessMode.CertainLibraries => libraryFolderIds.Value.Any(folderId =>
-                    rule.LibraryFolderIds.Any(id => FolderIdsEqual(id, folderId))),
+                    rule.LibraryFolderIds.Any(id => IdsEqual(id, folderId))),
                 RemoteUserAccessMode.CertainItems => IsItemOrAncestorListed(itemId, rule.ItemIds),
                 _ => true
             };
@@ -310,7 +321,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// falling back to an ordinal, case-insensitive string compare only if
         /// either side fails to parse as a Guid at all.
         /// </summary>
-        private static bool FolderIdsEqual(string? a, string? b)
+        internal static bool IdsEqual(string? a, string? b)
         {
             if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b))
             {
@@ -332,7 +343,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 return null;
             }
 
-            return caller.RemoteUserAccessRules?.FirstOrDefault(r => string.Equals(r.RemoteUserId, remoteUserId, StringComparison.OrdinalIgnoreCase));
+            return caller.RemoteUserAccessRules?.FirstOrDefault(r => IdsEqual(r.RemoteUserId, remoteUserId));
         }
     }
 }

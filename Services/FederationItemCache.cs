@@ -1224,6 +1224,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     // and a 4K HEVC remux on another; merged item metadata cannot
                     // safely describe both.
                     var mediaSource = remoteItem.MediaSources?.FirstOrDefault();
+                    source.LinkedRevision = remoteItem.Etag is { Length: 71 } etag && etag.StartsWith("linked:", StringComparison.Ordinal)
+                        && etag.AsSpan(7).IndexOfAnyExcept("0123456789ABCDEF") < 0 ? etag[7..] : null;
                     source.TimelineName = remoteItem.Name ?? remoteItem.OriginalTitle;
                     source.Container = mediaSource?.Container ?? remoteItem.Container ?? source.Container;
                     if (mediaSource?.Size is > 0) source.Size = mediaSource.Size;
@@ -1321,6 +1323,9 @@ namespace Jellyfin.Plugin.Federation.Services
     /// </summary>
     public class FederatedSource
     {
+        /// <summary>Opaque linked-original revision, scoped to this copy, not the merged title.</summary>
+        public string? LinkedRevision { get; set; }
+
         /// <summary>Exact source title used with duration and tracks to reject differing cuts.</summary>
         public string? TimelineName { get; set; }
         /// <summary>Gets or sets this exact external source's native item id.</summary>

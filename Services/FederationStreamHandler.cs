@@ -106,7 +106,12 @@ namespace Jellyfin.Plugin.Federation.Services
         /// (necessarily stale-tolerant) re-check against a cached copy of that
         /// rule.
         /// </param>
-        public async Task<string> BuildDirectStreamUrlAsync(string serverId, string remoteItemId, bool isAudio, CancellationToken cancellationToken, string? requestingUserId = null)
+        public Task<string> BuildDirectStreamUrlAsync(string serverId, string remoteItemId, bool isAudio, CancellationToken cancellationToken, string? requestingUserId = null)
+            => BuildDirectStreamUrlAsync(serverId, remoteItemId, isAudio, cancellationToken, requestingUserId, null);
+
+        private sealed class LinkedRevisionChangedException : Exception { }
+
+        private async Task<string> BuildDirectStreamUrlAsync(string serverId, string remoteItemId, bool isAudio, CancellationToken cancellationToken, string? requestingUserId, string? revision)
         {
             var server = _federationManager.GetServer(serverId);
             if (server == null)
@@ -152,17 +157,14 @@ namespace Jellyfin.Plugin.Federation.Services
 
             var client = _clientFactory.GetClient(server);
 
-            // Same preference as FederationMediaSourceProvider's Direct-mode
-            // branch: a per-user session token (registered once, reused for the
-            // rest of this user's session) over the item-scoped fallback.
-            var token = !string.IsNullOrEmpty(requestingUserId)
-                ? await client.GetOrRegisterUserSessionTokenAsync(requestingUserId, null, cancellationToken).ConfigureAwait(false)
-                : null;
+            // The owner may serve this id from a linked library. A session
+            // proves who the viewer is, not which file/link they selected.
+            var (token, _, linked, current) = await client.GetItemGrantAsync(remoteItemId, cancellationToken, requestingUserId, expectedRevision: revision).ConfigureAwait(false);
 
-            if (token == null)
-            {
-                (token, _) = await client.GetPlaybackTokenAsync(remoteItemId, cancellationToken, requestingUserId).ConfigureAwait(false);
-            }
+            // Compare with the signed path, even on cache misses, after restart,
+            // and when the same catalog id now points at a different sibling.
+            if (linked != !string.IsNullOrEmpty(revision) || (linked && current != revision))
+                throw new LinkedRevisionChangedException();
 
             if (token == null)
             {
@@ -524,7 +526,9 @@ namespace Jellyfin.Plugin.Federation.Services
                         return;
                     }
 
-                    url = await BuildDirectStreamUrlAsync(serverId, remoteItemId, isAudio, cancellationToken, requestingUserId).ConfigureAwait(false);
+                    var revision = request.Query["linkedRevision"].ToString();
+                    url = await BuildDirectStreamUrlAsync(serverId, remoteItemId, isAudio, cancellationToken, requestingUserId,
+                        revision.Length == 0 ? null : revision).ConfigureAwait(false);
                 }
 
                 _logger.LogInformation("[Federation] Proxying item {ItemId} from server {Server}", activeItemId, server.Name);
@@ -535,28 +539,21 @@ namespace Jellyfin.Plugin.Federation.Services
                 // ffmpeg when the source needs conversion.
                 var upstreamStatus = await RelayAsync(url, request, response, cancellationToken, capMbps: null, observationServerId: activeServerId).ConfigureAwait(false);
 
-                // A rejected token is almost always the remote having restarted:
-                // both of its in-memory token stores were wiped, while this side
-                // still holds a cached session token for up to 5 hours - without
-                // this retry, every stream for that whole window died at exactly
-                // this point (the old code just passed the 403 through, and player
-                // retries re-sent the same dead token). Drop the cached token,
-                // mint a fresh one, and relay once more. A genuinely unauthorized
-                // request simply gets rejected a second time. If the re-mint
-                // itself is refused (the friend genuinely won't serve this item
-                // anymore), only a fresh Auto request may try another file.
+                // An ordinary friend may have lost an item grant on restart.
+                // Never renew a rejected linked grant inside an existing stream:
+                // the same catalog id could now refer to a different file.
                 if (upstreamStatus is 401 or 403 && !response.HasStarted)
                 {
-                    RemoteServerClient.InvalidateUserSessionToken(activeServerId, requestingUserId);
-                    // The dead token may equally have come from the item-scoped
-                    // token cache (this is the common case for the no-user proxy
-                    // gateway URL the transcoder fetches) - drop that too, or the
-                    // retry below would pull the exact rejected token straight
-                    // back out of the cache and fail identically forever.
-                    RemoteServerClient.InvalidateItemPlaybackToken(activeServerId, activeItemId, requestingUserId);
+                    var actor = autoSelect ? requestingUserGuid?.ToString("N") : requestingUserId;
+                    if (server.Kind == ServerKind.Jellyfin && !RemoteServerClient.RetireRejectedNativeGrant(activeServerId, activeItemId, actor, url))
+                    {
+                        response.StatusCode = upstreamStatus.Value;
+                        return;
+                    }
+
                     try
                     {
-                        url = await BuildDirectStreamUrlAsync(activeServerId, activeItemId, isAudio, cancellationToken, requestingUserId).ConfigureAwait(false);
+                        url = await BuildDirectStreamUrlAsync(activeServerId, activeItemId, isAudio, cancellationToken, actor).ConfigureAwait(false);
                     }
                     catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException or TaskCanceledException)
                     {
@@ -581,6 +578,10 @@ namespace Jellyfin.Plugin.Federation.Services
                         server.Name);
                     await RelayAsync(url, request, response, cancellationToken, capMbps: null, observationServerId: activeServerId).ConfigureAwait(false);
                 }
+            }
+            catch (LinkedRevisionChangedException)
+            {
+                response.StatusCode = StatusCodes.Status403Forbidden;
             }
             catch (Exception ex)
             {

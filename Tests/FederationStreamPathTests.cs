@@ -97,6 +97,25 @@ public class FederationStreamPathTests : IDisposable
     }
 
     [Fact]
+    public void LinkedSourceRevision_ChangesTheSignedProxyPathEvenForTheSameItem()
+    {
+        var server = AddServer();
+        var remote = Guid.NewGuid();
+        string PathFor(char revision)
+        {
+            var dto = new BaseItemDto { Name = "Movie", Etag = "linked:" + new string(revision, 64) };
+            var entry = _cache.UpsertByProviderId("Movies", "imdb", "tt-revision", dto, server.Id, remote, 0, "Movie");
+            return _manager.BuildStaticPath(entry, entry.GetPrimarySource()!)!;
+        }
+        var first = PathFor('A');
+        var other = PathFor('B');
+        Assert.Contains("&linkedRevision=" + new string('A', 64), first);
+        Assert.NotEqual(first.Split("&sig=")[1], other.Split("&sig=")[1]);
+        Assert.False(_manager.IsStoredStaticPathCurrent(first, other, TimeSpan.Zero));
+        Assert.False(_manager.IsStoredStaticPathCurrent(first.Replace(new string('A', 64), new string('B', 64)), other, TimeSpan.Zero));
+    }
+
+    [Fact]
     public void OfflinePrimary_BindsStaticTracksAndLabelToOnlineSibling_AndRestoresOnRecovery()
     {
         var primary = AddServer();

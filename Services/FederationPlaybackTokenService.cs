@@ -137,12 +137,13 @@ namespace Jellyfin.Plugin.Federation.Services
             FederationTokenPurpose purpose,
             string? remoteUserId,
             out string? token,
-            out TimeSpan retryAfter)
+            out TimeSpan retryAfter,
+            string? linkedScope = null)
         {
             token = null;
             retryAfter = TimeSpan.Zero;
             Prune();
-            var scope = string.Join('\n', federationId, remoteItemId, ((int)purpose).ToString(), remoteUserId ?? string.Empty);
+            var scope = string.Join('\n', federationId, remoteItemId, ((int)purpose).ToString(), remoteUserId ?? string.Empty, linkedScope ?? string.Empty);
             var now = DateTime.UtcNow;
             lock (_mintGate)
             {
@@ -171,7 +172,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
                 var key = Key(token);
                 var expires = now + GetLifetime(purpose, !string.IsNullOrWhiteSpace(remoteUserId));
-                _tokens[key] = new Entry(remoteItemId, federationId, purpose, remoteUserId, expires);
+                _tokens[key] = new Entry(remoteItemId, federationId, purpose, remoteUserId, expires, linkedScope);
                 _scopeTokens[scope] = new ScopedToken(key, token, expires);
                 _friendMintCounts[federationId] = friendCount + 1;
                 _globalMintCount++;
@@ -342,7 +343,14 @@ namespace Jellyfin.Plugin.Federation.Services
             out string? federationId,
             out FederationTokenPurpose purpose,
             out string? remoteUserId)
+            => TryReadScope(token, remoteItemId, out federationId, out purpose, out remoteUserId, out var linkedScope) && linkedScope == null;
+
+        // A linked grant must never open the native gateway. Its caller must
+        // check the current link and exact source before serving any bytes.
+        internal bool TryReadScope(string? token, string? remoteItemId, out string? federationId,
+            out FederationTokenPurpose purpose, out string? remoteUserId, out string? linkedScope)
         {
+            linkedScope = null;
             federationId = null;
             purpose = FederationTokenPurpose.Playback;
             remoteUserId = null;
@@ -365,6 +373,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 return false;
             }
 
+            linkedScope = entry.LinkedScope;
             federationId = entry.FederationId;
             purpose = entry.Purpose;
             remoteUserId = entry.RemoteUserId;
@@ -419,7 +428,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 var stored = JsonSerializer.Deserialize<List<StoredToken>>(File.ReadAllText(path)) ?? new List<StoredToken>();
                 foreach (var t in stored.Where(t => !string.IsNullOrEmpty(t.Key) && t.ExpiresUtc > now))
                 {
-                    _tokens[t.Key] = new Entry(t.RemoteItemId, t.FederationId, t.Purpose, t.RemoteUserId, DateTime.SpecifyKind(t.ExpiresUtc, DateTimeKind.Utc));
+                    _tokens[t.Key] = new Entry(t.RemoteItemId, t.FederationId, t.Purpose, t.RemoteUserId, DateTime.SpecifyKind(t.ExpiresUtc, DateTimeKind.Utc), t.LinkedScope);
                 }
             }
             catch (Exception)
@@ -465,6 +474,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             FederationId = kv.Value.FederationId,
                             Purpose = kv.Value.Purpose,
                             RemoteUserId = kv.Value.RemoteUserId,
+                            LinkedScope = kv.Value.LinkedScope,
                             ExpiresUtc = kv.Value.ExpiresUtc
                         })
                         .ToList();
@@ -491,6 +501,8 @@ namespace Jellyfin.Plugin.Federation.Services
 
             public string? RemoteUserId { get; set; }
 
+            public string? LinkedScope { get; set; }
+
             public DateTime ExpiresUtc { get; set; }
         }
 
@@ -501,6 +513,7 @@ namespace Jellyfin.Plugin.Federation.Services
             string FederationId,
             FederationTokenPurpose Purpose,
             string? RemoteUserId,
-            DateTime ExpiresUtc);
+            DateTime ExpiresUtc,
+            string? LinkedScope);
     }
 }

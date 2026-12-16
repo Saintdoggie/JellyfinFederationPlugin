@@ -64,7 +64,7 @@ Most features can be switched off under the plugin's Advanced tab.
 
 ## Requirements
 
-- Jellyfin 12.x for the current release (1.0.0, built for .NET 10).
+- Jellyfin 12.x for the current release (1.0.2, built for .NET 10).
 - Jellyfin 10.11.x: use 0.0.135 (the last 10.11 build). The 12.x plugin cannot load on 10.11.
 - Your server must be reachable by your friends (port forwarding to your own domain, or Tailscale
   with Funnel; the Friends tab helps set this up).
@@ -75,7 +75,7 @@ Most features can be switched off under the plugin's Advanced tab.
    `https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/manifest.json`
 2. Install the **Jellyfin Federation** plugin from the catalog.
 3. Restart Jellyfin, then open Dashboard → Plugins → Federation.
-4. For Plex or Companion features, also download `Jellyfin.Plugin.Federation.Plex-1.0.0.zip`
+4. For Plex or Companion features, also download `Jellyfin.Plugin.Federation.Plex-1.0.2.zip`
    from the same release and follow [the add-in installation guide](Plex/INSTALL.md). Existing
    Plex users must install the matching add-in when upgrading; ordinary Jellyfin-only users do not.
 
@@ -91,6 +91,14 @@ are also retained while the add-in is absent, but those sources cannot refresh o
 
 Manage a friend from the Friends tab to change what they can see, set per-viewer rules, or
 adjust connection settings.
+
+## What friends see when you link your servers
+
+If A and B are yours, a friend of A can play B's original files through A without adding B. Update both linked servers and the server your friend watches from, especially for Proxy playback. B must share the library with A, A must receive it through the link, and the title must appear in a library A shares with the friend. The friend keeps their usual library selections. Allow time for the linked friends list and library sync to refresh.
+
+An existing direct friendship with B takes priority, even if switched off. Links do not pass along other friends' files, Flex accounts, or downloaded copies. A relays the original bytes, including seeks; the linked route does not grant downloads or remote conversion. Both A and B need to be online.
+
+Signing in or browsing stays local. When viewer sharing is enabled, the server with the selected file can show live playback without logging the remote device as a local login or logout. If B plays a friend's original directly using A's friendship, the friend sees an anonymous viewer, not B's username or device. Old activity entries are not deleted.
 
 ## Adding a Flex server (ordinary Jellyfin login)
 

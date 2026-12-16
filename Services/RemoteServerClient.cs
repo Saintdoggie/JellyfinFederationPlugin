@@ -83,7 +83,16 @@ namespace Jellyfin.Plugin.Federation.Services
         // including the acting user id because the remote applies its
         // per-remote-user access rules at MINT time: a token minted under user
         // A's rule check must not silently authorize user B.
-        private static readonly ConcurrentDictionary<string, (DateTime Expires, string Token)> ItemPlaybackTokenCache = new();
+        private static readonly ConcurrentDictionary<string, (DateTime Expires, string Token, bool LinkedOriginal, string? Revision)> ItemPlaybackTokenCache = new();
+
+        // An original relayed from a sibling is not evidence about the host's
+        // own encoders. Keep that restriction with this viewer's exact grant.
+        internal static bool IsLinkedOriginal(FederatedSource source, Guid? viewer)
+            => IsLinkedOriginal(source.ServerId, source.RemoteItemId.ToString("N"), viewer?.ToString("N"));
+
+        internal static bool IsLinkedOriginal(string serverId, string item, string? viewer)
+            => ItemPlaybackTokenCache.TryGetValue($"{serverId}:{item}:{viewer}", out var grant)
+                && grant.LinkedOriginal && grant.Expires > DateTime.UtcNow;
 
         // How much earlier than the remote's stated expiry a cached item token is
         // dropped, so a token about to expire is never handed out only to fail
@@ -578,7 +587,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     request.Headers.TryAddWithoutValidation(OwnerKeyHeader, ownerKey);
                 }
 
-                using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+                using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
                 var text = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode && (int)response.StatusCode != 409)
                 {
@@ -1234,6 +1243,17 @@ namespace Jellyfin.Plugin.Federation.Services
             string? localActingUserName = null,
             FederationTokenPurpose purpose = FederationTokenPurpose.Playback)
         {
+            var grant = await GetItemGrantAsync(remoteItemId, cancellationToken, localActingUserId, localActingUserName, purpose).ConfigureAwait(false);
+            return (grant.Token, grant.ExpiresUtc);
+        }
+
+        // Return the token and its source together. A second cache lookup can
+        // race another viewer request, re-pair, or expiry between two ranges.
+        internal async Task<(string? Token, DateTime? ExpiresUtc, bool Linked, string? Revision)> GetItemGrantAsync(
+            string remoteItemId, CancellationToken cancellationToken, string? localActingUserId,
+            string? localActingUserName = null, FederationTokenPurpose purpose = FederationTokenPurpose.Playback,
+            string? expectedRevision = null)
+        {
             try
             {
                 // Cache check first - see ItemPlaybackTokenCache's doc comment for
@@ -1244,9 +1264,10 @@ namespace Jellyfin.Plugin.Federation.Services
                     ? $"{_server.Id}:{remoteItemId}:{localActingUserId ?? string.Empty}"
                     : $"{_server.Id}:{remoteItemId}:{localActingUserId ?? string.Empty}:{purpose}";
                 if (ItemPlaybackTokenCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTime.UtcNow
-                    && (purpose != FederationTokenPurpose.Playback || !PeerTranscodeCapability.NeedsRefresh(_server.Id)))
+                    && (expectedRevision == null || cached.Revision == expectedRevision)
+                    && (purpose != FederationTokenPurpose.Playback || cached.LinkedOriginal || !PeerTranscodeCapability.NeedsRefresh(_server.Id)))
                 {
-                    return (cached.Token, null);
+                    return (cached.Token, null, cached.LinkedOriginal, cached.Revision);
                 }
 
                 object payload = purpose == FederationTokenPurpose.Playback
@@ -1279,17 +1300,17 @@ namespace Jellyfin.Plugin.Federation.Services
                         remoteItemId,
                         _server.Name,
                         (int)response.StatusCode);
-                    return (null, null);
+                    return default;
                 }
 
                 var body = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
                 var result = JsonSerializer.Deserialize<PlaybackTokenResponse>(body, JsonOpts);
                 if (string.IsNullOrEmpty(result?.Token))
                 {
-                    return (null, null);
+                    return default;
                 }
 
-                if (purpose == FederationTokenPurpose.Playback)
+                if (purpose == FederationTokenPurpose.Playback && !result.LinkedOriginal)
                 {
                     PeerTranscodeCapability.RecordPlaybackToken(_server.Id, result.RemoteTranscode);
                     PeerTranscodeCapability.RecordSharedSegments(_server.Id, result.SharedSegments == true);
@@ -1307,7 +1328,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         _server.Name,
                         purpose,
                         remoteItemId);
-                    return (null, null);
+                    return default;
                 }
 
                 // Expire the cached entry a little before the remote's own expiry
@@ -1321,16 +1342,20 @@ namespace Jellyfin.Plugin.Federation.Services
                     : DateTime.UtcNow + ItemTokenDefaultTtl;
                 // An explicitly short-lived token is still usable for this request,
                 // but must not acquire a new 30-minute lifetime in our cache.
+                if (result.LinkedOriginal && cachedUntil > DateTime.UtcNow.AddMinutes(1))
+                {
+                    cachedUntil = DateTime.UtcNow.AddMinutes(1);
+                }
                 if (cachedUntil > DateTime.UtcNow)
                 {
-                    ItemPlaybackTokenCache[cacheKey] = (cachedUntil, result.Token);
+                    ItemPlaybackTokenCache[cacheKey] = (cachedUntil, result.Token, result.LinkedOriginal, result.LinkedRevision);
                 }
-                return (result.Token, result.ExpiresUtc);
+                return (result.Token, result.ExpiresUtc, result.LinkedOriginal, result.LinkedRevision);
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error getting {Purpose} token for item {ItemId} from remote server {ServerName}", purpose, remoteItemId, _server.Name);
-                return (null, null);
+                return default;
             }
         }
 
@@ -1441,7 +1466,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     if (!string.IsNullOrEmpty(entry.Token))
                     {
                         var cacheKey = $"{_server.Id}:{id}:{localActingUserId ?? string.Empty}:{FederationTokenPurpose.Image}";
-                        ItemPlaybackTokenCache[cacheKey] = (cachedUntil, entry.Token!);
+                        ItemPlaybackTokenCache[cacheKey] = (cachedUntil, entry.Token!, false, null);
                     }
                 }
 
@@ -1746,13 +1771,20 @@ namespace Jellyfin.Plugin.Federation.Services
             UserSessionTokenCache.TryRemove($"{serverId}:{localUserId}", out _);
         }
 
+        // Only a known native grant may be renewed mid-request. If a concurrent
+        // seek removed or replaced it, the new grant may point to another owner.
+        internal static bool RetireRejectedNativeGrant(string serverId, string item, string? viewer, string url)
+        {
+            var key = $"{serverId}:{item}:{viewer}";
+            if (!ItemPlaybackTokenCache.TryGetValue(key, out var grant)
+                || grant.Token != PeerPlaybackGrants.TokenFromDirectPath(url)) return false;
+            return ItemPlaybackTokenCache.TryRemove(new(key, grant)) && !grant.LinkedOriginal;
+        }
+
         /// <summary>
         /// Drops the cached item-scoped playback token for the given server+item
         /// (+acting user, matching <see cref="GetPlaybackTokenAsync"/>'s cache key)
-        /// so the next call re-mints. Called from the relay's 401/403 recovery
-        /// path alongside <see cref="InvalidateUserSessionToken"/> - a cached item
-        /// token the remote just rejected (remote restart, unfriend mid-session)
-        /// must never be re-served by the retry.
+        /// so the next call re-mints.
         /// </summary>
         public static void InvalidateItemPlaybackToken(string serverId, string remoteItemId, string? localUserId)
         {
@@ -2243,6 +2275,11 @@ namespace Jellyfin.Plugin.Federation.Services
         private BaseItemDto ParseItem(JsonElement itemElement)
         {
             var item = new BaseItemDto();
+            // Carry a linked copy's revision through the same DTO as the rest
+            // of the catalog. Never treat the remote's ordinary Etag as a link.
+            if (itemElement.TryGetProperty("LinkedRevision", out var revision) && revision.ValueKind == JsonValueKind.String
+                && revision.GetString() is { Length: 64 } stamp && stamp.All(char.IsAsciiHexDigitUpper))
+                item.Etag = "linked:" + stamp;
 
             if (itemElement.TryGetProperty("Id", out var idProp))
             {
@@ -2588,6 +2625,11 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var request = new HttpRequestMessage(HttpMethod.Get, url);
+            if (_server.IsThroughLink)
+            {
+                request.Headers.TryAddWithoutValidation("X-Federation-Native-Only", "1");
+            }
+
             if (acceptGzip)
             {
                 // Per request rather than on the shared client: the same client
@@ -2708,6 +2750,11 @@ namespace Jellyfin.Plugin.Federation.Services
     /// </summary>
     public class PlaybackTokenResponse
     {
+        /// <summary>Only the original file is available for this linked item.</summary>
+        public bool LinkedOriginal { get; set; }
+
+        public string? LinkedRevision { get; set; }
+
         /// <summary>Gets or sets the minted token.</summary>
         public string? Token { get; set; }
 

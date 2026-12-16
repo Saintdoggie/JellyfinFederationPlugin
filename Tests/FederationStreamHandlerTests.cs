@@ -85,6 +85,22 @@ public class FederationStreamHandlerTests : IDisposable
     }
 
     [Fact]
+    public async Task ProxyRequestsAnItemBoundGrant_NotAnUnscopedViewerSession()
+    {
+        var server = _plugin.Configuration.RemoteServers.Single();
+        var manager = new FederationLibraryManager(null!, NullLogger<FederationLibraryManager>.Instance, null!, null!, null!, null!);
+        using var http = new HttpClient(new FakeHandler(request => request.RequestUri!.AbsolutePath.EndsWith("/PlaybackToken", StringComparison.Ordinal)
+            ? Json("""{"token":"specific"}""") : Json("""{"token":"generic"}"""))) { BaseAddress = new Uri(server.Url) };
+        using var client = new RemoteServerClient(server, NullLogger.Instance, http);
+        var factory = new Moq.Mock<IRemoteServerClientFactory>();
+        factory.Setup(f => f.GetClient(server)).Returns(client);
+        var relay = new FederationStreamHandler(_handlerLogger, manager, null!, factory.Object,
+            new ExternalCatalogRegistry(Array.Empty<IExternalCatalogProvider>()), null!);
+        var url = await relay.BuildDirectStreamUrlAsync(server.Id, Guid.NewGuid().ToString("N"), false, default, Guid.NewGuid().ToString("N"));
+        Assert.EndsWith("?token=specific", url, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task StaticDirectRelay_UsesOriginalBytesEvenWithWanCap()
     {
         var server = _plugin.Configuration.RemoteServers.Single();
@@ -1228,6 +1244,77 @@ public class FederationStreamHandlerTests : IDisposable
         await _handler.HandleProxyAsync("serverA", Guid.NewGuid().ToString("N"), request, response, CancellationToken.None);
 
         Assert.True(lifetime.AbortCalled);
+    }
+
+    [Fact]
+    public async Task LinkedProxy_CacheMissOnSeekCannotSwitchOriginal()
+    {
+        var server = _plugin.Configuration.RemoteServers.Single();
+        var id = Guid.NewGuid().ToString("N");
+        var first = new string('A', 64);
+        var replacement = new string('B', 64);
+        var revision = first;
+        using var http = new HttpClient(new FakeHandler(_ => Json(System.Text.Json.JsonSerializer.Serialize(new
+        {
+            token = Guid.NewGuid().ToString("N"), linkedOriginal = true, linkedRevision = revision
+        })))) { BaseAddress = new Uri(server.Url) };
+        using var client = new RemoteServerClient(server, NullLogger.Instance, http);
+        var factory = new Moq.Mock<IRemoteServerClientFactory>();
+        factory.Setup(f => f.GetClient(server)).Returns(client);
+        var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+        var manager = new FederationLibraryManager(null!, NullLogger<FederationLibraryManager>.Instance, factory.Object, cache, null!, null!);
+        var relay = new FederationStreamHandler(_handlerLogger, manager, null!, factory.Object,
+            new ExternalCatalogRegistry(Array.Empty<IExternalCatalogProvider>()), null!);
+        var gets = 0;
+        using var stream = new HttpClient(new FakeHandler(_ =>
+        {
+            gets++;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("original bytes") };
+        }));
+        FederationStreamHandler.HttpClientOverride = stream;
+        async Task<int> Status(string stamp, string? range)
+        {
+            var (request, response, _) = MakeContext(range);
+            request.QueryString = new QueryString("?linkedRevision=" + stamp);
+            await relay.HandleProxyAsync(server.Id, id, request, response, default);
+            return response.StatusCode;
+        }
+        Assert.Equal(200, await Status(first, null));
+        RemoteServerClient.InvalidateItemPlaybackToken(server.Id, id, null);
+        revision = replacement;
+        Assert.Equal(403, await Status(first, "bytes=1024-"));
+        Assert.Equal(1, gets);
+        Assert.Equal(200, await Status(replacement, null));
+        Assert.Equal(2, gets);
+    }
+
+    [Fact]
+    public async Task RejectedLinkedRange_MustNotRemintAfterConcurrentInvalidation()
+    {
+        var server = _plugin.Configuration.RemoteServers.Single();
+        var id = Guid.NewGuid().ToString("N");
+        var mints = 0;
+        using var http = new HttpClient(new FakeHandler(_ => ++mints == 1
+            ? Json(System.Text.Json.JsonSerializer.Serialize(new { token = "first", linkedOriginal = true, linkedRevision = new string('A', 64) }))
+            : Json("""{"token":"second"}"""))) { BaseAddress = new Uri(server.Url) };
+        using var client = new RemoteServerClient(server, NullLogger.Instance, http);
+        var factory = new Moq.Mock<IRemoteServerClientFactory>();
+        factory.Setup(f => f.GetClient(server)).Returns(client);
+        var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+        var manager = new FederationLibraryManager(null!, NullLogger<FederationLibraryManager>.Instance, factory.Object, cache, null!, null!);
+        var relay = new FederationStreamHandler(_handlerLogger, manager, null!, factory.Object,
+            new ExternalCatalogRegistry(Array.Empty<IExternalCatalogProvider>()), null!);
+        using var stream = new HttpClient(new FakeHandler(_ =>
+        {
+            RemoteServerClient.InvalidateItemPlaybackToken(server.Id, id, null);
+            return new HttpResponseMessage(HttpStatusCode.Forbidden);
+        }));
+        FederationStreamHandler.HttpClientOverride = stream;
+        var (request, response, _) = MakeContext("bytes=1024-");
+        request.QueryString = new QueryString("?linkedRevision=" + new string('A', 64));
+        await relay.HandleProxyAsync(server.Id, id, request, response, default);
+        Assert.Equal(403, response.StatusCode);
+        Assert.Equal(1, mints);
     }
 
     [Fact]

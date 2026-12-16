@@ -237,6 +237,31 @@ public sealed class LinkedServerServiceTests
     }
 
     [Fact]
+    public void NativeExport_RequiresThisLinksLentFriend_AndNeverOverridesEvenADisabledDirectFriend()
+    {
+        var config = new PluginConfiguration();
+        var link = LinkedPeer(config);
+        var friend = Friend("C", "https://c.example");
+        friend.ViaLinkedServerId = link.Id;
+        config.RemoteServers.Add(friend);
+        RemoteServer? Recipient() => Api.FederationController.LentRecipient(config, link, friend.FederationId);
+        Assert.Same(friend, Recipient());
+        link.LinkCatalogPeer = LinkCatalogDirection.OnlyTheirsComes;
+        Assert.Null(Recipient());
+        link.LinkCatalogPeer = null;
+        friend.ViaLinkedServerId = "elsewhere";
+        Assert.Null(Recipient());
+        friend.ViaLinkedServerId = link.Id;
+        var direct = Friend("Direct", "https://C.example/");
+        direct.Enabled = false;
+        config.RemoteServers.Add(direct);
+        Assert.Null(Recipient());
+        direct.Url = "https://new.example";
+        direct.FederationId = Guid.Parse(friend.FederationId).ToString("N");
+        Assert.Null(Recipient());
+    }
+
+    [Fact]
     public void Export_GivesOwnDirectFriendsAndTheirLibraries_NeverTheCallerChainsOrPairedFriends()
     {
         using var plugin = new RealPluginInstance();

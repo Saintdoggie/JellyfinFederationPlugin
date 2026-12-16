@@ -324,13 +324,12 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 // Proxy mode otherwise pays for this sequentially before the first
                 // upstream byte (FederationStreamHandler.BuildDirectStreamUrlAsync).
-                // Register the per-user session now, in the background, while the
-                // player is still negotiating; the cached token is then already
-                // there. Failures are irrelevant - the stream path registers again.
+                // Warm an item-specific grant while the player negotiates. A
+                // linked original cannot be authorized by a generic session.
                 if (localUserId.HasValue)
                 {
                     var userId = localUserId.Value.ToString("N");
-                    foreach (var server in candidates.Select(c => c.Server))
+                    foreach (var (_, src, server, _) in candidates)
                     {
                         if (server.Kind != ServerKind.Jellyfin || server.StreamingMode != StreamingMode.Proxy)
                         {
@@ -347,11 +346,11 @@ namespace Jellyfin.Plugin.Federation.Services
                         {
                             try
                             {
-                                await client.GetOrRegisterUserSessionTokenAsync(userId, null, CancellationToken.None).ConfigureAwait(false);
+                                await client.GetPlaybackTokenAsync(src.RemoteItemId.ToString("N"), CancellationToken.None, userId).ConfigureAwait(false);
                             }
                             catch (Exception ex)
                             {
-                                _logger.LogDebug(ex, "[Federation] Early Proxy session registration with {Server} failed; the stream request registers again", server.Name);
+                                _logger.LogDebug(ex, "[Federation] Early proxy token request with {Server} failed; the stream request retries", server.Name);
                             }
                         });
                     }
@@ -405,7 +404,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         var basePick = distinguish && ReferenceEquals(remote, remotes[0])
                             && string.Equals(BuildSourceId(src), requestedId, StringComparison.OrdinalIgnoreCase);
                         var selector = BuildSourceId(src, distinguish && !basePick ? remote.Id : null);
-                        playable.Add((i, src, server, sourceName, remote, direct ? VersionPath(path, server, remote, entry.ItemType == "Audio") : path, remote.Id, distinguish, selector));
+                        playable.Add((i, src, server, sourceName, remote, direct && !RemoteServerClient.IsLinkedOriginal(src, localUserId) ? VersionPath(path, server, remote, entry.ItemType == "Audio") : path, remote.Id, distinguish, selector));
                     }
                 }
 
@@ -448,7 +447,7 @@ namespace Jellyfin.Plugin.Federation.Services
                                 RunTimeTicks = FirstPositiveRuntime(src.RunTimeTicks, entry.Metadata.RunTimeTicks, item.RunTimeTicks),
                                 MediaStreams = cachedStreams
                             },
-                            IsPeerDirect(server) && !UsesRemoteTranscode(server)
+                            IsPeerDirect(server) && !UsesRemoteTranscode(server) && !RemoteServerClient.IsLinkedOriginal(src, localUserId)
                                 ? path + _federationManager.BuildDirectStreamCapQuery(server, entry.ItemType == "Audio", src)
                                 : path,
                             null,
@@ -554,7 +553,13 @@ namespace Jellyfin.Plugin.Federation.Services
                     // send their transcode/subtitle requests to the friend. A source
                     // the WAN link can't carry as-is must be converted, and only the
                     // friend converts it (to the bitrate the player asked for).
-                    var handoff = UsesRemoteTranscode(candidate.Server);
+                    var linkedOriginal = candidate.Src.LinkedRevision != null || RemoteServerClient.IsLinkedOriginal(candidate.Src, localUserId);
+                    var handoff = !linkedOriginal && UsesRemoteTranscode(candidate.Server);
+                    if (linkedOriginal && localUserId.HasValue)
+                    {
+                        PeerPlaybackGrants.Forget(localUserId.Value, item.Id, sourceId);
+                        PeerPlaybackGrants.ForgetDirect(localUserId.Value, item.Id, sourceId);
+                    }
 
                     // Hardware-based choice (off by default): when the friend's
                     // hardware falls short for this source and this server does
@@ -579,7 +584,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     // The title's subtitles and fonts, and a copy play (the file
                     // repackaged without re-encoding), come from the friend that
                     // has the file even when it converts nothing for us.
-                    if (localUserId.HasValue
+                    if (!linkedOriginal && localUserId.HasValue
                         && IsPeerDirect(candidate.Server)
                         && (PeerTranscodeCapability.ServesSubtitles(candidate.Server.Id) || PeerTranscodeCapability.ServesCopyPlay(candidate.Server.Id))
                         && PeerPlaybackGrants.TokenFromDirectPath(candidate.Path) is { } subtitleToken)
@@ -588,7 +593,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
 
                     var mustConvert = SourceOverageBitrate(candidate.Server, remote) > 0
-                        && (handoff || candidate.Server.StreamingMode == StreamingMode.Proxy || candidate.Server.Kind != ServerKind.Jellyfin);
+                        && (linkedOriginal || handoff || candidate.Server.StreamingMode == StreamingMode.Proxy || candidate.Server.Kind != ServerKind.Jellyfin);
                     var canOpen = candidate.Server.StreamingMode != StreamingMode.Direct
                         || PlayerReach.PlayerCanOpen(candidate.Path, _httpContextAccessor.HttpContext?.Connection.RemoteIpAddress);
                     var staticFallback = !canOpen && !mustConvert && nativeOriginalWanted
@@ -898,7 +903,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             preferred.Add(sourceId);
                         }
 
-                        var sourcePath = direct ? VersionPath(path, server, remote, entry.ItemType == "Audio") : path;
+                        var sourcePath = direct && !RemoteServerClient.IsLinkedOriginal(src, userId) ? VersionPath(path, server, remote, entry.ItemType == "Audio") : path;
                         var advertised = DescribeDeliveredSource(server, sourcePath, remote, entry.ItemType);
                         sources.Add(new MediaSourceInfo
                         {
@@ -1396,8 +1401,10 @@ namespace Jellyfin.Plugin.Federation.Services
             var audioFlag = isAudio ? "&audio=true" : string.Empty;
             var user = localUserId?.ToString("N");
             var requestingUserFlag = user == null ? string.Empty : $"&requestingUserId={user}";
-            var signature = _federationManager.CreateProxySignature(src.ServerId, src.RemoteItemId, isAudio, user);
-            return $"{localUrl}/Plugins/Federation/Stream?serverId={Uri.EscapeDataString(src.ServerId)}&itemId={src.RemoteItemId:N}{audioFlag}{requestingUserFlag}&sig={signature}";
+            var revision = src.LinkedRevision;
+            var revisionFlag = revision == null ? string.Empty : "&linkedRevision=" + Uri.EscapeDataString(revision);
+            var signature = _federationManager.CreateProxySignature(src.ServerId, src.RemoteItemId, isAudio, user, DateTimeOffset.UtcNow, linkedRevision: revision);
+            return $"{localUrl}/Plugins/Federation/Stream?serverId={Uri.EscapeDataString(src.ServerId)}&itemId={src.RemoteItemId:N}{audioFlag}{requestingUserFlag}{revisionFlag}&sig={signature}";
         }
 
         private async Task<string?> BuildPlaybackPathAsync(RemoteServer server, FederatedSource src, string itemType, Guid? localUserId, CancellationToken cancellationToken)
@@ -1428,13 +1435,12 @@ namespace Jellyfin.Plugin.Federation.Services
             // it must be an item-scoped playback token. A 6-hour session token
             // authorizes any currently visible item: putting one on this URL
             // lets anyone who can read Path swap itemId and fetch a different
-            // title. Session tokens remain available for server-side relays
-            // (see FederationStreamHandler.BuildDirectStreamUrlAsync) that never
-            // reach a client.
-            var (token, _) = await client.GetPlaybackTokenAsync(
-                src.RemoteItemId.ToString("N"),
-                cancellationToken: cancellationToken,
-                localActingUserId: localUserId?.ToString("N")).ConfigureAwait(false);
+            // title. Server-side relays also request an item grant, so the
+            // serving peer can bind a linked original to its exact source.
+            var grant = await client.GetItemGrantAsync(src.RemoteItemId.ToString("N"), cancellationToken,
+                localUserId?.ToString("N"), expectedRevision: src.LinkedRevision).ConfigureAwait(false);
+            var token = grant.Token;
+            if (grant.Linked != (src.LinkedRevision != null) || (grant.Linked && grant.Revision != src.LinkedRevision)) return null;
 
             if (token == null)
             {
