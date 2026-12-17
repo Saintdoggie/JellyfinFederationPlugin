@@ -152,13 +152,38 @@ namespace Jellyfin.Plugin.Federation
 
         private readonly object _hiddenItemsLock = new();
 
+        internal object SharingLock => _hiddenItemsLock;
+
         internal void UpdateConfigurationPreservingHiddenItems(PluginConfiguration config)
         {
             lock (_hiddenItemsLock)
             {
                 // Settings saves must not replace a hide selection committed by another request.
+                FriendPrivacyPolicy.Preserve(Configuration, config);
                 config.HiddenFederatedItemIds = Configuration.HiddenFederatedItemIds;
+                config.PlaybackCacheMiB = Configuration.PlaybackCacheMiB;
+                config.PlaybackCacheNextEpisode = Configuration.PlaybackCacheNextEpisode;
                 UpdateConfiguration(config);
+            }
+        }
+
+        internal void UpdatePlaybackCache(int budget, bool? nextEpisode)
+        {
+            lock (_hiddenItemsLock)
+            {
+                var previous = Configuration.PlaybackCacheMiB;
+                var wasEnabled = Configuration.PlaybackCacheNextEpisode;
+                var enabled = budget > 0 && (nextEpisode ?? wasEnabled);
+                if (previous == budget && enabled == wasEnabled) return;
+                Configuration.PlaybackCacheMiB = budget;
+                Configuration.PlaybackCacheNextEpisode = enabled;
+                try { SaveConfiguration(); }
+                catch
+                {
+                    Configuration.PlaybackCacheMiB = previous;
+                    Configuration.PlaybackCacheNextEpisode = wasEnabled;
+                    throw;
+                }
             }
         }
 

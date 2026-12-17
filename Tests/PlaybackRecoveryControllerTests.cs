@@ -1,0 +1,448 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Threading;
+using System.Threading.Tasks;
+using Jellyfin.Data;
+using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Database.Implementations.Enums;
+using Jellyfin.Plugin.Federation.Configuration;
+using Jellyfin.Plugin.Federation.Services;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Net;
+using MediaBrowser.Controller.Session;
+using MediaBrowser.Controller.SyncPlay;
+using MediaBrowser.Model.Dto;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using Xunit;
+
+namespace Jellyfin.Plugin.Federation.Tests;
+
+[Collection("PluginInstance")]
+public sealed class PlaybackRecoveryControllerTests : IDisposable
+{
+    private readonly RealPluginInstance _plugin = new();
+    private readonly Mock<ISessionManager> _events = new();
+    private readonly Mock<ISyncPlayManager> _sync = new();
+    private readonly Mock<ILibraryManager> _library = new();
+    private readonly User _user = new("viewer", "test", "test") { Id = Guid.NewGuid() };
+    private readonly AuthorizationInfo _auth = new() { IsAuthenticated = true, DeviceId = "web" };
+    private readonly Movie _movie = new() { Id = Guid.NewGuid() };
+    private readonly FederationItemCache _cache = new(NullLogger<FederationItemCache>.Instance);
+    private readonly Mock<IRemoteServerClientFactory> _clients = new();
+    private readonly RemoteTranscodeHandoffs _handoffs = new();
+    private readonly PlaybackRecoverySessions _sessions;
+    private readonly PlaybackRecoveryController _controller;
+    private readonly FederationLibraryManager _manager;
+    private readonly FederationMediaSourceProvider _provider;
+    private readonly PlaybackRecoveryRequest _request;
+    private readonly Dictionary<string, Peer> _peers = new();
+    private readonly List<HttpClient> _http = new();
+    private FederatedCacheEntry _entry = null!;
+
+    public PlaybackRecoveryControllerTests()
+    {
+        _user.AddDefaultPermissions(); _auth.User = _user;
+        var authorization = new Mock<IAuthorizationContext>();
+        authorization.Setup(a => a.GetAuthorizationInfo(It.IsAny<HttpContext>())).ReturnsAsync(_auth);
+        _library.Setup(l => l.GetItemById<BaseItem>(_movie.Id, _user)).Returns(_movie);
+        _library.Setup(l => l.GetItemList(It.IsAny<InternalItemsQuery>())).Returns(new BaseItem[] { _movie });
+        var monitor = new WanBandwidthMonitor(NullLogger<WanBandwidthMonitor>.Instance, _clients.Object);
+        var manager = _manager = new FederationLibraryManager(_library.Object, NullLogger<FederationLibraryManager>.Instance,
+            _clients.Object, _cache, monitor, Mock.Of<MediaBrowser.Controller.Persistence.IMediaStreamRepository>());
+        Add("origin", 2160, 1); Add("alternate", 1080, 7);
+        _movie.ProviderIds = new Dictionary<string, string> { ["FederationKey"] = _entry.Key };
+        var accessor = new Mock<IHttpContextAccessor>();
+        accessor.SetupGet(a => a.HttpContext).Returns(() => _controller!.HttpContext);
+        _provider = new FederationMediaSourceProvider(NullLogger<FederationMediaSourceProvider>.Instance, manager, accessor.Object,
+            authorization.Object, new RemoteAccessControlService(NullLogger<RemoteAccessControlService>.Instance));
+        _sessions = new PlaybackRecoverySessions(_events.Object, manager, _handoffs);
+        _request = new PlaybackRecoveryRequest(_movie.Id, "session", 1234567890, 1, 2, false);
+        _controller = new PlaybackRecoveryController(authorization.Object, _library.Object, manager,
+            new RemoteAccessControlService(NullLogger<RemoteAccessControlService>.Instance), _sessions,
+            _sync.Object, new AdaptiveSourceRanking(), new PlaybackRouteMetrics(), monitor)
+        { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
+    }
+
+    private void Add(string server, int height, int audio)
+    {
+        var peer = new RemoteServer { Id = server, Name = server, Url = "https://" + server + ".invalid", Enabled = true,
+            ApiKey = FederationTokenAuth.GenerateToken(), StreamingMode = StreamingMode.Direct };
+        _plugin.Configuration.RemoteServers.Add(peer);
+        var item = PlaybackRecoveryTests.Movie(Guid.NewGuid(), audio: audio, height: height);
+        item.Type = Jellyfin.Data.Enums.BaseItemKind.Movie;
+        _entry = _cache.UpsertByProviderId("Movies", "Imdb", "tt0123456", item, server, item.Id, _peers.Count, "Movie");
+        var http = new HttpClient(_peers[server] = new Peer(item)) { BaseAddress = new Uri(peer.Url) };
+        _http.Add(http);
+        _clients.Setup(c => c.GetClient(server)).Returns(new RemoteServerClient(peer, NullLogger.Instance, http));
+    }
+
+    private async Task Start(string? selector = null)
+    {
+        await _sessions.StartAsync(default);
+        var session = new SessionInfo(_events.Object, NullLogger.Instance) { UserId = _user.Id, DeviceId = "web", Id = "session-id" };
+        ViewerCopyBinding.Shared.Bind(_user.Id, "web", _movie.Id, SourceCandidateFactory.Key(_entry.GetSourcesSnapshot()[0]), null);
+        _events.Raise(s => s.PlaybackStart += null, new PlaybackProgressEventArgs { Session = session, Item = _movie,
+            MediaSourceId = selector ?? _movie.Id.ToString("N"), PlaySessionId = "session", PlaybackPositionTicks = 1200000000 });
+    }
+
+    public void Dispose()
+    {
+        ViewerCopyBinding.Shared.Forget(_user.Id, "web", _movie.Id);
+        foreach (var http in _http) http.Dispose();
+        _plugin.Dispose();
+    }
+
+    [Theory]
+    [InlineData("manual")]
+    [InlineData("unobserved")]
+    [InlineData("other owner")]
+    [InlineData("new route")]
+    [InlineData("legacy original")]
+    [InlineData("lost binding")]
+    [InlineData("changed owner")]
+    [InlineData("slow")]
+    public async Task WebPlaylistRequiresObservedStableOwnerAndManualFailure(string mode)
+    {
+        var id = _request.PlaySessionId;
+        try
+        {
+            _handoffs.Record(id, mode == "other owner" ? "alternate" : "origin");
+            if (mode != "unobserved") FederationPlaybackRoutes.Record(id, FederatedRoute.FriendConverts);
+            await Start();
+            if (mode == "changed owner") _peers["alternate"].During = () => _handoffs.Record(id, "alternate");
+            if (mode == "new route") FederationPlaybackRoutes.Record(id, FederatedRoute.Relay);
+            if (mode == "lost binding") ViewerCopyBinding.Shared.Forget(_user.Id, "web", _movie.Id);
+            var result = await _controller.Recover(_request with { Slow = mode == "slow", WebPlaylist = mode != "legacy original" });
+            if (mode == "manual") Assert.False(Assert.IsType<PlaybackRecoveryPlan>(Assert.IsType<OkObjectResult>(result).Value).Automatic);
+            else Assert.IsNotType<OkObjectResult>(result);
+        }
+        finally { FederationPlaybackRoutes.Forget(id); }
+    }
+
+    [Fact]
+    public async Task AuthorizedFreshPlayUsesExactCopyConfirmedTimeAndMappedTracksOnly()
+    {
+        await Start();
+        var result = Assert.IsType<OkObjectResult>(await _controller.Recover(_request));
+        var plan = Assert.IsType<PlaybackRecoveryPlan>(result.Value);
+        Assert.Equal(FederationMediaSourceProvider.BuildSourceId(_entry.GetSourcesSnapshot()[1]), plan.MediaSourceId);
+        Assert.Equal(_request.PositionTicks, plan.StartTimeTicks);
+        Assert.Equal(7, plan.AudioStreamIndex); Assert.Equal(8, plan.SubtitleStreamIndex);
+        Assert.False(plan.Automatic);
+        Assert.DoesNotContain("invalid", JsonSerializer.Serialize(plan));
+        Assert.Equal(0, _peers["origin"].Calls);
+        Assert.Equal(1, _peers["alternate"].Calls);
+        Assert.Equal(429, Assert.IsType<StatusCodeResult>(await _controller.Recover(_request)).StatusCode);
+        await _sessions.StopAsync(default);
+    }
+
+    [Theory]
+    [InlineData("viewer")]
+    [InlineData("device")]
+    [InlineData("hidden")]
+    [InlineData("removed")]
+    [InlineData("blocked")]
+    [InlineData("repaired")]
+    [InlineData("linked")]
+    [InlineData("expired")]
+    [InlineData("group")]
+    [InlineData("handoff")]
+    [InlineData("version")]
+    [InlineData("playback")]
+    public async Task NoRemoteLookupWithoutAValidAutomaticPlay(string reason)
+    {
+        await Start(reason == "version" ? Guid.NewGuid().ToString("N") : null);
+        var servers = _plugin.Configuration.RemoteServers;
+        switch (reason)
+        {
+            case "viewer": _auth.User = new User("other", "test", "test") { Id = Guid.NewGuid() }; break;
+            case "device": _auth.DeviceId = "different"; break;
+            case "hidden": _library.Setup(l => l.GetItemList(It.IsAny<InternalItemsQuery>())).Returns(Array.Empty<BaseItem>()); break;
+            case "removed": servers.RemoveAt(1); break;
+            case "blocked": servers[1].FriendUserAccessRules.Add(new RemoteUserAccessRule { RemoteUserId = _user.Id.ToString("N"), Mode = RemoteUserAccessMode.Blocked }); break;
+            case "repaired": servers[0].ApiKey = FederationTokenAuth.GenerateToken(); break;
+            case "linked": _entry.GetSourcesSnapshot()[1].LinkedRevision = new string('A', 64); break;
+            case "expired": _sessions.Now = () => DateTime.UtcNow.AddMinutes(5); break;
+            case "group": _sync.Setup(s => s.IsUserActive(_user.Id)).Returns(true); break;
+            case "handoff": _handoffs.Record(_request.PlaySessionId, "origin"); break;
+            case "playback": _user.SetPermission(PermissionKind.EnableMediaPlayback, false); break;
+        }
+        Assert.IsNotType<OkObjectResult>(await _controller.Recover(_request));
+        Assert.All(_peers.Values, peer => Assert.Equal(0, peer.Calls));
+    }
+
+    [Theory]
+    [InlineData("unavailable")]
+    [InlineData("remote refusal")]
+    [InlineData("grant")]
+    [InlineData("pairing")]
+    [InlineData("language")]
+    [InlineData("forced")]
+    [InlineData("cut")]
+    [InlineData("group")]
+    [InlineData("source changed")]
+    public async Task DelayedOrStaleResponseCannotAuthorizeAReplacement(string reason)
+    {
+        await Start();
+        var peer = _peers["alternate"];
+        peer.During = () =>
+        {
+            var server = _plugin.Configuration.RemoteServers[1];
+            switch (reason)
+            {
+                case "unavailable": peer.Status = HttpStatusCode.ServiceUnavailable; break;
+                case "remote refusal": peer.Status = HttpStatusCode.Forbidden; break;
+                case "grant": server.Enabled = false; break;
+                case "pairing": server.ApiKey = FederationTokenAuth.GenerateToken(); break;
+                case "language": peer.Item.MediaStreams![1].Language = "fra"; break;
+                case "forced": peer.Item.MediaStreams![2].IsForced = false; break;
+                case "cut": peer.Item.Name = "Movie - workprint"; break;
+                case "group": _sync.Setup(s => s.IsUserActive(_user.Id)).Returns(true); break;
+                case "source changed": _entry.GetSourcesSnapshot()[0].MediaStreams![1].Title = "Commentary"; break;
+            }
+        };
+        Assert.IsNotType<OkObjectResult>(await _controller.Recover(_request));
+        Assert.Equal(1, peer.Calls);
+    }
+
+    [Theory]
+    [InlineData(true, 1080)]
+    [InlineData(false, 2160)]
+    public async Task SlowAutoPrefersSmallerOriginalButHostFailureKeepsQuality(bool slow, int height)
+    {
+        _plugin.Configuration.SmartSourceSelection = true;
+        Add("other", 2160, 4);
+        await Start();
+        var result = Assert.IsType<OkObjectResult>(await _controller.Recover(_request with { Slow = slow, SubtitleStreamIndex = -1 }));
+        var plan = Assert.IsType<PlaybackRecoveryPlan>(result.Value);
+        Assert.Equal(height, plan.Height);
+        Assert.Equal(slow, plan.Automatic);
+        Assert.Equal(-1, plan.SubtitleStreamIndex);
+    }
+
+    [Fact]
+    public async Task OriginTrackChangesAfterStartCannotTurnAnExplicitLanguageIntoAnotherOne()
+    {
+        await Start();
+        _entry.GetSourcesSnapshot()[0].MediaStreams![1].Language = "fra";
+        _peers["alternate"].Item.MediaStreams![1].Language = "fra";
+        Assert.IsNotType<OkObjectResult>(await _controller.Recover(_request));
+        Assert.Equal(0, _peers["alternate"].Calls);
+    }
+
+    [Theory]
+    [InlineData("allowed")]
+    [InlineData("pairing")]
+    [InlineData("denied")]
+    [InlineData("changed request")]
+    [InlineData("timeout")]
+    public async Task ClickRechecksOriginalOfferExactlyOnceAfterNegotiation(string change)
+    {
+        await Start();
+        var result = Assert.IsType<OkObjectResult>(await _controller.Recover(_request));
+        var plan = Assert.IsType<PlaybackRecoveryPlan>(result.Value);
+        var confirm = _request with { OfferId = plan.OfferId };
+        if (change == "pairing") _plugin.Configuration.RemoteServers[1].ApiKey = FederationTokenAuth.GenerateToken();
+        if (change == "denied") _peers["alternate"].Status = HttpStatusCode.Forbidden;
+        if (change == "changed request") confirm = confirm with { PositionTicks = 2 };
+        if (change == "timeout") _sessions.Now = () => DateTime.UtcNow.AddSeconds(61);
+        var answer = await _controller.Recover(confirm);
+        Assert.Equal(change == "allowed", answer is OkObjectResult);
+        Assert.IsNotType<OkObjectResult>(await _controller.Recover(confirm));
+        if (change == "allowed") Assert.Equal(2, _peers["alternate"].Calls);
+        if (change == "pairing") Assert.Equal(1, _peers["alternate"].Calls);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ProviderNeverWaitsForADeadSiblingOfANamedResumeOrAutoPicksAnotherCut(bool named, bool revoke)
+    {
+        _plugin.Configuration.SmartSourceSelection = true;
+        foreach (var peer in _plugin.Configuration.RemoteServers) peer.StreamingMode = StreamingMode.Proxy;
+        var copy = _entry.GetSourcesSnapshot()[1];
+        if (!named)
+        {
+            var alt = _peers["alternate"].Item;
+            alt.Name = "Movie (extended)";
+            _entry.UpdateFromRemote(alt, "alternate", alt.Id, 1);
+        }
+        else _controller.Request.QueryString = new QueryString("?mediaSourceId=" + FederationMediaSourceProvider.BuildSourceId(copy));
+        if (revoke) _peers["alternate"].During = () => _plugin.Configuration.RemoteServers[1].Enabled = false;
+        FederationPlaybackProfileFilter.Set(_controller.HttpContext, new MediaBrowser.Model.Dlna.DeviceProfile());
+        var sources = (await _provider.GetMediaSources(_movie, default)).ToArray();
+        Assert.Equal(0, _peers[named ? "origin" : "alternate"].Calls);
+        if (revoke) Assert.Empty(sources);
+        else Assert.Contains(named ? "serverId=alternate" : "serverId=origin", Assert.Single(sources).Path);
+    }
+
+    [Fact]
+    public async Task DevicePlayBindsOnlySurvivingCopyInsteadOfTrustingAPreviousPlay()
+    {
+        _plugin.Configuration.SmartSourceSelection = true;
+        foreach (var peer in _plugin.Configuration.RemoteServers) peer.StreamingMode = StreamingMode.Proxy;
+        var sources = _entry.GetSourcesSnapshot();
+        ViewerCopyBinding.Shared.Bind(_user.Id, "web", _movie.Id, SourceCandidateFactory.Key(sources[1]), null);
+        _peers["alternate"].Status = HttpStatusCode.NotFound;
+        FederationPlaybackProfileFilter.Set(_controller.HttpContext, new MediaBrowser.Model.Dlna.DeviceProfile());
+        var single = Assert.Single(await _provider.GetMediaSources(_movie, default));
+        Assert.Contains("serverId=origin", single.Path);
+        Assert.Equal(SourceCandidateFactory.Key(sources[0]), ViewerCopyBinding.Shared.Find(_user.Id, "web", _movie.Id)?.CopyKey);
+    }
+
+    [Fact]
+    public async Task DelayedPeerLookupInvalidAfterAccountOrDeviceChanges()
+    {
+        await Start();
+        _peers["alternate"].During = () => _auth.DeviceId = "other-device";
+        Assert.IsNotType<OkObjectResult>(await _controller.Recover(_request));
+    }
+
+    [Fact]
+    public async Task SlowRecoveryDoesNotAutomaticallyUpgradeToAHigherBitrate()
+    {
+        _plugin.Configuration.SmartSourceSelection = true;
+        _entry.GetSourcesSnapshot()[0].Bitrate = 1_000_000;
+        await Start();
+        var result = Assert.IsType<OkObjectResult>(await _controller.Recover(_request with { Slow = true }));
+        Assert.False(Assert.IsType<PlaybackRecoveryPlan>(result.Value).Automatic);
+    }
+
+    [Theory]
+    [InlineData("group")]
+    [InlineData("origin denied")]
+    [InlineData("changed pairing")]
+    [InlineData("not a member")]
+    [InlineData("allowed")]
+    public void StandbyRechecksBothFriendsAtUse(string reason)
+    {
+        var sources = _entry.GetSourcesSnapshot();
+        var original = _plugin.Configuration.RemoteServers[0];
+        var alternate = _plugin.Configuration.RemoteServers[1];
+        var first = PlaybackRecoverySessions.Pairing(original);
+        var second = PlaybackRecoverySessions.Pairing(alternate);
+        var filter = new FederationRemoteTranscodeFilter(null!, null!, _library.Object, null!, _manager,
+            new RemoteAccessControlService(NullLogger<RemoteAccessControlService>.Instance), _handoffs,
+            NullLogger<FederationRemoteTranscodeFilter>.Instance, sync: _sync.Object);
+        var handoff = new FederationRemoteTranscodeFilter.Handoff("", original.Id, original.Name, _user.Id,
+            _movie.Id.ToString("N"), "", RemoteMediaKind.HlsMaster, "", false)
+            { ItemId = _movie.Id, Entry = _entry, Source = sources[0], Pairing = first };
+        switch (reason)
+        {
+            case "group": _sync.Setup(s => s.IsUserActive(_user.Id)).Returns(true); break;
+            case "origin denied": original.FriendUserAccessRules.Add(new RemoteUserAccessRule
+                { RemoteUserId = _user.Id.ToString("N"), Mode = RemoteUserAccessMode.Blocked }); break;
+            case "changed pairing": alternate.ApiKey = FederationTokenAuth.GenerateToken(); break;
+            case "not a member": _entry.Sources.Remove(sources[1]); break;
+        }
+        Assert.Equal(reason == "allowed", filter.StandbyAllowed(handoff, sources[1], second));
+    }
+
+    [Theory]
+    [InlineData(StreamingMode.Direct, false)]
+    [InlineData(StreamingMode.Proxy, false)]
+    [InlineData(StreamingMode.Direct, true)]
+    [InlineData(StreamingMode.Proxy, true)]
+    public async Task NegotiatedOfferReachesOnlyNamedPeerAndRejectsRevisionChanges(StreamingMode mode, bool change)
+    {
+        foreach (var server in _plugin.Configuration.RemoteServers) server.StreamingMode = mode;
+        await Start();
+        var result = Assert.IsType<OkObjectResult>(await _controller.Recover(_request));
+        var plan = Assert.IsType<PlaybackRecoveryPlan>(result.Value);
+        var peer = _peers["alternate"];
+        var copy = _entry.GetSourcesSnapshot()[1];
+        if (change) peer.During = () => copy.LinkedRevision = new string('F', 64);
+        var mvc = new Microsoft.AspNetCore.Mvc.ActionContext(_controller.HttpContext, new Microsoft.AspNetCore.Routing.RouteData(),
+            new Microsoft.AspNetCore.Mvc.Abstractions.ActionDescriptor { RouteValues = new Dictionary<string, string?> { ["controller"] = "MediaInfo" } });
+        var dto = new { plan.MediaSourceId, DeviceProfile = new MediaBrowser.Model.Dlna.DeviceProfile() };
+        new FederationPlaybackProfileFilter().OnActionExecuting(new Microsoft.AspNetCore.Mvc.Filters.ActionExecutingContext(mvc,
+            new List<Microsoft.AspNetCore.Mvc.Filters.IFilterMetadata>(), new Dictionary<string, object?> { ["body"] = dto }, _controller));
+        var sources = (await _provider.GetMediaSources(_movie, default)).ToArray();
+        if (change) Assert.Empty(sources);
+        else
+        {
+            var source = Assert.Single(sources);
+            Assert.Equal(plan.MediaSourceId, source.Id);
+            Assert.Contains(mode == StreamingMode.Direct ? "/DirectStream/" : "/Federation/Stream?", source.Path);
+            Assert.Contains(copy.RemoteItemId.ToString("N"), source.Path);
+            // Proxy warms its grant off the negotiation path. Wait on the
+            // captured request, not the scheduling of its worker.
+            Assert.Equal(_user.Id.ToString("N"), await peer.GrantViewer.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+        }
+        var confirmed = await _controller.Recover(_request with { OfferId = plan.OfferId });
+        Assert.Equal(!change, confirmed is OkObjectResult);
+        Assert.Equal(0, _peers["origin"].Calls);
+        Assert.False(_peers["origin"].GrantViewer.Task.IsCompleted);
+    }
+
+    [Fact]
+    public void MappingMergePreservesTimelineAndLinkedExclusionTogether()
+    {
+        var other = PlaybackRecoveryTests.Movie(Guid.NewGuid());
+        other.Etag = "linked:" + new string('A', 64);
+        _cache.UpsertByProviderId("Before", "Imdb", "tt0123456", other, "third", other.Id, 3, "Movie");
+        Assert.Equal(1, _cache.RemapMapping("Before", "Movies"));
+        var added = _entry.GetSourcesSnapshot().Single(s => s.ServerId == "third");
+        Assert.NotNull(added.RecoveryIdentity);
+        Assert.Equal(other.Name, added.TimelineName);
+        Assert.NotNull(added.LinkedRevision);
+        Assert.Empty(PlaybackRecoveryIdentity.AdaptiveTag(added));
+    }
+
+    [Fact]
+    public async Task RecoveryFilterLeavesNonVideoRankingAlone()
+    {
+        _plugin.Configuration.SmartSourceSelection = true;
+        foreach (var server in _plugin.Configuration.RemoteServers) server.StreamingMode = StreamingMode.Proxy;
+        _entry.ItemType = "Audio";
+        foreach (var source in _entry.GetSourcesSnapshot())
+        {
+            source.RecoveryIdentity = null;
+            source.TimelineName = source.ServerId;
+        }
+        FederationPlaybackProfileFilter.Set(_controller.HttpContext, new MediaBrowser.Model.Dlna.DeviceProfile());
+        var track = new MediaBrowser.Controller.Entities.Audio.Audio { Id = _movie.Id, ProviderIds = _movie.ProviderIds };
+        Assert.Equal(2, (await _provider.GetMediaSources(track, default)).Count());
+    }
+
+    private sealed class Peer(BaseItemDto item) : HttpMessageHandler
+    {
+        public TaskCompletionSource<string> GrantViewer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Calls;
+        public BaseItemDto Item => item;
+        public Action? During;
+        public HttpStatusCode Status = HttpStatusCode.OK;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.Method == HttpMethod.Post && request.RequestUri!.AbsolutePath == "/Plugins/Federation/PlaybackToken")
+            {
+                GrantViewer.TrySetResult(request.Headers.GetValues(RemoteServerClient.RemoteUserIdHeader).Single());
+                return Task.FromResult(new HttpResponseMessage(Status) { Content = new StringContent(JsonSerializer.Serialize(
+                    new { Token = FederationTokenAuth.GenerateToken(), RemoteTranscode = false })) });
+            }
+            if (request.Method != HttpMethod.Get) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+            if (request.RequestUri!.AbsolutePath.StartsWith("/Plugins/Federation/Peer/PlaybackInfo/", StringComparison.Ordinal))
+            {
+                Calls++; During?.Invoke();
+                return Task.FromResult(new HttpResponseMessage(Status) { Content = new StringContent(JsonSerializer.Serialize(new { item.MediaSources })) });
+            }
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Equal("/Plugins/Federation/Peer/Items/" + item.Id.ToString("N"), request.RequestUri!.AbsolutePath);
+            Calls++; During?.Invoke();
+            var options = new JsonSerializerOptions { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
+            options.Converters.Add(new JsonStringEnumConverter());
+            return Task.FromResult(new HttpResponseMessage(Status) { Content = new StringContent(JsonSerializer.Serialize(item, options)) });
+        }
+    }
+}

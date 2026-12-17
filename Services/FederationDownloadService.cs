@@ -24,7 +24,7 @@ namespace Jellyfin.Plugin.Federation.Services
     /// not touch, the Proxy-mode live streaming path in
     /// <see cref="FederationStreamHandler"/>.
     /// </summary>
-    public class FederationDownloadService
+    public partial class FederationDownloadService
     {
         private const string DownloadsSubFolder = "federation-downloads";
         private const string DownloadsLibraryName = "Federation Downloads";
@@ -40,6 +40,7 @@ namespace Jellyfin.Plugin.Federation.Services
         private readonly IRemoteServerClientFactory _clientFactory;
         private readonly ExternalCatalogRegistry _externalCatalogs;
         private readonly ILogger<FederationDownloadService> _logger;
+        private readonly WatchProgressService? _watchProgress;
         private readonly Func<RemoteServer, string, string, IProgress<(long BytesRead, long? TotalBytes)>, CancellationToken, Task>? _qualityDownloadOverride;
         private readonly Func<BaseItem, RemoteServer, string, bool>? _qualityUpgradeValidatorOverride;
         private readonly ConcurrentDictionary<string, CancellationTokenSource> _cancellationSources = new();
@@ -56,8 +57,9 @@ namespace Jellyfin.Plugin.Federation.Services
             FederationLibraryManager federationManager,
             IRemoteServerClientFactory clientFactory,
             ExternalCatalogRegistry externalCatalogs,
-            ILogger<FederationDownloadService> logger)
-            : this(libraryManager, federationManager, clientFactory, externalCatalogs, logger, null, null)
+            ILogger<FederationDownloadService> logger,
+            WatchProgressService? watchProgress = null)
+            : this(libraryManager, federationManager, clientFactory, externalCatalogs, logger, null, null, watchProgress)
         {
         }
 
@@ -75,8 +77,10 @@ namespace Jellyfin.Plugin.Federation.Services
             ExternalCatalogRegistry externalCatalogs,
             ILogger<FederationDownloadService> logger,
             Func<RemoteServer, string, string, IProgress<(long BytesRead, long? TotalBytes)>, CancellationToken, Task>? qualityDownloadOverride,
-            Func<BaseItem, RemoteServer, string, bool>? qualityUpgradeValidatorOverride)
+            Func<BaseItem, RemoteServer, string, bool>? qualityUpgradeValidatorOverride,
+            WatchProgressService? watchProgress = null)
         {
+            _watchProgress = watchProgress;
             _libraryManager = libraryManager;
             _federationManager = federationManager;
             _clientFactory = clientFactory;
@@ -104,7 +108,8 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         internal static bool IsDownloadedFilePath(string? path)
         {
-            return IsPathInsideRoot(path, GetDownloadsRoot()) || DownloadedFileRegistry.Contains(path);
+            return IsPathInsideRoot(path, GetDownloadsRoot()) || (Plugin.Instance != null && IsPathInsideRoot(path, BackupStorage.Root))
+                || DownloadedFileRegistry.Contains(path);
         }
 
         /// <summary>
@@ -583,9 +588,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 try
                 {
                     var item = _libraryManager.GetItemById(itemGuid);
-                    if (item != null)
+                    if (item != null && FederationLibraryManager.GetFederationKey(item) == entry.Key
+                        && _watchProgress?.Checkpoint([item], CancellationToken.None) != false)
                     {
                         _libraryManager.DeleteItem(item, new DeleteOptions { DeleteFileLocation = false });
+                        _watchProgress?.Schedule();
                     }
                 }
                 catch (Exception ex)
@@ -785,8 +792,24 @@ namespace Jellyfin.Plugin.Federation.Services
                     throw new InvalidOperationException("The approved local copy changed before replacement; the downloaded copy was kept and the old item was not removed.");
                 }
 
+                if (_watchProgress != null)
+                {
+                    var approvedPath = oldItem.Path;
+                    if (!_watchProgress.Checkpoint([oldItem], cancellationToken))
+                        throw new InvalidOperationException("Watch progress could not be saved. The original was kept.");
+                    var config = Plugin.Instance?.Configuration;
+                    oldItem = _libraryManager.GetItemById(oldItemGuid);
+                    if (oldItem == null || oldItem.Path != approvedPath || FederationLibraryManager.GetFederationKey(oldItem) != null
+                        || config is not { PreferHigherQualityRemotes: true, EnableQualityReplacementActions: true }
+                        || config.RemoteServers.FirstOrDefault(s => s.Id == server.Id) is not { Enabled: true, AllowDownloads: true } current
+                        || !IsExactQualityUpgrade(oldItem, current, nativeItemId))
+                        throw new InvalidOperationException("The approved copy changed. The original was kept.");
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
                 DownloadProgressTracker.Update(operationId, "Removing the approved old copy...");
                 _libraryManager.DeleteItem(oldItem, new DeleteOptions { DeleteFileLocation = true });
+                _watchProgress?.Schedule();
 
                 // Deletion already completed successfully. A scan scheduling
                 // failure must not turn that completed replacement into an
@@ -1874,7 +1897,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     FederationLibraryManager.TryGetProviderId(localItem.ProviderIds, key, out var localValue)
                     && FederationLibraryManager.TryGetProviderId(entry.Metadata.ProviderIds, key, out var remoteValue)
                     && string.Equals(localValue, remoteValue, StringComparison.OrdinalIgnoreCase));
-                if (!sameTitle)
+                if (!sameTitle || WatchProgressIdentity.From(localItem, _libraryManager.GetItemById)?.MatchesEntry(entry, _federationManager.Cache) != true)
                 {
                     continue;
                 }

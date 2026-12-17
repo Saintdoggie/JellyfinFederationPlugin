@@ -33,8 +33,10 @@ public class BorrowedViewerTests
         ApiKey = FederationTokenAuth.GenerateToken(), IssuedApiKey = FederationTokenAuth.GenerateToken(), Enabled = true
     };
 
-    [Fact]
-    public async Task BorrowedPlayback_OnlySendsAnOpaqueReceiptToTheAuthenticatedLender()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BorrowedPlayback_OnlySendsAnOpaqueReceiptToTheAuthenticatedLender(bool failFirstLookup)
     {
         using var plugin = new RealPluginInstance();
         var link = Friend("lender");
@@ -50,7 +52,11 @@ public class BorrowedViewerTests
         foreach (var peer in plugin.Configuration.RemoteServers)
         {
             var http = new HttpClient(new Capture(messages.Writer)) { BaseAddress = new Uri(peer.Url) };
-            clients.Setup(c => c.GetClient(peer.Id)).Returns(new RemoteServerClient(peer, NullLogger.Instance, http));
+            var client = new RemoteServerClient(peer, NullLogger.Instance, http);
+            if (failFirstLookup && peer == link)
+                clients.SetupSequence(c => c.GetClient(peer.Id)).Throws(new InvalidOperationException("Changed pairing"))
+                    .Returns(client).Returns(client).Returns(client);
+            else clients.Setup(c => c.GetClient(peer.Id)).Returns(client);
         }
 
         var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
@@ -67,11 +73,18 @@ public class BorrowedViewerTests
         try
         {
             sessions.Raise(s => s.PlaybackStart += null, play); // no grant
-            PeerPlaybackGrants.RecordDirect(session.UserId, movie.Id, play.MediaSourceId, owner.Id, Guid.NewGuid(), token);
+            var linkKey = link.LinkKey;
+            PeerPlaybackGrants.RecordDirect(session.UserId, movie.Id, play.MediaSourceId,
+                PeerPlaybackGrants.Issuer.Capture(owner), item, "previous-token");
+            link.LinkKey = FederationTokenAuth.GenerateToken();
+            Assert.Null(PeerPlaybackGrants.FindDirect(session.UserId, movie.Id, play.MediaSourceId));
+            link.LinkKey = linkKey;
+            var issuer = PeerPlaybackGrants.Issuer.Capture(owner);
+            PeerPlaybackGrants.RecordDirect(session.UserId, movie.Id, play.MediaSourceId, issuer, Guid.NewGuid(), token);
             sessions.Raise(s => s.PlaybackStart += null, play); // wrong file
-            PeerPlaybackGrants.RecordDirect(session.UserId, movie.Id, play.MediaSourceId, owner.Id, item, token, Guid.NewGuid().ToString("N"));
+            PeerPlaybackGrants.RecordDirect(session.UserId, movie.Id, play.MediaSourceId, issuer, item, token, Guid.NewGuid().ToString("N"));
             sessions.Raise(s => s.PlaybackStart += null, play); // another edition of the same item
-            PeerPlaybackGrants.RecordDirect(session.UserId, movie.Id, play.MediaSourceId, owner.Id, item, token);
+            PeerPlaybackGrants.RecordDirect(session.UserId, movie.Id, play.MediaSourceId, issuer, item, token);
             plugin.Configuration.ShareViewersWithFriends = false;
             sessions.Raise(s => s.PlaybackStart += null, play);
             plugin.Configuration.ShareViewersWithFriends = true;
@@ -85,7 +98,8 @@ public class BorrowedViewerTests
             second.IsPaused = true;
             sessions.Raise(s => s.PlaybackProgress += null, second);
             sessions.Raise(s => s.PlaybackStopped += null, new PlaybackStopEventArgs { Session = other, Item = movie, PlaySessionId = second.PlaySessionId });
-            foreach (var stopped in new[] { false, false, false, true })
+            // Losing one delivery during reconfiguration must not stop the queue.
+            foreach (var stopped in failFirstLookup ? new[] { false, false, true } : new[] { false, false, false, true })
             {
                 var (url, key, body) = await messages.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3));
                 Assert.Equal(link.Url + "/Plugins/Federation/Peer/Linked/BorrowedViewer", url.AbsoluteUri);

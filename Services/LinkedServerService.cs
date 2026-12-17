@@ -32,7 +32,7 @@ namespace Jellyfin.Plugin.Federation.Services
     /// passed on again (no chains). A direct friendship always wins over one
     /// through a link.</para>
     /// </remarks>
-    public sealed class LinkedServerService : IHostedService, IDisposable
+    public sealed partial class LinkedServerService : IHostedService, IDisposable
     {
         /// <summary>How long a started link waits for both codes.</summary>
         internal static readonly TimeSpan PendingLifetime = TimeSpan.FromMinutes(10);
@@ -155,13 +155,18 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <summary>Admin: what the page shows for every friend that is linked or being linked.</summary>
         internal IReadOnlyList<LinkStatus> Status()
         {
+            lock (Plugin.Instance!.SharingLock) return ReadStatus();
+        }
+
+        private IReadOnlyList<LinkStatus> ReadStatus()
+        {
             var now = UtcNow();
             Sweep(now);
             var servers = Config.RemoteServers ?? new List<RemoteServer>();
             var result = new List<LinkStatus>();
             foreach (var friend in servers.Where(s => s.Kind == ServerKind.Jellyfin && !s.IsThroughLink))
             {
-                _pending.TryGetValue(friend.Id, out var pending);
+                if (_pending.TryGetValue(friend.Id, out var pending) && CurrentAttempt(friend.Id, pending) == null) pending = null;
                 var asked = _peerAsked.TryGetValue(friend.Id, out var at) && now - at < PendingLifetime;
                 if (!friend.Linked && pending == null && !asked)
                 {
@@ -177,7 +182,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     pending == null ? 0 : LinkCode.SecondsLeft(now),
                     pending == null ? 0 : (int)Math.Max(0, (pending.CreatedUtc + PendingLifetime - now).TotalSeconds),
                     asked,
-                    pending?.MyKeyAccepted == true,
+                    pending?.AcceptedAttempt != null,
                     pending?.ReceivedKey != null,
                     pending == null ? 0 : MaxAttempts - pending.Attempts,
                     servers.Where(s => s.ViaLinkedServerId == friend.Id).Select(s => s.Name).OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList(),
@@ -195,21 +200,24 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <summary>Admin: starts linking with <paramref name="friendId"/>; shows a code and tells the friend.</summary>
         internal async Task<(bool Ok, string Message)> StartAsync(string friendId, CancellationToken cancellationToken)
         {
-            var friend = Config.RemoteServers?.FirstOrDefault(s => s.Id == friendId);
-            var why = CannotLink(friend);
-            if (why != null)
+            RemoteServer? friend;
+            Pending pending;
+            lock (Plugin.Instance!.SharingLock)
             {
-                return (false, why);
+                friend = Config.RemoteServers?.FirstOrDefault(s => s.Id == friendId);
+                var why = CannotLink(friend);
+                if (why != null) return (false, why);
+                if (!FriendPrivacyPolicy.Active(friend)) return (false, "This friend is not active.");
+                if (friend!.Linked) return (false, $"{friend.Name} is already linked.");
+                if (DecisionPending(friendId)) return (false, ConfirmAgain);
+                pending = new Pending(friend, UtcNow());
+                _pending[friend.Id] = pending;
             }
-
-            if (friend!.Linked)
-            {
-                return (false, $"{friend.Name} is already linked.");
-            }
-
-            var now = UtcNow();
-            _pending[friend.Id] = new Pending(LinkCode.NewSecret(), now);
             var (status, _) = await _clientFactory.GetClient(friend).SendLinkAsync<LinkAnswer>(HttpMethod.Post, "Request", new { }, null, cancellationToken).ConfigureAwait(false);
+            lock (Plugin.Instance!.SharingLock)
+            {
+                if (CurrentAttempt(friendId, pending) == null) return (false, LinkChanged);
+            }
             _logger.LogInformation("[Federation] Started linking with {Name}", friend.Name);
             return status is >= 200 and < 300
                 ? (true, $"Type this code on {friend.Name} (its Friends tab → this server → Link), then type {friend.Name}'s code here.")
@@ -217,10 +225,15 @@ namespace Jellyfin.Plugin.Federation.Services
         }
 
         /// <summary>Admin: stops a link that is being made.</summary>
-        internal void Cancel(string friendId)
+        internal bool Cancel(string friendId)
         {
-            _pending.TryRemove(friendId, out _);
-            _peerAsked.TryRemove(friendId, out _);
+            lock (Plugin.Instance!.SharingLock)
+            {
+                if (DecisionPending(friendId)) return false;
+                _pending.TryRemove(friendId, out _);
+                _peerAsked.TryRemove(friendId, out _);
+                return true;
+            }
         }
 
         /// <summary>
@@ -230,27 +243,32 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         internal async Task<(bool Ok, string Message)> EnterCodeAsync(string friendId, string? code, CancellationToken cancellationToken)
         {
-            var friend = Config.RemoteServers?.FirstOrDefault(s => s.Id == friendId);
-            var why = CannotLink(friend);
-            if (why != null)
-            {
-                return (false, why);
-            }
-
-            Sweep(UtcNow());
-            if (!_pending.TryGetValue(friend!.Id, out var pending))
-            {
-                return (false, "Click Link first, so this server shows its own code too.");
-            }
-
+            RemoteServer? friend;
+            Pending? pending;
+            long verifyGeneration;
+            string? receivedAtSend;
             var digits = LinkCode.Normalize(code);
+            bool retry;
+            lock (Plugin.Instance!.SharingLock)
+            {
+                if (!_pending.TryGetValue(friendId, out pending))
+                    return (false, "Click Link first, so this server shows its own code too.");
+                friend = CurrentAttempt(friendId, pending);
+                if (friend == null) return (false, LinkChanged);
+                retry = pending.Ready && (pending.Witnessed || string.IsNullOrWhiteSpace(code));
+                if (!retry && digits != null) pending.VerifyGeneration++;
+                verifyGeneration = pending.VerifyGeneration;
+                receivedAtSend = pending.ReceivedAttempt;
+            }
+            if (retry) return await FinishAsync(friendId, pending, cancellationToken).ConfigureAwait(false);
+
             if (digits == null)
             {
                 return (false, "Type the six digits shown on the other server.");
             }
 
-            var key = FederationTokenAuth.GenerateToken();
-            var (status, answer) = await _clientFactory.GetClient(friend).SendLinkAsync<LinkAnswer>(HttpMethod.Post, "Verify", new LinkVerifyBody { Code = digits, Key = key }, null, cancellationToken).ConfigureAwait(false);
+            var verify = new LinkVerifyBody { Code = digits, Key = pending.MyIssuedKey, Attempt = pending.Attempt };
+            var (status, answer) = await _clientFactory.GetClient(friend).SendLinkAsync<LinkAnswer>(HttpMethod.Post, "Verify", verify, null, cancellationToken).ConfigureAwait(false);
             if (status == 0)
             {
                 return (false, $"{friend.Name} could not be reached.");
@@ -266,20 +284,30 @@ namespace Jellyfin.Plugin.Federation.Services
                 return (false, answer?.Error switch
                 {
                     "not-started" => $"Click Link on {friend.Name} first, then type its code here.",
+                    "update-required" => "Update Federation on both servers before making a new link.",
                     "too-many" => $"Too many wrong codes: {friend.Name} stopped this link. Start again on both servers.",
                     _ => $"That is not the code {friend.Name} shows. Codes change every {LinkCode.StepSeconds} seconds."
                 });
             }
 
-            lock (pending)
+            lock (Plugin.Instance!.SharingLock)
             {
-                pending.MyIssuedKey = key;
-                pending.MyKeyAccepted = true;
+                friend = CurrentAttempt(friendId, pending);
+                if (friend == null) return (false, LinkChanged);
+                if (pending.Witnessed) return (false, ConfirmAgain);
+                if (pending.VerifyGeneration != verifyGeneration) return (false, LinkChanged);
+                if (!ValidAttempt(answer.Attempt)) return (false, "Update Federation on both servers before making a new link.");
+                // A lost restart notice can leave an old incoming approval. Only
+                // replace one already present at send, never a newer peer's entry.
+                if (pending.ReceivedAttempt != answer.Attempt)
+                {
+                    if (pending.ReceivedAttempt != receivedAtSend) return (false, LinkChanged);
+                    pending.ReceivedAttempt = pending.ReceivedKey = null;
+                }
+                pending.AcceptedAttempt = answer.Attempt;
+                if (!pending.Ready) return (true, $"{friend.Name} accepted this code. Now type this server's code on {friend.Name}.");
             }
-
-            return TryComplete(friend, pending)
-                ? (true, $"Linked with {friend.Name}. Its friends are being added here.")
-                : (true, $"{friend.Name} accepted this code. Now type this server's code on {friend.Name}.");
+            return await FinishAsync(friendId, pending, cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -291,28 +319,34 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         internal async Task<(bool Ok, string Message)> SetDirectionAsync(string friendId, int direction, CancellationToken cancellationToken)
         {
-            var friend = Config.RemoteServers?.FirstOrDefault(s => s.Id == friendId && !s.IsThroughLink);
-            if (friend == null || !friend.Linked)
-            {
-                return (false, "This server is not linked.");
-            }
-
-            if (!LinkCatalog.IsValid(direction))
-            {
-                return (false, "Unknown direction.");
-            }
-
+            if (!LinkCatalog.IsValid(direction)) return (false, "Unknown direction.");
             var value = (LinkCatalogDirection)direction;
-            var receivedBefore = LinkCatalog.ReceivesHere(friend);
-            friend.LinkCatalog = value;
-            var (status, answer) = await _clientFactory.GetClient(friend).SendLinkAsync<LinkAnswer>(HttpMethod.Post, "Direction", new LinkDirectionBody { Direction = (int)value }, friend.LinkKey, cancellationToken).ConfigureAwait(false);
-            var told = status is >= 200 and < 300 && answer?.Ok == true;
-            if (told)
+            RemoteServer? friend;
+            LinkSnapshot link;
+            bool receivedBefore;
+            lock (Plugin.Instance!.SharingLock)
             {
-                friend.LinkCatalogPeer = value;
+                friend = Config.RemoteServers?.FirstOrDefault(s => s.Id == friendId && !s.IsThroughLink);
+                if (friend == null || !friend.Linked) return (false, "This server is not linked.");
+                link = new LinkSnapshot(friend);
+                receivedBefore = LinkCatalog.ReceivesHere(friend);
+                friend.LinkCatalog = value;
+                Plugin.Instance.SaveConfiguration();
             }
 
-            Plugin.Instance!.SaveConfiguration();
+            var (status, answer) = await _clientFactory.GetClient(friend).SendLinkAsync<LinkAnswer>(HttpMethod.Post, "Direction", new LinkDirectionBody { Direction = (int)value }, link.Key, cancellationToken).ConfigureAwait(false);
+            var told = status is >= 200 and < 300 && answer?.Ok == true;
+            lock (Plugin.Instance.SharingLock)
+            {
+                friend = link.Resolve(Config);
+                if (friend == null || friend.LinkCatalog != value) return (false, "The link changed. Refresh and check its direction.");
+                if (told)
+                {
+                    friend.LinkCatalogPeer = value;
+                    Plugin.Instance.SaveConfiguration();
+                }
+            }
+
             _logger.LogInformation("[Federation] Link with {Name}: {Direction}", friend.Name, LinkCatalog.Describe(friend));
             await DirectionChangedAsync(friend, receivedBefore).ConfigureAwait(false);
             if (told)
@@ -334,43 +368,29 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var mine = LinkCatalog.Mirror((LinkCatalogDirection)body.Direction);
-            var receivedBefore = LinkCatalog.ReceivesHere(caller);
-            caller.LinkCatalog = mine;
-            caller.LinkCatalogPeer = mine;
-            Plugin.Instance!.SaveConfiguration();
+            bool receivedBefore;
+            lock (Plugin.Instance!.SharingLock)
+            {
+                if (!caller.Linked || !FriendPrivacyPolicy.Active(caller) || !Config.RemoteServers.Contains(caller))
+                    return new LinkAnswer { Ok = false, Error = "not-linked" };
+                receivedBefore = LinkCatalog.ReceivesHere(caller);
+                caller.LinkCatalog = mine;
+                caller.LinkCatalogPeer = mine;
+                Plugin.Instance.SaveConfiguration();
+            }
             _logger.LogInformation("[Federation] {Name} changed the link: {Direction}", caller.Name, LinkCatalog.Describe(caller));
             await DirectionChangedAsync(caller, receivedBefore).ConfigureAwait(false);
             return new LinkAnswer { Ok = true, Linked = true };
         }
 
-        /// <summary>
-        /// Notes what <paramref name="linked"/> reported in its status: its own
-        /// direction (turned to this side). Returns true when that changed what
-        /// this server shows.
-        /// </summary>
-        internal async Task<bool> NotePeerDirectionAsync(RemoteServer linked, int? reported)
+        // Called under SharingLock with the exact pairing that supplied this status.
+        private static void NotePeerDirection(RemoteServer linked, int? reported)
         {
-            if (reported is not int value || !LinkCatalog.IsValid(value))
-            {
-                return false;
-            }
-
+            if (reported is not int value || !LinkCatalog.IsValid(value)) return;
             var mirrored = LinkCatalog.Mirror((LinkCatalogDirection)value);
-            if (linked.LinkCatalogPeer == mirrored)
-            {
-                return false;
-            }
-
-            var receivedBefore = LinkCatalog.ReceivesHere(linked);
+            if (linked.LinkCatalogPeer == mirrored) return;
             linked.LinkCatalogPeer = mirrored;
             Plugin.Instance!.SaveConfiguration();
-            if (receivedBefore == LinkCatalog.ReceivesHere(linked))
-            {
-                return false;
-            }
-
-            await DirectionChangedAsync(linked, receivedBefore).ConfigureAwait(false);
-            return true;
         }
 
         private async Task DirectionChangedAsync(RemoteServer linked, bool receivedBefore)
@@ -436,7 +456,21 @@ namespace Jellyfin.Plugin.Federation.Services
         }
 
         /// <summary>Peer: the friend's admin clicked Link (shown here so this admin clicks it too).</summary>
-        internal void PeerRequested(RemoteServer caller) => _peerAsked[caller.Id] = UtcNow();
+        internal void PeerRequested(RemoteServer caller)
+        {
+            lock (Plugin.Instance!.SharingLock)
+            {
+                if (!Config.RemoteServers.Contains(caller) || caller.Linked || !FriendPrivacyPolicy.Active(caller)) return;
+                _peerAsked[caller.Id] = UtcNow();
+                if (!_pending.TryGetValue(caller.Id, out var pending) || pending.Witnessed) return;
+                // A new attempt on the peer retires both approvals and any
+                // verification still in flight. Do not reset the attempt budget.
+                pending.VerifyGeneration++;
+                pending.AcceptedAttempt = pending.ReceivedAttempt = pending.ReceivedKey = null;
+            }
+        }
+
+        private static bool ValidAttempt(string? value) => Guid.TryParseExact(value, "N", out var id) && id != Guid.Empty;
 
         /// <summary>Peer: the friend's admin typed this server's code.</summary>
         internal LinkAnswer PeerVerify(RemoteServer caller, LinkVerifyBody? body)
@@ -446,15 +480,13 @@ namespace Jellyfin.Plugin.Federation.Services
                 return new LinkAnswer { Ok = false, Error = "invalid" };
             }
 
-            var now = UtcNow();
-            Sweep(now);
-            if (!_pending.TryGetValue(caller.Id, out var pending))
+            lock (Plugin.Instance!.SharingLock)
             {
-                return new LinkAnswer { Ok = false, Error = "not-started" };
-            }
+                if (!_pending.TryGetValue(caller.Id, out var pending) || CurrentAttempt(caller.Id, pending) != caller)
+                    return new LinkAnswer { Ok = false, Error = "not-started" };
 
-            lock (pending)
-            {
+                if (pending.Witnessed) return new LinkAnswer { Error = "confirming" };
+                var now = UtcNow();
                 if (!LinkCode.Matches(pending.Secret, body.Code, now))
                 {
                     pending.Attempts++;
@@ -468,10 +500,18 @@ namespace Jellyfin.Plugin.Federation.Services
                     return new LinkAnswer { Ok = false, Error = "wrong-code" };
                 }
 
+                if (!ValidAttempt(body.Attempt)) return new LinkAnswer { Ok = false, Error = "update-required" };
+                // Request is best effort. Even if the restart notice was lost,
+                // a new peer attempt can never inherit a previous approval.
+                if (pending.AcceptedAttempt != body.Attempt) pending.AcceptedAttempt = null;
+                if (pending.ReceivedAttempt == body.Attempt && pending.ReceivedKey != body.Key)
+                    return new LinkAnswer { Ok = false, Error = "invalid" };
+                pending.ReceivedAttempt = body.Attempt;
                 pending.ReceivedKey = body.Key;
+                // Verify records one code only. A delayed message is not evidence
+                // that its sender still has this pending attempt.
+                return new LinkAnswer { Ok = true, Attempt = pending.Attempt };
             }
-
-            return new LinkAnswer { Ok = true, Linked = TryComplete(caller, pending) };
         }
 
         /// <summary>True when <paramref name="caller"/> is linked and presented its link key.</summary>
@@ -497,7 +537,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     && s.Enabled
                     && !s.IsThroughLink
                     && !s.Paired
-                    && s.Id != caller.Id
+                    && FriendPrivacyPolicy.ShowsFriend(caller, s)
                     && !string.IsNullOrEmpty(s.ApiKey)
                     && ConfigValidator.IsValidServerUrl(s.Url)
                     && !string.Equals(s.FederationId, caller.FederationId, StringComparison.OrdinalIgnoreCase))
@@ -627,20 +667,20 @@ namespace Jellyfin.Plugin.Federation.Services
             await _importLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                var current = link.Resolve(Config);
-                if (current == null || CannotLink(current) != null)
+                RemoteServer? current;
+                bool receivedBefore;
+                lock (Plugin.Instance!.SharingLock)
                 {
-                    return null;
+                    current = link.Resolve(Config);
+                    if (current == null || CannotLink(current) != null) return null;
+                    var ok = status is >= 200 and < 300 && body != null;
+                    PeerStatus[current.Id] = (UtcNow(), ok ? body : null, status);
+                    if (!ok) return null;
+                    receivedBefore = LinkCatalog.ReceivesHere(current);
+                    NotePeerDirection(current, body!.Direction);
                 }
-
-                var ok = status is >= 200 and < 300 && body != null;
-                PeerStatus[current.Id] = (UtcNow(), ok ? body : null, status);
-                if (ok)
-                {
-                    await NotePeerDirectionAsync(current, body!.Direction).ConfigureAwait(false);
-                }
-
-                return ok ? body : null;
+                await DirectionChangedAsync(current, receivedBefore).ConfigureAwait(false);
+                return body;
             }
             finally
             {
@@ -680,13 +720,15 @@ namespace Jellyfin.Plugin.Federation.Services
             public string Id { get; } = server.Id;
             public string Key { get; } = server.LinkKey;
             private string IssuedKey { get; } = server.IssuedLinkKey;
+            private string Binding { get; } = BorrowedViewer.Link(server);
 
-            public RemoteServer? Resolve(PluginConfiguration config)
+            public RemoteServer? Resolve(PluginConfiguration config, bool revoking = false)
             {
                 var id = Id;
                 var current = config.RemoteServers?.FirstOrDefault(s => s.Id == id);
                 return current != null && current.Linked
-                    && current.LinkKey == Key && current.IssuedLinkKey == IssuedKey ? current : null;
+                    && current.LinkKey == Key && current.IssuedLinkKey == IssuedKey
+                    && (revoking || FriendPrivacyPolicy.Active(current) && Binding == BorrowedViewer.Link(current)) ? current : null;
             }
         }
 
@@ -699,14 +741,20 @@ namespace Jellyfin.Plugin.Federation.Services
             await _importLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                var config = Config;
-                var current = link.Resolve(config);
-                if (current == null || CannotLink(current) != null)
+                var touchedServers = new List<string>();
+                var touchedMappings = new HashSet<LibraryMapping>();
+                int changed;
+                lock (Plugin.Instance!.SharingLock)
                 {
-                    return -1;
+                    var config = Config;
+                    var current = link.Resolve(config);
+                    if (current == null || CannotLink(current) != null) return -1;
+                    changed = Reconcile(config, current, friends, touchedServers, touchedMappings);
                 }
 
-                return await ReconcileAsync(config, current, friends).ConfigureAwait(false);
+                if (changed > 0 || touchedMappings.Count > 0)
+                    await AfterChangeAsync(touchedServers, touchedMappings.ToList()).ConfigureAwait(false);
+                return changed;
             }
             finally
             {
@@ -714,7 +762,8 @@ namespace Jellyfin.Plugin.Federation.Services
             }
         }
 
-        private async Task<int> ReconcileAsync(PluginConfiguration config, RemoteServer linked, IReadOnlyList<LinkedFriend> friends)
+        private int Reconcile(PluginConfiguration config, RemoteServer linked, IReadOnlyList<LinkedFriend> friends,
+            List<string> touchedServers, HashSet<LibraryMapping> touchedMappings)
         {
             config.LibraryMappings ??= new List<LibraryMapping>();
             var selfId = config.LocalFederationId ?? string.Empty;
@@ -722,8 +771,6 @@ namespace Jellyfin.Plugin.Federation.Services
             var direct = config.RemoteServers.Where(s => !s.IsThroughLink).ToList();
             var mine = config.RemoteServers.Where(s => s.ViaLinkedServerId == linked.Id).ToList();
             var keep = new HashSet<string>(StringComparer.Ordinal);
-            var touchedServers = new List<string>();
-            var touchedMappings = new HashSet<LibraryMapping>();
             var changed = 0;
 
             foreach (var f in friends.Take(500))
@@ -779,9 +826,15 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
                 else if (row.ApiKey != f.Key || row.Url != f.Url.TrimEnd('/') || row.Name != name)
                 {
-                    row.ApiKey = f.Key;
-                    row.Url = f.Url.TrimEnd('/');
-                    row.Name = name;
+                    // A reader holding the prior row must see the old address AND
+                    // key, even when this refresh changes both at once.
+                    var index = config.RemoteServers.IndexOf(row);
+                    if (index < 0 || !ReferenceEquals(config, Config)) return -1;
+                    var next = row.WithEndpoint(f.Url.TrimEnd('/'), f.Key);
+                    next.Name = name;
+                    config.RemoteServers[index] = next;
+                    mine[mine.IndexOf(row)] = next;
+                    row = next;
                     changed++;
                     touchedServers.Add(row.Id);
                     _clientFactory.Invalidate(row.Id);
@@ -830,7 +883,6 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 Plugin.Instance!.SaveConfiguration();
                 _logger.LogInformation("[Federation] Friends through linked server {Name}: {Count} now, {Changed} change(s)", linked.Name, keep.Count, changed);
-                await AfterChangeAsync(touchedServers, touchedMappings.ToList()).ConfigureAwait(false);
             }
 
             return changed;
@@ -891,41 +943,45 @@ namespace Jellyfin.Plugin.Federation.Services
             await _importLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                var config = Config;
-                // Revoke the live link and remove its rows in one critical section
-                // with apply. On server removal the direct row is already gone.
-                if (unlink)
-                {
-                    var friend = link.Resolve(config);
-                    if (friend == null)
-                    {
-                        return -1;
-                    }
-
-                    friend.Linked = false;
-                    friend.LinkedAtUtc = null;
-                    friend.LinkKey = string.Empty;
-                    friend.IssuedLinkKey = string.Empty;
-                    friend.LinkCatalog = LinkCatalogDirection.BothWays;
-                    friend.LinkCatalogPeer = null;
-                    PeerStatus.TryRemove(friend.Id, out _);
-                    Cancel(friend.Id);
-                    _logger.LogInformation("[Federation] Unlinked from {Name}", friend.Name);
-                }
-
-                var rows = (config.RemoteServers ?? new List<RemoteServer>()).Where(s => s.ViaLinkedServerId == link.Id).ToList();
+                List<RemoteServer> rows;
                 var mappings = new HashSet<LibraryMapping>();
-                foreach (var row in rows)
+                lock (Plugin.Instance!.SharingLock)
                 {
-                    foreach (var m in RemoveRow(config, row))
+                    var config = Config;
+                    // Revoke the live link and remove its rows in one critical section
+                    // with apply. On server removal the direct row is already gone.
+                    if (unlink)
                     {
-                        mappings.Add(m);
-                    }
-                }
+                        var friend = link.Resolve(config, revoking: true);
+                        if (friend == null)
+                        {
+                            return -1;
+                        }
 
-                if (unlink || rows.Count > 0)
-                {
-                    Plugin.Instance!.SaveConfiguration();
+                        friend.Linked = false;
+                        friend.LinkedAtUtc = null;
+                        friend.LinkKey = string.Empty;
+                        friend.IssuedLinkKey = string.Empty;
+                        friend.LinkCatalog = LinkCatalogDirection.BothWays;
+                        friend.LinkCatalogPeer = null;
+                        PeerStatus.TryRemove(friend.Id, out _);
+                        Cancel(friend.Id);
+                        _logger.LogInformation("[Federation] Unlinked from {Name}", friend.Name);
+                    }
+
+                    rows = (config.RemoteServers ?? new List<RemoteServer>()).Where(s => s.ViaLinkedServerId == link.Id).ToList();
+                    foreach (var row in rows)
+                    {
+                        foreach (var m in RemoveRow(config, row))
+                        {
+                            mappings.Add(m);
+                        }
+                    }
+
+                    if (unlink || rows.Count > 0)
+                    {
+                        Plugin.Instance!.SaveConfiguration();
+                    }
                 }
 
                 if (rows.Count > 0)
@@ -996,27 +1052,35 @@ namespace Jellyfin.Plugin.Federation.Services
             });
         }
 
-        private bool TryComplete(RemoteServer friend, Pending pending)
+        private const string LinkChanged = "This link attempt changed or expired. Start again on both servers.";
+
+        // Called under SharingLock, including after a peer round trip. An ordinary
+        // settings save can replace the object without changing the pairing. A
+        // cancelled/restarted attempt or a different connection cannot inherit it.
+        private RemoteServer? CurrentAttempt(string id, Pending expected)
         {
-            string received;
-            string issued;
-            lock (pending)
-            {
-                if (!pending.MyKeyAccepted || pending.ReceivedKey == null || pending.MyIssuedKey == null || pending.Completed)
-                {
-                    return pending.Completed;
-                }
+            if (!_pending.TryGetValue(id, out var current) || current != expected) return null;
+            var friend = Config.RemoteServers?.FirstOrDefault(s => s.Id == id);
+            if (friend is { Linked: false } && FriendPrivacyPolicy.Active(friend) && CannotLink(friend) == null
+                && UtcNow() - expected.CreatedUtc <= PendingLifetime && expected.Binding == BorrowedViewer.Link(friend)) return friend;
+            _pending.TryRemove(id, out _);
+            return null;
+        }
 
-                pending.Completed = true;
-                received = pending.ReceivedKey;
-                issued = pending.MyIssuedKey;
-            }
-
-            friend.Linked = true;
+        // Called only after both halves and a live confirmation, under SharingLock.
+        private void Publish(RemoteServer friend, Pending pending)
+        {
+            var before = (friend.LinkKey, friend.IssuedLinkKey, friend.LinkedAtUtc, friend.Linked);
+            friend.LinkKey = pending.ReceivedKey!;
+            friend.IssuedLinkKey = pending.MyIssuedKey;
             friend.LinkedAtUtc = UtcNow();
-            friend.LinkKey = received;
-            friend.IssuedLinkKey = issued;
-            Plugin.Instance!.SaveConfiguration();
+            friend.Linked = true;
+            try { Plugin.Instance!.SaveConfiguration(); }
+            catch
+            {
+                (friend.LinkKey, friend.IssuedLinkKey, friend.LinkedAtUtc, friend.Linked) = before;
+                throw;
+            }
             _pending.TryRemove(friend.Id, out _);
             _peerAsked.TryRemove(friend.Id, out _);
             _logger.LogInformation("[Federation] Linked with {Name}", friend.Name);
@@ -1033,7 +1097,6 @@ namespace Jellyfin.Plugin.Federation.Services
                     _logger.LogWarning(ex, "[Federation] Could not fetch friends from newly linked {Name}; retrying on the next refresh", friend.Name);
                 }
             });
-            return true;
         }
 
         private void Sweep(DateTime now)
@@ -1055,27 +1118,21 @@ namespace Jellyfin.Plugin.Federation.Services
             }
         }
 
-        private sealed class Pending
+        private sealed class Pending(RemoteServer friend, DateTime createdUtc)
         {
-            public Pending(byte[] secret, DateTime createdUtc)
-            {
-                Secret = secret;
-                CreatedUtc = createdUtc;
-            }
-
-            public byte[] Secret { get; }
-
-            public DateTime CreatedUtc { get; }
-
+            public string Binding { get; } = BorrowedViewer.Link(friend);
+            public byte[] Secret { get; } = LinkCode.NewSecret();
+            public DateTime CreatedUtc { get; } = createdUtc;
             public int Attempts { get; set; }
-
-            public string? MyIssuedKey { get; set; }
-
-            public bool MyKeyAccepted { get; set; }
-
+            public string MyIssuedKey { get; } = FederationTokenAuth.GenerateToken();
+            public string Attempt { get; } = Guid.NewGuid().ToString("N");
+            public long VerifyGeneration { get; set; }
+            public string? AcceptedAttempt { get; set; }
+            public string? ReceivedAttempt { get; set; }
             public string? ReceivedKey { get; set; }
-
-            public bool Completed { get; set; }
+            public bool Ready => ReceivedKey != null && ReceivedAttempt != null && ReceivedAttempt == AcceptedAttempt;
+            public string? Ticket { get; set; }
+            public bool Witnessed { get; set; }
         }
     }
 
@@ -1147,6 +1204,9 @@ namespace Jellyfin.Plugin.Federation.Services
     /// <summary>Body of <c>Peer/Linked/Verify</c>.</summary>
     public sealed class LinkVerifyBody
     {
+        /// <summary>Gets or sets the sender's current link attempt, not a credential.</summary>
+        public string? Attempt { get; set; }
+
         /// <summary>Gets or sets the six digits the admin typed.</summary>
         public string? Code { get; set; }
 
@@ -1157,6 +1217,9 @@ namespace Jellyfin.Plugin.Federation.Services
     /// <summary>Answer of the link calls.</summary>
     public sealed class LinkAnswer
     {
+        /// <summary>Gets or sets the answering attempt on successful verification only.</summary>
+        public string? Attempt { get; set; }
+
         /// <summary>Gets or sets a value indicating whether the call did what it asked.</summary>
         public bool Ok { get; set; }
 

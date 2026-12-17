@@ -90,6 +90,16 @@ public sealed class AdaptiveSourceRanking
         }
     }
 
+    // Read timestamps separately: a probe or stall must not refresh an old transfer.
+    internal (double? Mbps, DateTime TransferUtc, DateTime StallUtc) HealthMeasurements(string serverId)
+    {
+        if (!_observations.TryGetValue(serverId, out var observation)) return default;
+        lock (observation)
+        {
+            return (observation.Mbps, observation.TransferAt.UtcDateTime, observation.StallAt.UtcDateTime);
+        }
+    }
+
     public double Score(RemoteServer server, long bitrate, int height, int? capMbps)
     {
         var reliability = 0.85;

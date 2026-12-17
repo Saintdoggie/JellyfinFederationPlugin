@@ -48,6 +48,41 @@ def smoke():
             fb.go(page, base, '#/configurationpage?name=Jellyfin%20Federation')
             page.locator('#fedTabCatalog').click()
             cards = page.locator('#fedCatalogGrid .fed-catalog-card')
+            cards.first.wait_for()
+            loaded = page.locator('[data-fed-action="catalog-select-loaded"]')
+            all_results = page.locator('[data-fed-action="catalog-select-all"]')
+            count = page.locator('#fedCatalogSelectedCount')
+            clear = page.locator('[data-fed-action="catalog-clear-selection"]')
+            qa.check(cards.count() == 3 and str(len(incoming)) in all_results.inner_text(), 'Wrong result count')
+            loaded.focus()
+            loaded.press('Space')
+            qa.check(count.inner_text() == '3 selected', 'Could not select loaded titles')
+            with page.expect_response(lambda r: 'selectionOnly=true' in r.url) as snapshot:
+                all_results.click()
+            picked_all = {x['id'] for x in snapshot.value.json()['items']}
+            qa.check(picked_all == {x['id'] for x in incoming} and cards.count() == 3, 'Selection omitted pages or rendered their posters')
+            page.wait_for_function("n => document.querySelector('#fedCatalogSelectedCount').textContent === n+' selected'", arg=len(picked_all))
+            for width in [320, 768, 1024, 1440, 400]:
+                page.set_viewport_size({'width':width,'height':800})
+                qa.check(page.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'Bulk controls overflow')
+                if shot := os.environ.get('FEDERATION_QA_SHOTS'):
+                    Path(shot).mkdir(parents=True, exist_ok=True)
+                    page.locator('#fedCatalogActionBar').screenshot(path=str(Path(shot) / f'bulk-controls-{width}.png'))
+            page.locator('[data-fed-action="catalog-load-more"]').click()
+            cards.nth(4).wait_for()
+            qa.check(cards.nth(4).get_attribute('aria-pressed') == 'true', 'Later pages lost bulk checks')
+            cards.nth(4).click()
+            qa.check(count.inner_text() == f'{len(picked_all)-1} selected', 'Exception not retained')
+            with page.expect_response(lambda r: 'BrowseLocalItems' in r.url and 'incoming=true' not in r.url):
+                page.locator('#fedCatalogScope').select_option('outgoing')
+            qa.check(count.inner_text() == '0 selected', 'Incoming picks leaked into outgoing sharing')
+            with page.expect_response(lambda r: 'BrowseLocalItems' in r.url and 'incoming=true' in r.url):
+                page.locator('#fedCatalogScope').select_option('incoming')
+            cards.first.wait_for()
+            qa.check(count.inner_text() == f'{len(picked_all)-1} selected', 'Scope switch lost the picks')
+            clear.click()
+            qa.check(count.inner_text() == '0 selected', 'Clear did not clear all pages')
+            print('BULK PASS: all pages selected from one snapshot; later cards, exception, scopes, keyboard, clear and 320–1440px verified',flush=True)
             picked = []
             for i in range(3):
                 card = cards.nth(i * 3)
@@ -63,6 +98,7 @@ def smoke():
                 page.locator('#fedCatalogSearch').fill('QA Friend')
                 page.locator('[data-fed-action="catalog-search"]').click()
             page.locator('#fedCatalogReview summary').click()
+            page.locator('#fedCatalogReview li').nth(2).wait_for(state='visible')
             qa.check(page.locator('#fedCatalogReview li').count() == 3, 'Review lost picks after paging and searching')
             width = page.evaluate('document.documentElement.scrollWidth')
             qa.check(width <= 400, f'Mobile dashboard overflowed horizontally: {width}px')
@@ -73,12 +109,26 @@ def smoke():
                 page.locator('[data-fed-action="catalog-hide-incoming"]').click()
             qa.check(set(batch.value.json()['hiddenItemIds']) == set(picked), 'The hide batch did not contain exactly the picks')
             page.wait_for_function("document.querySelector('#fedCatalogSelectedCount').textContent === '0 selected'")
+            # Select every remaining result without paging in the rest of the
+            # posters. Exclude one title and verify the actual write and readback.
+            cards.first.wait_for()
+            with page.expect_response(lambda r: 'selectionOnly=true' in r.url):
+                all_results.click()
+            remainder = picked_all - set(picked)
+            page.wait_for_function("n => document.querySelector('#fedCatalogSelectedCount').textContent === n+' selected'", arg=len(remainder))
+            keep = cards.first.get_attribute('data-id')
+            cards.first.click()
+            with page.expect_response(lambda r: r.url.endswith(HIDDEN + '/HideBatch')) as second:
+                page.locator('[data-fed-action="catalog-hide-incoming"]').click()
+            qa.check(set(second.value.json()['hiddenItemIds']) == remainder - {keep}, 'Off-page hide did not respect the exception')
+            page.wait_for_function("document.querySelector('#fedCatalogSelectedCount').textContent === '0 selected'")
+            picked.extend(sorted(remainder - {keep}))
             qa.check(not errors, 'Browser errors: ' + '; '.join(errors[:3]))
             page.context.close()
         prior_keys = {row['key'] for row in qa.request(base, HIDDEN, admin)}
-        qa.check(len(prior_keys) == 3, 'Three exact hide keys were not saved')
+        qa.check(len(prior_keys) == len(picked) == len(incoming) - 1, 'Did not save the exact cross-page selection')
         repeated = qa.request(base, HIDDEN + '/HideBatch', admin, {'ItemIds': picked + picked[:1]})
-        qa.check(len(repeated['hiddenItemIds']) == 3 and set(repeated['hiddenItemIds']) == set(picked)
+        qa.check(len(repeated['hiddenItemIds']) == len(picked) and set(repeated['hiddenItemIds']) == set(picked)
                  and not repeated['unavailableItemIds'], 'Retry did not confirm already-hidden IDs without duplicates')
         settings = qa.request(base, '/Plugins/Federation/Configuration', admin)
         qa.request(base, '/Plugins/Federation/Configuration', admin, settings)
@@ -93,8 +143,8 @@ def smoke():
         def restored():
             qa.request(base, '/Plugins/Federation/Refresh', admin, {})
             return viewer_movies() == original_viewer
-        qa.wait_for(restored, 'The three movies did not return after undo and refresh')
-        print('PASS: selected three movies across three pages using the keyboard; search kept picks; one exact batch; rejected non-admin, local and invalid IDs; source unchanged; refresh kept hides; undo restored all three.', flush=True)
+        qa.wait_for(restored, 'The movies did not return after undo and refresh')
+        print(f'PASS: selected across three pages and all results minus one; {len(picked)} hidden with exact readback, source unchanged, refresh retained and undo restored every title', flush=True)
     finally:
         lab.down()
 

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -42,6 +44,65 @@ namespace Jellyfin.Plugin.Federation.Services
         Task<bool> ProbeHttpsUpgradeAsync(RemoteServer server, CancellationToken cancellationToken);
     }
 
+    // The header, base address and wrapper must come from one capture, never
+    // from separate reads of a mutable configuration row. Only the fingerprint
+    // goes into shared grant caches.
+    internal sealed class RemoteServerBinding
+    {
+        internal RemoteServerBinding(RemoteServer server)
+        {
+            ArgumentNullException.ThrowIfNull(server);
+            // Capture one hop only. Issuer includes the lender ID and its own
+            // row digest, not a recursive walk through possibly malformed links.
+            ApiKey = server.ApiKey;
+            _issuer = PeerPlaybackGrants.Issuer.Capture(server);
+            // Config edits do not take the pool lock. Never construct even an
+            // unpooled client from a torn address/header pair.
+            if (ApiKey != server.ApiKey || BaseUrl != RemoteServerClientFactory.EffectiveUrl(server) || ServerId != server.Id)
+            {
+                throw new InvalidOperationException("The remote pairing changed during transport creation.");
+            }
+
+            _kind = server.Kind;
+            Paired = server.Paired;
+            _linked = server.Linked;
+            Fingerprint = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                Issuer = _issuer, ApiKey, Kind = _kind, Paired, Linked = _linked
+            })));
+        }
+
+        private readonly PeerPlaybackGrants.Issuer _issuer;
+        private readonly ServerKind _kind;
+        private readonly bool _linked;
+        internal bool Paired { get; }
+        internal string ServerId => _issuer.ServerId;
+        internal string BaseUrl => _issuer.PeerBase;
+        internal bool Borrowed => !string.IsNullOrEmpty(_issuer.LenderId);
+        internal string ApiKey { get; }
+        internal string Fingerprint { get; }
+
+        internal bool Matches(RemoteServer server)
+            => ApiKey == server.ApiKey && _kind == server.Kind && Paired == server.Paired && _linked == server.Linked
+                && _issuer == PeerPlaybackGrants.Issuer.Capture(server);
+
+        internal bool Current(RemoteServer server)
+        {
+            if (!Matches(server) || !FriendPrivacyPolicy.Active(server)) return false;
+            var config = Plugin.Instance?.Configuration;
+            if (config == null) return !Borrowed;
+            var live = config.RemoteServers.Find(s => s.Id == ServerId);
+            if (live == null || !FriendPrivacyPolicy.Active(live) || (!ReferenceEquals(server, live) && !Matches(live))) return false;
+            if (!Borrowed) return true;
+
+            var lender = config.RemoteServers.Find(s => s.Id == _issuer.LenderId);
+            return lender is { Linked: true } && FriendPrivacyPolicy.Active(lender)
+                && LinkedServerService.CannotLink(lender) == null
+                && !string.IsNullOrWhiteSpace(lender.LinkKey) && !string.IsNullOrWhiteSpace(lender.IssuedLinkKey)
+                && BorrowedViewer.Link(lender) == _issuer.LenderBinding;
+        }
+    }
+
     /// <summary>
     /// Default implementation of <see cref="IRemoteServerClientFactory"/>.
     /// </summary>
@@ -56,7 +117,7 @@ namespace Jellyfin.Plugin.Federation.Services
         private static readonly HttpClient RedirectProbeClient = new(FederationHttp.Handler(allowAutoRedirect: false));
 
         private readonly ILoggerFactory _loggerFactory;
-        private readonly ConcurrentDictionary<string, HttpClient> _httpClients = new();
+        private readonly Dictionary<string, (RemoteServerBinding Binding, HttpClient Client)> _httpClients = new();
 
         /// <summary>
         /// Initializes a new instance of the <see cref="RemoteServerClientFactory"/> class.
@@ -74,8 +135,22 @@ namespace Jellyfin.Plugin.Federation.Services
                 throw new ArgumentNullException(nameof(server));
             }
 
-            var httpClient = _httpClients.GetOrAdd(server.Id, _ => CreateHttpClient(server));
-            return new RemoteServerClient(server, _loggerFactory.CreateLogger<RemoteServerClient>(), httpClient);
+            var logger = _loggerFactory.CreateLogger<RemoteServerClient>();
+            // Serialize capture/publication with invalidation. A detached sync may
+            // still need a transport, but must not claim the live row's pool slot.
+            lock (_httpClients)
+            {
+                if (_httpClients.TryGetValue(server.Id, out var pooled) && pooled.Binding.Matches(server))
+                {
+                    return new RemoteServerClient(server, logger, pooled.Binding, pooled.Client);
+                }
+
+                var binding = new RemoteServerBinding(server);
+                var name = server.Name;
+                var client = RemoteServerClient.CreateDefaultHttpClient(binding, (_, to) => LogBlockedRedirect(binding.ServerId, name, to));
+                if (binding.Current(server)) _httpClients[binding.ServerId] = (binding, client);
+                return new RemoteServerClient(server, logger, binding, client);
+            }
         }
 
         /// <inheritdoc />
@@ -96,24 +171,23 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </remarks>
         public void Invalidate(string serverId)
         {
-            _httpClients.TryRemove(serverId, out _);
+            lock (_httpClients) _httpClients.Remove(serverId);
         }
 
         /// <inheritdoc />
         public void InvalidateAll()
         {
-            _httpClients.Clear();
+            lock (_httpClients) _httpClients.Clear();
         }
 
         /// <inheritdoc />
         public void Dispose()
         {
-            foreach (var kvp in _httpClients)
+            lock (_httpClients)
             {
-                kvp.Value.Dispose();
+                foreach (var entry in _httpClients.Values) entry.Client.Dispose();
+                _httpClients.Clear();
             }
-
-            _httpClients.Clear();
         }
 
         /// <summary>
@@ -231,35 +305,15 @@ namespace Jellyfin.Plugin.Federation.Services
 
         private static readonly ConcurrentDictionary<string, string> RedirectWarned = new();
 
-        private void LogBlockedRedirect(RemoteServer server, Uri to)
+        private void LogBlockedRedirect(string serverId, string name, Uri to)
         {
-            if (RedirectWarned.TryGetValue(server.Id, out var seen) && seen == to.IdnHost)
+            if (RedirectWarned.TryGetValue(serverId, out var seen) && seen == to.IdnHost)
             {
                 return;
             }
 
-            RedirectWarned[server.Id] = to.IdnHost;
-            _loggerFactory.CreateLogger<RemoteServerClientFactory>().LogWarning("[Federation] {ServerName} redirects to {Host}; update its address (the token is not sent to a different host)", server.Name, to.IdnHost);
-        }
-
-        private HttpClient CreateHttpClient(RemoteServer server)
-        {
-            // See TokenRedirect.FollowHandler: the token must not follow a redirect to another host.
-            var client = new HttpClient(new TokenRedirect.FollowHandler((_, to) => LogBlockedRedirect(server, to)))
-            {
-                BaseAddress = new Uri(EffectiveUrl(server)),
-                Timeout = TimeSpan.FromMinutes(5)
-            };
-
-            // server.ApiKey is a scoped federation token, not a real Jellyfin API
-            // key - see FederationTokenAuth. Must match RemoteServerClient's own
-            // CreateDefaultHttpClient exactly: this factory is the path actually
-            // used in production (RemoteServerClient's single-arg constructor is
-            // a fallback/test seam), so a mismatch here would silently send every
-            // real request with the wrong header while only directly-constructed
-            // RemoteServerClients worked.
-            client.DefaultRequestHeaders.Add(FederationTokenAuth.Header, server.ApiKey);
-            return client;
+            RedirectWarned[serverId] = to.IdnHost;
+            _loggerFactory.CreateLogger<RemoteServerClientFactory>().LogWarning("[Federation] {ServerName} redirects to {Host}; update its address (the token is not sent to a different host)", name, to.IdnHost);
         }
     }
 }

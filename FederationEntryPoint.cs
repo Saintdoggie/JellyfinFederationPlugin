@@ -177,6 +177,7 @@ namespace Jellyfin.Plugin.Federation
                         {
                             try
                             {
+                                await _persistence.CheckpointMappingAsync(name, cancellationToken).ConfigureAwait(false);
                                 await _provisioning.RemoveLibraryAsync(name).ConfigureAwait(false);
                                 _logger.LogInformation("[Federation] Removed leftover split library {Name}; content now merges into Movies/Shows", name);
                             }

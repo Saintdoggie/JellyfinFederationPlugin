@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Disposable stock Jellyfin + Federation receiver, using a generated local video."""
+"""Disposable stock Jellyfin + Federation receiver, using generated local movies and TV."""
 import os
 import json
 from pathlib import Path
 import secrets
 import shutil
-import sqlite3
 import subprocess
 import tempfile
 import urllib.parse
@@ -28,12 +27,26 @@ def smoke():
                             '--entrypoint', '/usr/lib/jellyfin-ffmpeg/ffmpeg', qa.JELLYFIN_IMAGE]
         qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24', '-t', '4', '-c:v', 'libx264', '-y', movie])
         payload = movie.read_bytes()
-        episode = media / 'Shows/QA Series/Season 01/QA Series - S01E01.mkv'
-        episode.parent.mkdir(parents=True)
-        qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=240x160:rate=20', '-t', '3', '-c:v', 'libx264', '-y', episode])
-        episode_payload = episode.read_bytes()
-        qa.check(episode_payload[137:649] != payload[137:649], 'Episode fixture needs distinct bytes')
-        poster = episode.parents[1] / 'poster.jpg'
+        series_dir = media / 'Shows/QA Series'
+        originals = {}
+
+        def add_episode(season, number):
+            episode = series_dir / f'Season {season:02d}/QA Series - S{season:02d}E{number:02d}.mkv'
+            episode.parent.mkdir(parents=True, exist_ok=True)
+            # Distinct pictures and tones make a wrong episode detectable even
+            # when different seasons contain the same episode number.
+            n = len(originals)
+            qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'testsrc2=size={240+n*16}x160:rate=20',
+                    '-f', 'lavfi', '-i', f'sine=frequency={440+n*110}:sample_rate=48000', '-t', '3',
+                    '-c:v', 'libx264', '-c:a', 'aac', '-metadata:s:a:0', 'language=eng', '-y', episode])
+            data = episode.read_bytes()
+            qa.check(len(data) > 8704 and all(data[8192:8704] != other[8192:8704] for other in [payload, *originals.values()]),
+                     'Fixture needs distinct episode seek bytes')
+            originals[season, number] = data
+
+        for coordinate in ((0, 1), (1, 1), (1, 2), (2, 1)):
+            add_episode(*coordinate)
+        poster = series_dir / 'poster.jpg'
         qa.run(['ffmpeg','-v','error','-f','lavfi','-i','color=c=blue:s=200x300','-frames:v','1','-y',poster])
         qa.run(['podman', 'network', 'create', network])
         servers = []
@@ -72,8 +85,9 @@ def smoke():
                    {'LibraryOptions':{'PathInfos':[{'Path':'/media/Shows'}],'EnableRealtimeMonitor':False,'EnableInternetProviders':False}}, expected=204)
         def scanned():
             nonlocal attempts
-            rows = qa.request(source_base, '/Items?Recursive=true&IncludeItemTypes=Episode', source_viewer)['Items']
-            if rows:
+            rows = qa.request(source_base, '/Items?Recursive=true&IncludeItemTypes=Episode&Fields=MediaStreams', source_viewer)['Items']
+            if (len(rows) == len(originals) and {(r.get('ParentIndexNumber'), r.get('IndexNumber')) for r in rows} == set(originals)
+                    and all({'Audio', 'Video'} <= {s['Type'] for s in r.get('MediaStreams', [])} for r in rows)):
                 return rows
             attempts += 1
             if attempts in (4, 16, 35):
@@ -116,7 +130,25 @@ def smoke():
             'RemoteLibrarySources':[{'ServerId':friend,'RemoteLibraryId':tv['id']}]}]
         qa.request(base,'/Plugins/Federation/Configuration',admin,settings)
         qa.request(base,'/Plugins/Federation/ProvisionLibraries',admin,{})
-        qa.request(base,'/Plugins/Federation/Refresh',admin,{})
+
+        def refresh(all_mappings=False):
+            # A startup task can take the lock just after a status read. A
+            # skipped trigger is not proof of a completed manual import.
+            def attempt():
+                if qa.request(base, '/Plugins/Federation/Sync/Status', admin)['running']:
+                    return None
+                if all_mappings:
+                    result = qa.request(base, '/Plugins/Federation/Refresh', admin, {})
+                else:
+                    result = qa.request(base, '/Plugins/Federation/RefreshServer', admin, {'ServerId':friend})
+                return None if result['Success'] and result['Message'] == 'A sync is already in progress; skipped' else result
+
+            result = qa.wait_for(attempt, 'No explicit Flex refresh completed')
+            qa.check(result['Success'] and result['FailedSources'] == 0 and result['ItemCount'] == 2 + len({s for s, _ in originals}) + len(originals),
+                     'Explicit refresh failed or counted the wrong number of items')
+
+        refresh(all_mappings=True)
+
         def refreshed():
             # A startup sync may already own the lock. A movie row alone is
             # visible before artwork and series have finished persisting.
@@ -141,32 +173,104 @@ def smoke():
                 qa.check(grid['TotalRecordCount']==1 and len(grid['Items'])==1 and grid['Items'][0]['Type']=='Series',
                          'Expected only the postered show before paging: '+sort+' '+order)
         print('FLEX PASS: placeholder hidden, real cover kept before four sorts both ways, still manageable by admin',flush=True)
+
+        viewer_paths = {}
+
+        def watch_tv():
+            shows = qa.request(base, '/Items?Recursive=true&IncludeItemTypes=Series', viewer)['Items']
+            qa.check(len(shows) == 1, 'Expected exactly one imported show')
+            show_id = shows[0]['Id']
+            _, image = qa.request(base, f'/Items/{show_id}/Images/Primary', viewer, raw=True)
+            qa.check(image and image != (qa.REPO / 'Web/cover-unavailable.png').read_bytes(), 'Show poster missing')
+            seasons = qa.request(base, f'/Shows/{show_id}/Seasons?UserId={viewer_id}', viewer)['Items']
+            numbers = {season for season, _ in originals}
+            qa.check(len(seasons) == len(numbers) and {s.get('IndexNumber') for s in seasons} == numbers,
+                     'Missing or duplicate seasons, including specials')
+            ids = {'show': show_id}
+            for season in seasons:
+                season_id, number = season['Id'], season['IndexNumber']
+                ids[number] = season_id
+                eps = qa.request(base, f'/Shows/{show_id}/Episodes?UserId={viewer_id}&SeasonId={season_id}&Fields=MediaSources,MediaStreams', viewer)['Items']
+                qa.check(len(eps) == sum(s == number for s, _ in originals), 'Season page episode count changed')
+                for ep in eps:
+                    coordinate = (number, ep['IndexNumber'])
+                    qa.check(coordinate in originals and coordinate not in ids and ep.get('ParentIndexNumber') == number
+                             and ep.get('SeriesId') == show_id and ep.get('SeasonId') == season_id, 'Wrong episode hierarchy')
+                    ids[coordinate] = ep['Id']
+                    qa.check(ep.get('LocationType') == 'Remote' and ep.get('MediaSources') and ep['MediaSources'][0].get('Type') != 'Placeholder',
+                             'Episode is not playable on its season page')
+                    info = qa.request(base, f'/Items/{ep["Id"]}/PlaybackInfo', viewer)
+                    media_source = info['MediaSources'][0]
+                    qa.check({'Audio', 'Video'} <= {s['Type'] for s in media_source['MediaStreams']}, 'Episode tracks missing')
+                    path = urllib.parse.urlsplit(media_source['Path'])
+                    exposed = json.dumps([shows, seasons, ep, info])
+                    qa.check('/Plugins/Federation/' in path.path and 'api_key=' not in exposed.lower() and ip not in exposed
+                             and '/media/Shows/' not in exposed and source_user_id not in exposed,
+                             'Episode exposed private source details')
+                    stream = path.path + ('?' + path.query if path.query else '')
+                    viewer_paths[coordinate] = stream
+                    headers, data = qa.request(base, stream, viewer, raw=True)
+                    qa.check(data == originals[coordinate] and 'Location' not in headers and ip not in json.dumps(headers),
+                             'Original episode or relay headers incorrect')
+                    for target, offset in ((stream, 8192), (f'/Videos/{ep["Id"]}/stream?Static=true', 137)):
+                        _, part = qa.request(base, target, {**viewer, 'Range': f'bytes={offset}-{offset+511}'}, expected=206, raw=True)
+                        qa.check(part == originals[coordinate][offset:offset+512], 'Wrong original episode seek bytes')
+            qa.check(len(set(ids.values())) == len(ids) and set(originals) <= ids.keys(), 'Lost or duplicated episodes')
+            return ids
+
+        stage = 'initial viewer TV navigation and originals'
+        initial_ids = watch_tv()
+        stage = 'disabled account blocks existing episode URLs'
+        # Exercise path removal and restoration through the supported service,
+        # never by editing Jellyfin's database or manufacturing signed URLs.
+        def account():
+            return next(s for s in qa.request(base, '/Plugins/Federation/Servers', admin) if s['Id'] == friend)
+
+        def toggle(enabled):
+            path = f'/Plugins/Federation/Servers/{friend}'
+            body = {**account(), 'Enabled':enabled}
+            # A stale autosave cannot toggle access. Only the explicit admin
+            # action used by the web settings screen may change it.
+            qa.request(base, path, admin, body, method='PUT')
+            qa.check(account()['Enabled'] != enabled, 'Autosave changed account access')
+            qa.request(base, path + '?setEnabled=' + str(enabled).lower(), admin, body, method='PUT')
+            row = account()
+            qa.check(row['Enabled'] == enabled, 'Account toggle was not applied')
+            qa.check(not row['AllowDownloads'] and not row['AllowBulkDownloads']
+                     and row.get('AllowedExternalLibraryIds') == result['server'].get('AllowedExternalLibraryIds'),
+                     'Changing account availability changed Flex consent or download rights')
+
+        toggle(False)
+        qa.request(base, viewer_paths[0, 1], {**viewer, 'Range':'bytes=137-648'}, expected=403, raw=True)
+        toggle(True)
         stage = 'encrypted address restart'
         qa.run(['podman','stop','-t','20',names[1]])
-        # Simulate a previous failed restamp on the disposable receiver only.
-        with sqlite3.connect(work / names[1] / 'data/jellyfin.db') as db:
-            qa.check(db.execute("UPDATE BaseItems SET Path=NULL WHERE Type LIKE '%.Episode'").rowcount == 1, 'Expected a single imported episode')
-            qa.check(db.execute("UPDATE BaseItems SET IsVirtualItem=1 WHERE Type LIKE '%.Season'").rowcount == 1, 'Expected a single imported season')
         qa.run(['podman','start',names[1]])
         qa.wait_for(lambda: qa.request(base, '/Plugins/Federation/TestServer', admin, {'Id':friend}).get('success'), 'Encrypted address failed after restart')
         stage = 'library consent after restart'
         again = qa.request(base, '/Plugins/Federation/GetRemoteLibraries', admin)['servers']
         counts = {lib['id']:lib.get('itemCount') for s in again if s['serverId']==friend for lib in s['libraries']}
-        qa.check(counts.get(library['id']) == 1 and counts.get(tv['id']) == 3, 'Wrong saved counts for separate Flex libraries')
+        qa.check(counts.get(library['id']) == 1 and counts.get(tv['id']) == len(initial_ids), 'Wrong saved counts for separate Flex libraries')
         qa.check(any(s['serverId'] == friend and any(l['id'] == library['id'] for l in s['libraries']) for s in again),
                  'Receiver restart lost Flex library access')
-        qa.check(qa.request(base, '/Plugins/Federation/RefreshServer', admin, {'ServerId':friend})['Success'],
-                 'Fresh Flex import failed after restart')
-        stage = 'recover missing Flex season and episode'
+
+        qa.check(account().get('AllowedExternalLibraryIds') == result['server'].get('AllowedExternalLibraryIds'),
+                 'Receiver restart changed the saved Flex library scope')
+        refresh()
+        stage = 'restore viewer navigation after re-enable and restart'
         qa.request(base, '/Plugins/Federation/Availability/Rescan', admin, {})
-        show = qa.request(base, '/Items?Recursive=true&IncludeItemTypes=Series', viewer)['Items'][0]
-        seasons = qa.request(base, f'/Shows/{show["Id"]}/Seasons?UserId={viewer_id}', viewer)['Items']
-        qa.check(len(seasons)==1, 'A populated season still appears missing')
-        eps = qa.request(base, f'/Shows/{show["Id"]}/Episodes?UserId={viewer_id}&SeasonId={seasons[0]["Id"]}&Fields=MediaSources', viewer)['Items']
-        qa.check(len(eps)==1 and eps[0].get('LocationType')=='Remote' and eps[0]['MediaSources'][0].get('Type')!='Placeholder', 'Episode is not playable on its season page')
-        _, part = qa.request(base, f'/Videos/{eps[0]["Id"]}/stream?Static=true', {**viewer,'Range':'bytes=137-648'}, expected=206, raw=True)
-        qa.check(part==episode_payload[137:649], 'Recovered episode returned incorrect bytes')
-        print('FLEX PASS: repaired pathless episode and populated virtual season, viewer navigation and seek bytes', flush=True)
+        qa.check(watch_tv() == initial_ids, 'Recovered TV IDs changed after restart')
+        stage = 'new episode and repeat refresh'
+        add_episode(2, 2)
+        attempts = 0
+        qa.request(source_base, '/Library/Refresh', source_admin, method='POST', expected=204)
+        qa.wait_for(scanned, 'New TV episode did not scan')
+        refresh()
+        expanded_ids = watch_tv()
+        qa.check(initial_ids.items() <= expanded_ids.items() and (2, 2) in expanded_ids, 'Refresh lost existing TV IDs')
+        refresh()
+        qa.check(watch_tv() == expanded_ids, 'Repeat refresh duplicated or replaced TV rows')
+        print('FLEX PASS: specials, two seasons, new episode, metadata tracks, restart recovery, viewer navigation and exact original/seek bytes', flush=True)
         stage = 'playback'
         for headers in (admin, viewer):
             info = qa.request(base, f'/Items/{imported["Id"]}/PlaybackInfo', headers)
@@ -183,9 +287,20 @@ def smoke():
         catalog = qa.request(base, '/Plugins/Federation/ClientCatalog', viewer)
         qa.check(ip not in json.dumps(catalog) and any(str(name).startswith('Flex ') for name in catalog['items'].values()), 'Catalog exposed the private source')
         stage = 'offline catalog'
+        def sync_rows():
+            return [r for r in qa.request(base, '/Plugins/Federation/Sync/Status', admin)['libraries'] if r['serverId'] == friend]
+
+        previous = {r['key']: (r['lastSuccessUtc'], r['lastTotal']) for r in sync_rows()}
+        qa.check(len(previous) == 2 and all(stamp for stamp, _ in previous.values()), 'No complete pre-outage status')
         qa.run(['podman','stop','-t','2',names[0]])
         libraries = qa.request(base, '/Plugins/Federation/GetRemoteLibraries', admin)['servers']
         qa.check(any(s['serverId']==friend and s.get('error') for s in libraries), 'An offline catalog was treated as empty')
+        failed = qa.request(base, '/Plugins/Federation/RefreshServer', admin, {'ServerId':friend})
+        rows = sync_rows()
+        qa.check(not failed['Success'] and failed['FailedSources'] == 2 and len(rows) == 2 and ip not in json.dumps([failed, rows])
+                 and all(r['state'] == 'failed' and not r.get('removed') and not r.get('waitingRemovals')
+                         and (r['lastSuccessUtc'], r['lastTotal']) == previous[r['key']] for r in rows),
+                 'Offline refresh pruned, renewed a successful sync or disclosed private data')
         # Check only Federation's receiver logs; any remote source necessarily has
         # its own normal network logs. Do not print private addresses or log lines.
         receiver_logs = (work / names[1] / 'log').glob('*.log')

@@ -24,6 +24,9 @@ namespace Jellyfin.Plugin.Federation.Services
     /// <summary>Wire shape of <c>Peer/Favorites</c>.</summary>
     public sealed class PeerFavoritesBody
     {
+        /// <summary>Do not reuse this answer without asking the owner again.</summary>
+        public bool Recheck { get; set; }
+
         /// <summary>Gets or sets a value indicating whether the friend shares favorites at all.</summary>
         public bool Shared { get; set; }
 
@@ -87,7 +90,7 @@ namespace Jellyfin.Plugin.Federation.Services
         private readonly ILogger<FederationFriendFavoritesService> _logger;
 
         private readonly object _ownerGate = new();
-        private (DateTime At, IReadOnlyList<(Guid Id, int Count)> Items)? _ownerFavorites;
+        private (DateTime At, FriendPrivacyRanking Items)? _ownerFavorites;
         private readonly ConcurrentDictionary<string, (DateTime At, IReadOnlyList<PeerFavorite> Items)> _viewerCache = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, DateTime> _failedAt = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, DateTime> _unsupportedUntil = new(StringComparer.OrdinalIgnoreCase);
@@ -118,17 +121,19 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public PeerFavoritesBody GetSharedFavorites(RemoteServer caller, string? remoteUserId)
         {
-            if (Plugin.Instance?.Configuration?.ShareFavoritesWithFriends == false)
+            if (!FriendPrivacyPolicy.Favorites(caller))
             {
-                return new PeerFavoritesBody { Shared = false, Items = new List<PeerFavorite>() };
+                return new PeerFavoritesBody { Shared = false, Recheck = true, Items = new List<PeerFavorite>() };
             }
 
-            var visible = OwnerFavorites()
+            var policy = caller.Privacy;
+            var visible = OwnerFavorites(caller)
                 .Where(f => _peerAccess.IsItemVisible(caller, remoteUserId, f.Id))
                 .Take(MaxShared)
                 .Select(f => new PeerFavorite(f.Id.ToString("N"), f.Count))
                 .ToList();
-            return new PeerFavoritesBody { Shared = true, Items = visible };
+            if (caller.Privacy != policy || !FriendPrivacyPolicy.Favorites(caller)) return new PeerFavoritesBody { Shared = false, Recheck = true, Items = new() };
+            return new PeerFavoritesBody { Shared = true, Recheck = true, Items = visible };
         }
 
         /// <summary>
@@ -205,17 +210,17 @@ namespace Jellyfin.Plugin.Federation.Services
             return result;
         }
 
-        private IReadOnlyList<(Guid Id, int Count)> OwnerFavorites()
+        private IReadOnlyList<(Guid Id, int Count)> OwnerFavorites(RemoteServer caller)
         {
             lock (_ownerGate)
             {
                 if (_ownerFavorites is { } cached && DateTime.UtcNow - cached.At < OwnerCacheLifetime)
                 {
-                    return cached.Items;
+                    return cached.Items.For(caller);
                 }
             }
 
-            var favorites = new List<(Guid Id, DateTime Added)>();
+            var favorites = new List<(Guid Title, Guid User, DateTime At)>();
             foreach (var user in _users.GetUsers().ToList())
             {
                 if (user.HasPermission(PermissionKind.IsDisabled))
@@ -234,7 +239,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     });
                     favorites.AddRange(items
                         .Where(i => !FederationLibraryManager.IsIneligibleForOutgoingShare(i))
-                        .Select(i => (i.Id, i.DateCreated)));
+                        .Select(i => (i.Id, user.Id, i.DateCreated)));
                 }
                 catch (Exception ex)
                 {
@@ -242,18 +247,18 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
             }
 
-            var ranked = Rank(favorites).Take(MaxShared * 8).ToList();
+            var ranked = new FriendPrivacyRanking(Rank(favorites.Select(x => (x.Title, x.At))).Take(MaxShared * 8).ToList(), favorites, MaxShared * 8);
             lock (_ownerGate)
             {
                 _ownerFavorites = (DateTime.UtcNow, ranked);
             }
 
-            return ranked;
+            return ranked.For(caller);
         }
 
         private async Task<IReadOnlyList<PeerFavorite>> FriendListAsync(RemoteServer server, User user, CancellationToken cancellationToken)
         {
-            var key = server.Id + "|" + user.Id.ToString("N");
+            var key = BorrowedViewer.Link(server) + "|" + user.Id.ToString("N");
             if (_viewerCache.TryGetValue(key, out var cached) && DateTime.UtcNow - cached.At < ViewerCacheLifetime)
             {
                 return cached.Items;
@@ -262,13 +267,13 @@ namespace Jellyfin.Plugin.Federation.Services
             // A failed ask (per friend and viewer) is not repeated on every scan.
             if (_failedAt.TryGetValue(key, out var failedAt) && DateTime.UtcNow - failedAt < FailureRetry)
             {
-                return cached.Items ?? Array.Empty<PeerFavorite>();
+                return Array.Empty<PeerFavorite>();
             }
 
             var client = _clients.GetClient(server);
             if (client == null)
             {
-                return cached.Items ?? Array.Empty<PeerFavorite>();
+                return Array.Empty<PeerFavorite>();
             }
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -278,9 +283,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 var body = await client.GetFavoritesAsync(user.Id.ToString("N"), user.Username, timeout.Token).ConfigureAwait(false);
                 if (body == null)
                 {
-                    // Unreachable or failed: keep showing what we had.
+                    // A failed lookup is not permission to serve an expired list.
                     _failedAt[key] = DateTime.UtcNow;
-                    return cached.Items ?? Array.Empty<PeerFavorite>();
+                    return Array.Empty<PeerFavorite>();
                 }
 
                 if (!body.Shared && body.Items == null)
@@ -290,7 +295,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 var items = (IReadOnlyList<PeerFavorite>)(body.Items ?? new List<PeerFavorite>()).Where(f => f != null).Take(MaxShared).ToList();
-                _viewerCache[key] = (DateTime.UtcNow, items);
+                if (!body.Shared || !server.Enabled || Plugin.Instance?.Configuration.RemoteServers.Contains(server) != true
+                    || key != BorrowedViewer.Link(server) + "|" + user.Id.ToString("N")) return Array.Empty<PeerFavorite>();
+                if (!body.Recheck) _viewerCache[key] = (DateTime.UtcNow, items);
                 _failedAt.TryRemove(key, out _);
                 return items;
             }
@@ -298,7 +305,7 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 _logger.LogDebug("[Federation] {Server} took too long to list its favorites", server.Name);
                 _failedAt[key] = DateTime.UtcNow;
-                return cached.Items ?? Array.Empty<PeerFavorite>();
+                return Array.Empty<PeerFavorite>();
             }
         }
 

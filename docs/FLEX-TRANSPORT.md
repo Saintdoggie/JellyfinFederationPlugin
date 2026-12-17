@@ -13,3 +13,11 @@ This setting does not route normal Federation friends, direct links, the Jellyfi
 ## Recovery after an older installation saved an empty allow list
 
 An absent library restriction and an explicit empty list have different meanings. An empty list is still deny-all; it is never reset automatically. As an administrator, review the account's available libraries and explicitly permit only the IDs approved for sync before refreshing that server. An incomplete or inconsistent catalog page fails the import rather than pruning existing titles.
+
+## Checking an import
+
+A successful connection checks the account, not the library. Check the last successful refresh and item count for each mapping in the sync status. The TV count includes series, seasons and episodes, not just shows. A manual server refresh checks for new episodes immediately; scheduled refreshes can reuse a successful import for six hours.
+
+Flex reads the selected library in recursive pages, then links TV rows before updating the cache. A missing series or season pointer can be recovered from an exact parent link or a unique season number **within the same series**. Season zero is distinct from an unknown season, and episodes without numbers keep their source IDs. Titles and previously cached parents are never evidence for a new match. Missing parent rows, conflicting links, ambiguous number-only matches, incomplete pages and account changes fail the import. The previous catalog and successful timestamp are kept. Check access, let the source finish its scan and retry; do not clear the cache or widen permissions.
+
+The catalog read does not request details or playback information for each episode. Poster mirroring and playback use the existing private route. When the source offers several files, Flex requires the unique original matching the item ID instead of borrowing another version's tracks or serving its bytes. Two distinct items listed under the same season and episode number on one account keep separate IDs on import; the number alone cannot prove they are copies.

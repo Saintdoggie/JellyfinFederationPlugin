@@ -319,8 +319,18 @@ namespace Jellyfin.Plugin.Federation.Api
 
             try
             {
-                var existing = Plugin.Instance?.Configuration;
-                var config = ConfigurationUpdate.Merge(body, existing);
+                var plugin = Plugin.Instance!;
+                PluginConfiguration existing;
+                (RemoteServer Row, string Binding, bool Linked)[] endpoints;
+                static (RemoteServer, string, bool) Snapshot(RemoteServer row)
+                    => (row, BorrowedViewer.Link(row), row.Linked);
+                PluginConfiguration config;
+                lock (plugin.SharingLock)
+                {
+                    existing = plugin.Configuration;
+                    endpoints = existing.RemoteServers.Select(Snapshot).ToArray();
+                    config = ConfigurationUpdate.Merge(body, existing);
+                }
                 // Preserve existing API keys: the GET endpoint never serializes them,
                 // so an empty key in the POST body means "unchanged".
                 foreach (var server in config.RemoteServers ?? new List<RemoteServer>())
@@ -584,10 +594,21 @@ namespace Jellyfin.Plugin.Federation.Api
                 }
 
                 var folders = _libraryManager.GetVirtualFolders();
-                var retired = FederationLibraryTargets.Collapse(config, folders, _cache);
-
-                _logger.LogInformation("[Federation] Updating configuration with {ServerCount} servers", config.RemoteServers?.Count ?? 0);
-                Plugin.Instance?.UpdateConfigurationPreservingHiddenItems(config);
+                List<string> retired;
+                lock (plugin.SharingLock)
+                {
+                    // Reject a stale merge before any cache remapping: mixing old
+                    // endpoint fields with a newly issued credential is not safe.
+                    if (!ReferenceEquals(plugin.Configuration, existing) || !endpoints.SequenceEqual(existing.RemoteServers.Select(Snapshot)))
+                        return Conflict();
+                    // A new address must get its own bilateral approval, even
+                    // when the edit was made through the full settings form.
+                    if (config.RemoteServers?.Any(row => endpoints.Any(e => e.Linked && e.Row.Id == row.Id
+                        && (e.Row.Url != row.Url || e.Row.ApiKey != row.ApiKey))) == true) return Conflict();
+                    retired = FederationLibraryTargets.Collapse(config, folders, _cache);
+                    _logger.LogInformation("[Federation] Updating configuration with {ServerCount} servers", config.RemoteServers?.Count ?? 0);
+                    plugin.UpdateConfigurationPreservingHiddenItems(config);
+                }
                 _clientFactory.InvalidateAll();
                 SyncRefreshTaskTrigger();
 
@@ -611,6 +632,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 {
                     try
                     {
+                        await _persistence.CheckpointMappingAsync(removedName, cancellationToken).ConfigureAwait(false);
                         if (retiredSet.Contains(removedName))
                         {
                             await _provisioning.RemoveLibraryAsync(removedName).ConfigureAwait(false);
@@ -619,7 +641,7 @@ namespace Jellyfin.Plugin.Federation.Api
                         }
 
                         _cache.ClearMapping(removedName);
-                        await _persistence.ReconcileMappingAsync(new LibraryMapping { LocalLibraryName = removedName }, cancellationToken).ConfigureAwait(false);
+                        await _persistence.ReconcileBeforeRemovalAsync(new LibraryMapping { LocalLibraryName = removedName }, cancellationToken).ConfigureAwait(false);
                         await _provisioning.RemoveLibraryAsync(removedName).ConfigureAwait(false);
                         _logger.LogInformation("[Federation] Removed library mapping {Name}: deleted its federated items and library", removedName);
                     }
@@ -1226,24 +1248,35 @@ namespace Jellyfin.Plugin.Federation.Api
                 return BadRequest(new { error = "This friend comes from your linked server; its address and key come from there." });
             }
 
-            existing.Name = server.Name;
-            existing.Url = server.Url;
-            if (!string.IsNullOrEmpty(server.ApiKey))
+            var plugin = Plugin.Instance!;
+            bool enabledChanged;
+            lock (plugin.SharingLock)
             {
-                existing.ApiKey = server.ApiKey;
+                var index = config!.RemoteServers.IndexOf(existing);
+                if (index < 0 || !ReferenceEquals(config, plugin.Configuration)) return Conflict();
+
+                // A client holding an old row stays bound to the whole old endpoint.
+                // Never publish the new URL with the previous key in between writes.
+                var key = string.IsNullOrEmpty(server.ApiKey) ? existing.ApiKey : server.ApiKey;
+                // Only the lending server may change a borrowed endpoint, including the path's case.
+                var url = existing.IsThroughLink ? existing.Url : server.Url;
+                if (existing.Linked && (existing.Url != url || existing.ApiKey != key)) return Conflict();
+                var next = existing.Url == url && existing.ApiKey == key
+                    ? existing : existing.WithEndpoint(url, key);
+                next.Name = server.Name;
+                next.UserId = server.UserId;
+                // Autosaves can contain a stale Enabled checkbox. Only an explicit toggle applies.
+                enabledChanged = bool.TryParse(Request.Query["setEnabled"], out var enabled) && existing.Enabled != enabled;
+                if (enabledChanged) next.Enabled = enabled;
+                next.StreamingMode = server.StreamingMode;
+                next.Priority = server.Priority;
+                next.RequireApiKeyForImages = server.RequireApiKeyForImages;
+                next.WanCapMode = server.WanCapMode;
+                next.WanMaxBitrateMbps = server.WanMaxBitrateMbps;
+                next.WanMaxHeight = server.WanMaxHeight;
+                if (next != existing) config.RemoteServers[index] = next;
+                plugin.SaveConfiguration();
             }
-
-            existing.UserId = server.UserId;
-            var enabledChanged = existing.Enabled != server.Enabled;
-            existing.Enabled = server.Enabled;
-            existing.StreamingMode = server.StreamingMode;
-            existing.Priority = server.Priority;
-            existing.RequireApiKeyForImages = server.RequireApiKeyForImages;
-            existing.WanCapMode = server.WanCapMode;
-            existing.WanMaxBitrateMbps = server.WanMaxBitrateMbps;
-            existing.WanMaxHeight = server.WanMaxHeight;
-
-            Plugin.Instance?.SaveConfiguration();
             _clientFactory.Invalidate(existing.Id);
 
             // Toggling Enabled has to take effect now, not whenever the next
@@ -1297,9 +1330,7 @@ namespace Jellyfin.Plugin.Federation.Api
             // admin noticed and separately removed it themselves).
             await _friends.NotifyAndRevokeOnUnfriendAsync(server, cancellationToken).ConfigureAwait(false);
 
-            await RemoveServerLocallyAsync(server, config!, cancellationToken).ConfigureAwait(false);
-
-            return Ok(new { success = true });
+            return await RemoveServerLocallyAsync(server, config!, cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -1325,9 +1356,7 @@ namespace Jellyfin.Plugin.Federation.Api
             }
 
             var config = Plugin.Instance!.Configuration;
-            await RemoveServerLocallyAsync(server, config, cancellationToken).ConfigureAwait(false);
-
-            return Ok(new { success = true });
+            return await RemoveServerLocallyAsync(server, config, cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -1339,10 +1368,16 @@ namespace Jellyfin.Plugin.Federation.Api
         /// don't sit around pointing at a server no longer in config until
         /// whatever sync happens to run next.
         /// </summary>
-        private async Task RemoveServerLocallyAsync(RemoteServer server, PluginConfiguration config, CancellationToken cancellationToken)
+        internal async Task<IActionResult> RemoveServerLocallyAsync(RemoteServer server, PluginConfiguration config, CancellationToken cancellationToken)
         {
             var id = server.Id;
-            config.RemoteServers!.Remove(server);
+            lock (Plugin.Instance!.SharingLock)
+            {
+                // The remote notification may have awaited a response while the
+                // local row was replaced. Never prune the new pairing's libraries.
+                if (!ReferenceEquals(config, Plugin.Instance.Configuration) || !config.RemoteServers!.Remove(server))
+                    return Conflict();
+            }
 
             var seen = new HashSet<Guid>();
             var affectedMappings = config.LibraryMappings ?? new List<LibraryMapping>();
@@ -1403,6 +1438,8 @@ namespace Jellyfin.Plugin.Federation.Api
                     _logger.LogWarning(ex, "[Federation] Could not update linked servers after removing {Name}", server.Name);
                 }
             }
+
+            return Ok(new { success = true });
         }
 
         #endregion
@@ -1516,20 +1553,22 @@ namespace Jellyfin.Plugin.Federation.Api
         [AllowAnonymous]
         public IActionResult GetFriendsList()
         {
-            if (FederationTokenAuth.ResolveCaller(Request) == null)
+            Response.Headers.CacheControl = "private, no-store";
+            var caller = FederationTokenAuth.ResolveCaller(Request);
+            if (caller == null)
             {
                 return Unauthorized();
             }
 
             var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
-            if (!config.AllowFriendsOfFriends)
+            if (!FriendPrivacyPolicy.Introductions(caller, config))
             {
                 return Ok(new { allowsIntroductions = false, friends = Array.Empty<object>() });
             }
 
             var friends = (config.RemoteServers ?? new List<RemoteServer>())
-                .Where(FlexPrivacy.MayIntroduce)
-                .Select(s => new { name = s.Name, url = s.Url });
+                .Where(s => FriendPrivacyPolicy.MayIntroduce(caller, s))
+                .Select(s => new { name = s.Name, url = s.Url }).ToArray();
             return Ok(new { allowsIntroductions = true, friends });
         }
 
@@ -1596,7 +1635,7 @@ namespace Jellyfin.Plugin.Federation.Api
         /// </summary>
         [HttpPost("Friends/{id}/Sharing")]
         [Authorize(Policy = "RequiresElevation")]
-        public async Task<IActionResult> UpdateFriendSharing(string id, [FromBody] UpdateSharingBody? body)
+        public IActionResult UpdateFriendSharing(string id, [FromBody] UpdateSharingBody? body)
         {
             if (body?.ShareAll == null)
             {
@@ -1609,17 +1648,19 @@ namespace Jellyfin.Plugin.Federation.Api
                 return NotFound(new { success = false, message = "Friend not found." });
             }
 
-            var (success, message) = await _friends.UpdateFriendSharingAsync(
-                id,
-                body.ShareAll.Value,
-                body.FolderIds ?? server.SharedLibraryFolderIds ?? new List<string>(),
-                body.ExcludedItemIds ?? server.ExcludedItemIds ?? new List<string>()).ConfigureAwait(false);
-            if (success)
+            // Partial legacy grants may set the library scope but not overwrite
+            // exclusions. Older Manage autosaves always echoed both lists.
+            if (body.ExcludedItemIds != null && body.SharingRevision == null)
+                return Conflict(new { success = false, message = "Reload before editing sharing." });
+            (bool success, string message, Guid sharingRevision) result;
+            try
             {
-                NotifyFriendOfSharingChange(id);
+                result = _friends.ApplyFriendSharing(id, body.ShareAll.Value, body.FolderIds, body.ExcludedItemIds, body.SharingRevision);
             }
-
-            return Ok(new { success, message });
+            catch (Exception) { return StatusCode(503); }
+            if (!result.success) return Conflict(new { result.success, result.message });
+            NotifyFriendOfSharingChange(id);
+            return Ok(new { result.success, result.message, sharingRevision = result.sharingRevision.ToString("D") });
         }
 
         /// <summary>
@@ -1630,15 +1671,18 @@ namespace Jellyfin.Plugin.Federation.Api
         [Authorize(Policy = "RequiresElevation")]
         public IActionResult SetFriendRemoteTranscode(string id, [FromBody] RemoteTranscodeFriendBody? body)
         {
-            var server = Plugin.Instance?.Configuration?.RemoteServers?.FirstOrDefault(s => s.Id == id);
-            if (server == null || body == null)
+            lock (Plugin.Instance!.SharingLock)
             {
-                return Ok(new { success = false, message = "Friend not found." });
-            }
+                var server = Plugin.Instance?.Configuration?.RemoteServers?.FirstOrDefault(s => s.Id == id);
+                if (server == null || body == null)
+                {
+                    return Ok(new { success = false, message = "Friend not found." });
+                }
 
-            server.AllowRemoteTranscode = body.Allow;
-            Plugin.Instance!.SaveConfiguration();
-            return Ok(new { success = true, message = body.Allow ? "They can play your titles converted here." : "They convert your titles on their own server." });
+                server.AllowRemoteTranscode = body.Allow;
+                Plugin.Instance!.SaveConfiguration();
+                return Ok(new { success = true, message = body.Allow ? "They can play your titles converted here." : "They convert your titles on their own server." });
+            }
         }
 
         /// <summary>
@@ -1649,28 +1693,31 @@ namespace Jellyfin.Plugin.Federation.Api
         [Authorize(Policy = "RequiresElevation")]
         public IActionResult SetFriendLimits(string id, [FromBody] FriendLimitsBody? body)
         {
-            var server = Plugin.Instance?.Configuration?.RemoteServers?.FirstOrDefault(s => s.Id == id);
-            if (server == null)
+            lock (Plugin.Instance!.SharingLock)
             {
-                return NotFound(new { success = false, message = "Friend not found." });
-            }
+                var server = Plugin.Instance?.Configuration?.RemoteServers?.FirstOrDefault(s => s.Id == id);
+                if (server == null)
+                {
+                    return NotFound(new { success = false, message = "Friend not found." });
+                }
 
-            if (body == null || body.MaxConcurrentStreams is < 0 or > 100 || body.MonthlyDataCapGb is < 0 or > 1_000_000)
-            {
-                return BadRequest(new { success = false, message = "Use 0 (no limit) to 100 streams and 0 (no limit) to 1,000,000 GB." });
-            }
+                if (body == null || body.MaxConcurrentStreams is < 0 or > 100 || body.MonthlyDataCapGb is < 0 or > 1_000_000)
+                {
+                    return BadRequest(new { success = false, message = "Use 0 (no limit) to 100 streams and 0 (no limit) to 1,000,000 GB." });
+                }
 
-            if (body.MaxConcurrentStreams.HasValue)
-            {
-                server.MaxConcurrentStreams = body.MaxConcurrentStreams.Value;
-            }
+                if (body.MaxConcurrentStreams.HasValue)
+                {
+                    server.MaxConcurrentStreams = body.MaxConcurrentStreams.Value;
+                }
 
-            if (body.MonthlyDataCapGb.HasValue)
-            {
-                server.MonthlyDataCapGb = body.MonthlyDataCapGb.Value;
+                if (body.MonthlyDataCapGb.HasValue)
+                {
+                    server.MonthlyDataCapGb = body.MonthlyDataCapGb.Value;
+                }
+                Plugin.Instance!.SaveConfiguration();
+                return Ok(new { success = true, message = "Limits saved." });
             }
-            Plugin.Instance!.SaveConfiguration();
-            return Ok(new { success = true, message = "Limits saved." });
         }
 
         /// <summary>Admin: the remote-transcode handoff settings, both directions.</summary>
@@ -2764,7 +2811,8 @@ namespace Jellyfin.Plugin.Federation.Api
         /// </summary>
         [HttpGet("BrowseLocalItems")]
         [Authorize(Policy = "RequiresElevation")]
-        public IActionResult BrowseLocalItems([FromQuery] string? query, [FromQuery] string? type, [FromQuery] int startIndex = 0, [FromQuery] int limit = 60, [FromQuery] bool incoming = false)
+        public IActionResult BrowseLocalItems([FromQuery] string? query, [FromQuery] string? type, [FromQuery] int startIndex = 0,
+            [FromQuery] int limit = 60, [FromQuery] bool incoming = false, [FromQuery] bool selectionOnly = false)
         {
             try
             {
@@ -2786,19 +2834,44 @@ namespace Jellyfin.Plugin.Federation.Api
                     itemQuery.SearchTerm = query;
                 }
 
-                // Federated items are excluded below by their FederationKey provider id -
-                // ILibraryManager's own query has no "does not have provider id"
-                // predicate to push that down to, so this fetches a bounded batch
-                // up front and filters/pages it in memory instead. 5000 comfortably
-                // covers a real single library's catalog for the search/type-filtered
-                // case this is normally used with; an admin browsing their entire
-                // unfiltered catalog on a much larger install sees a floor, not
-                // necessarily the exact total, past that point.
-                itemQuery.StartIndex = 0;
-                itemQuery.Limit = 5000;
+                // FederationKey isn't a Jellyfin query predicate. Walk bounded
+                // native pages before applying our scope; never truncate a selection
+                // at the first 5,000 mixed records or keep full media objects alive.
+                var catalog = new List<CatalogPick>();
+                int? expected = null;
+                var offset = 0;
+                var seen = new HashSet<Guid>();
+                itemQuery.Limit = 1000;
+                itemQuery.OrderBy = [(Jellyfin.Data.Enums.ItemSortBy.DateCreated, Jellyfin.Database.Implementations.Enums.SortOrder.Descending),
+                    (Jellyfin.Data.Enums.ItemSortBy.SortName, Jellyfin.Database.Implementations.Enums.SortOrder.Ascending)];
+                do
+                {
+                    if (HttpContext.RequestAborted.IsCancellationRequested) return StatusCode(499);
+                    itemQuery.StartIndex = offset;
+                    var result = _libraryManager.GetItemsResult(itemQuery);
+                    expected ??= result.TotalRecordCount;
+                    if (expected != result.TotalRecordCount || (result.Items.Count == 0 && offset < expected))
+                        return Conflict(new { message = "The library changed. Search again to refresh the selection." });
+                    foreach (var item in result.Items)
+                    {
+                        if (item.Id == Guid.Empty || !seen.Add(item.Id))
+                            return Conflict(new { message = "The library changed. Search again to refresh the selection." });
+                        if (!InCatalogScope(item, incoming)) continue;
+                        catalog.Add(new CatalogPick(item.Id, item.Name, item.GetType().Name, item.ProductionYear,
+                            item.DateCreated, incoming ? FederationLibraryManager.GetServerNameFromTags(item.Tags) : null));
+                    }
+                    offset += result.Items.Count;
+                } while (offset < expected);
 
-                var result = _libraryManager.GetItemsResult(itemQuery);
-                var localOnly = PrepareLocalCatalog(result.Items, incoming);
+                var localOnly = catalog.OrderByDescending(i => i.DateCreated)
+                    .ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase).ThenBy(i => i.Id);
+                if (selectionOnly)
+                {
+                    // One read-only snapshot: posters and per-friend states stay on
+                    // the visible page. Selecting never writes or executes a query later.
+                    var picks = localOnly.Select(i => new { id = i.Id.ToString("N"), name = i.Name, year = i.Year, type = i.Type, sourceName = i.Source });
+                    return Ok(new { totalRecordCount = catalog.Count, items = picks });
+                }
 
                 var config = Plugin.Instance?.Configuration;
                 var globallyExcluded = config?.GloballyExcludedItemIds ?? new List<string>();
@@ -2814,21 +2887,21 @@ namespace Jellyfin.Plugin.Federation.Api
                     {
                         id = idString,
                         name = i.Name,
-                        type = i.GetType().Name,
-                        year = i.ProductionYear,
+                        type = i.Type,
+                        year = i.Year,
                         dateCreated = i.DateCreated,
-                        sourceName = incoming ? FederationLibraryManager.GetServerNameFromTags(i.Tags) : null,
+                        sourceName = i.Source,
                         hiddenFromEveryone = !incoming && globallyExcluded.Any(x => string.Equals(x, idString, StringComparison.OrdinalIgnoreCase)),
                         excludedFriendNames = excludedFriends
                     };
                 }).ToList();
 
-                return Ok(new { totalRecordCount = localOnly.Count, items = page });
+                return Ok(new { totalRecordCount = catalog.Count, items = page });
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "[Federation] Error browsing local catalog (query={Query}, type={Type})", query, type);
-                return StatusCode(500, new { error = $"Error: {ex.Message}" });
+                _logger.LogError(ex, "[Federation] Error browsing local catalog");
+                return StatusCode(500, new { error = "Could not load all titles. Try again." });
             }
         }
 
@@ -3718,6 +3791,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 return BadRequest(new { error = "Invalid item id" });
             }
 
+            var lease = new FriendPrivacyLease(caller);
             LinkedCopy? linked = null;
             if (!_peerAccess.IsItemVisible(caller, remoteUserId, itemGuid) && (request?.Purpose is "Download" or "BulkDownload"
                 || (linked = await ConfirmLinkedAsync(caller, remoteUserId, itemGuid, HttpContext.RequestAborted).ConfigureAwait(false)) == null))
@@ -3725,6 +3799,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 return StatusCode(StatusCodes.Status403Forbidden);
             }
 
+            if (!lease.Current()) return StatusCode(403);
             var purposeText = request?.Purpose;
             if (!string.IsNullOrEmpty(purposeText)
                 && !string.Equals(purposeText, "Playback", StringComparison.Ordinal)
@@ -3797,6 +3872,8 @@ namespace Jellyfin.Plugin.Federation.Api
                     purpose = purpose.ToString(), linkedOriginal = true, linkedRevision = linked.Revision, remoteTranscode = false });
             }
 
+            // Peer/Play requires a reciprocal Jellyfin friend, even for copy or sound-only plays.
+            var peerPlay = purpose == FederationTokenPurpose.Playback && caller.Kind == ServerKind.Jellyfin && !string.IsNullOrEmpty(caller.ApiKey);
             return Ok(new
             {
                 token,
@@ -3810,34 +3887,34 @@ namespace Jellyfin.Plugin.Federation.Api
 
                 // Tells the friend this token also opens Peer/Play (remote
                 // transcode) for this item. Older friends ignore it.
-                remoteTranscode = purpose == FederationTokenPurpose.Playback
+                remoteTranscode = peerPlay
                     && caller.AllowRemoteTranscode
                     && Services.TranscodePolicy.FriendsMayConvertHere(Plugin.Instance?.Configuration),
 
                 // Tells the friend a repeated segment request joins the running
                 // one here instead of restarting the conversion, so it may ask
                 // for the first segment early to start conversion sooner.
-                sharedSegments = purpose == FederationTokenPurpose.Playback,
+                sharedSegments = peerPlay,
 
                 // Tells the friend this gateway gives each quality level its own
                 // conversion (Services.HlsQualityLadder), so it may add lower levels
                 // to the playlist. Older friends ignore it.
-                qualityLadder = purpose == FederationTokenPurpose.Playback,
+                qualityLadder = peerPlay,
 
                 // Tells the friend this token opens Peer/Play for the title's
                 // subtitles and subtitle fonts whether or not this server converts
                 // video for them: a separate subtitle file exists only here.
-                subtitles = purpose == FederationTokenPurpose.Playback,
+                subtitles = peerPlay,
 
                 // Tells the friend this token opens Peer/Play for a copy play
                 // (Services.CopyPlay): the title as a streaming playlist with
                 // picture and sound copied, whether or not this server converts.
-                copyPlay = purpose == FederationTokenPurpose.Playback,
+                copyPlay = peerPlay,
 
                 // Tells the friend this server also re-encodes just the sound of a
                 // copy play when its device plays none of the file's tracks (the
                 // picture stays a copy). Only when the admin allowed it.
-                soundOnly = purpose == FederationTokenPurpose.Playback
+                soundOnly = peerPlay
                     && Plugin.Instance?.Configuration?.AllowSoundOnlyConversion == true
             });
         }
@@ -3865,6 +3942,7 @@ namespace Jellyfin.Plugin.Federation.Api
             }
 
             var expiresUtc = DateTime.UtcNow.Add(FederationPlaybackTokenService.GetLifetime(FederationTokenPurpose.Image));
+            var lease = new FriendPrivacyLease(caller);
             var tokens = new List<object>(distinct.Count);
             foreach (var rawId in distinct)
             {
@@ -3884,6 +3962,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 tokens.Add(new { itemId = itemGuid.ToString("N"), token });
             }
 
+            if (!lease.Current()) return StatusCode(403);
             return Ok(new { tokens, expiresUtc, purpose = FederationTokenPurpose.Image.ToString() });
         }
 
@@ -3954,8 +4033,14 @@ namespace Jellyfin.Plugin.Federation.Api
         /// every item they might request with it stays visible for the session's
         /// whole 6-hour lifetime.
         /// </summary>
-        private bool IsStreamTokenAuthorized(string? token, Guid itemGuid, bool download = false)
+        private bool IsStreamTokenAuthorized(string? token, Guid itemGuid, bool download, string? mediaSourceId, bool conversion)
         {
+            // Companion's inbound-only grant covers originals, not conversions.
+            // Capped video requires the same mutual access as Peer/Play for either token tier.
+            bool AuthorizePlayback(RemoteServer friend, string? viewer) => conversion
+                ? _peerAccess.AuthorizeNative(friend, viewer, itemGuid, FriendAccessPurpose.Playback, mediaSourceId)
+                : _peerAccess.AuthorizeIssuedMedia(friend, viewer, itemGuid, mediaSourceId);
+
             if (_playbackTokens.TryValidate(token, itemGuid.ToString("N"), out var ownerFederationId, out var purpose, out var remoteUserId))
             {
                 // The friendship that minted this token must still exist. An
@@ -3965,7 +4050,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 // mint time (see IssuePlaybackToken) makes removal revoke it
                 // instantly instead.
                 var owner = _friends.FindByFederationId(ownerFederationId);
-                if (owner == null || !IsLinkFriendOrNotLinked(owner) || !_peerAccess.IsItemVisible(owner, remoteUserId, itemGuid))
+                if (owner == null || !IsLinkFriendOrNotLinked(owner))
                 {
                     return false;
                 }
@@ -3975,19 +4060,16 @@ namespace Jellyfin.Plugin.Federation.Api
                     return false;
                 }
 
-                if (!download)
-                {
-                    return true;
-                }
+                if (!download) return AuthorizePlayback(owner, remoteUserId);
 
-                return _peerAccess.IsDownloadAllowedForRemoteUser(owner, remoteUserId)
-                    && (purpose != FederationTokenPurpose.BulkDownload || _peerAccess.IsBulkDownloadAllowedForRemoteUser(owner, remoteUserId));
+                var use = purpose == FederationTokenPurpose.BulkDownload ? FriendAccessPurpose.Replica : FriendAccessPurpose.Download;
+                return _peerAccess.AuthorizeNative(owner, remoteUserId, itemGuid, use, mediaSourceId);
             }
 
             if (!download && _userSessionTokens.TryValidate(token, out var federationId, out var sessionRemoteUserId))
             {
                 var server = _friends.FindByFederationId(federationId);
-                if (server != null && IsLinkFriendOrNotLinked(server) && _peerAccess.IsItemVisible(server, sessionRemoteUserId, itemGuid))
+                if (server != null && IsLinkFriendOrNotLinked(server) && AuthorizePlayback(server, sessionRemoteUserId))
                 {
                     return true;
                 }
@@ -4015,7 +4097,7 @@ namespace Jellyfin.Plugin.Federation.Api
             }
 
             var owner = _friends.FindByFederationId(ownerFederationId);
-            return owner != null && IsLinkFriendOrNotLinked(owner) && _peerAccess.IsItemVisible(owner, remoteUserId, itemGuid);
+            return owner != null && IsLinkFriendOrNotLinked(owner) && _peerAccess.AuthorizeIssuedMedia(owner, remoteUserId, itemGuid);
         }
 
         /// <summary>
@@ -4060,8 +4142,10 @@ namespace Jellyfin.Plugin.Federation.Api
                 return BadRequest("Invalid item id");
             }
 
+            var appliedCap = audio || download ? null : capMbps;
+            bool Authorized() => IsStreamTokenAuthorized(token, itemGuid, download, mediaSourceId, conversion: appliedCap is > 0);
             LinkedCopy? linked = null;
-            if (!IsStreamTokenAuthorized(token, itemGuid, download))
+            if (!Authorized())
             {
                 if (download || !IsLinkedPlaybackToken(token, itemGuid, out var scope)
                     || ResolveStreamFriend(token, itemGuid, out var user) is not { } recipient
@@ -4117,11 +4201,12 @@ namespace Jellyfin.Plugin.Federation.Api
                     });
                 }
                 await RelayWithDataLimitAsync(limited, cancellationToken, ct => _streamHandler.HandleDirectGatewayAsync(
-                    url + (audio ? "&audio=true" : string.Empty), Request, Response, ct)).ConfigureAwait(false);
+                    url + (audio ? "&audio=true" : string.Empty), Request, Response, ct),
+                    () => IsLinkedPlaybackToken(token, itemGuid, out var live) && live == linked.Scope
+                        && StillLinked(limited, limitRemoteUserId, linked), linkedOrigin: linked.Owner).ConfigureAwait(false);
                 return new EmptyResult();
             }
 
-            var appliedCap = audio || download ? null : capMbps;
             if (appliedCap is > 0 && (limited?.AllowRemoteTranscode != true
                 || !Services.TranscodePolicy.FriendsMayConvertHere(Plugin.Instance?.Configuration)))
             {
@@ -4130,7 +4215,13 @@ namespace Jellyfin.Plugin.Federation.Api
                 return Conflict("Conversion is disabled for this friend. Request the original file.");
             }
 
+            PlaybackCacheProtocol.Owner? cacheOwner = null;
+            if (!download && !audio && appliedCap is not > 0 && mediaSourceId == null
+                && CheckPlaybackCacheOwner(limited, itemGuid, token, limitRemoteUserId, out cacheOwner) is int failure)
+                return StatusCode(failure);
             var internalRelayKey = await _friends.GetOrCreateInternalRelayApiKeyAsync().ConfigureAwait(false);
+            try { if (cacheOwner != null && !cacheOwner.Authorized()) return StatusCode(403); }
+            catch (PlaybackCache.RevokedException revoked) { return StatusCode(revoked.Status); }
             var localUrl = _federationManager.GetInternalPlaybackBaseUrl();
             var loopbackUrl = FederationLibraryManager.BuildDirectGatewayLoopbackUrl(localUrl, itemGuid, audio, appliedCap, maxHeight, mediaSourceId);
             ObserveBorrowedOriginal(limited, itemGuid, token, limitRemoteUserId, download, appliedCap, mediaSourceId);
@@ -4138,8 +4229,9 @@ namespace Jellyfin.Plugin.Federation.Api
             await RelayWithDataLimitAsync(limited, cancellationToken, ct =>
                 !download && appliedCap is not > 0
                     ? _streamHandler.HandleOriginalMediaGatewayAsync(loopbackUrl, Request, Response, ct, internalRelayKey,
-                        OriginalFileBitrate(itemGuid, mediaSourceId), audio ? OriginalMediaKind.Audio : OriginalMediaKind.Video)
-                    : _streamHandler.HandleDirectGatewayAsync(loopbackUrl, Request, Response, ct, internalRelayKey)).ConfigureAwait(false);
+                        OriginalFileBitrate(itemGuid, mediaSourceId), audio ? OriginalMediaKind.Audio : OriginalMediaKind.Video, cacheOwner)
+                    : _streamHandler.HandleDirectGatewayAsync(loopbackUrl, Request, Response, ct, internalRelayKey),
+                Authorized).ConfigureAwait(false);
             return new EmptyResult();
         }
 
@@ -4196,17 +4288,47 @@ namespace Jellyfin.Plugin.Federation.Api
         /// stops the relay (it is cancelled, not retried) and drops the connection,
         /// so what the friend received never exceeds the cap.
         /// </summary>
-        private async Task RelayWithDataLimitAsync(RemoteServer? friend, CancellationToken cancellationToken, Func<CancellationToken, Task> relay)
+        internal async Task RelayWithDataLimitAsync(RemoteServer? friend, CancellationToken cancellationToken,
+            Func<CancellationToken, Task> relay, Func<bool> authorized, bool image = false, RemoteServer? linkedOrigin = null)
         {
-            if (friend == null || _limits == null)
+            if (friend == null || _limits == null || !authorized())
             {
-                await relay(cancellationToken).ConfigureAwait(false);
+                Response.StatusCode = 403;
                 return;
+            }
+
+            // Check the first downstream write after fetching upstream, every
+            // policy change and deadline, and periodically during long transfers.
+            // Do not query the library database on every video buffer.
+            var revoked = false;
+            var next = DateTime.MinValue;
+            FriendPrivacyLease? lease = null;
+            var originLease = linkedOrigin == null ? null : new FriendPrivacyLease(linkedOrigin);
+            bool CheckWrite()
+            {
+                var now = DateTime.UtcNow;
+                if (originLease?.Current() == false)
+                {
+                    revoked = true;
+                    return false;
+                }
+                if (now < next && lease?.Current() == true) return true;
+                var current = Plugin.Instance?.Configuration.RemoteServers.FirstOrDefault(s => s.Id == friend.Id);
+                if (current != null && FriendPrivacyPolicy.Active(current))
+                {
+                    lease = new FriendPrivacyLease(current);
+                    next = now.AddSeconds(2);
+                    if (authorized() && lease.Current()) return true;
+                }
+
+                revoked = true;
+                return false;
             }
 
             using var limitReached = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var original = Response.Body;
-            Response.Body = _limits.Meter(original, friend.FederationId, FriendDataLimits.CapBytes(friend.MonthlyDataCapGb), limitReached);
+            Response.Body = image ? FriendDataLimits.GuardImage(original, limitReached, CheckWrite)
+                : _limits.Meter(original, friend.FederationId, FriendDataLimits.CapBytes(friend.MonthlyDataCapGb), limitReached, CheckWrite);
             try
             {
                 await relay(limitReached.Token).ConfigureAwait(false);
@@ -4217,6 +4339,13 @@ namespace Jellyfin.Plugin.Federation.Api
             finally
             {
                 Response.Body = original;
+            }
+
+            if (revoked)
+            {
+                if (Response.HasStarted) HttpContext.Abort();
+                else { Response.Clear(); Response.StatusCode = 403; }
+                return;
             }
 
             if (limitReached.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
@@ -4259,7 +4388,18 @@ namespace Jellyfin.Plugin.Federation.Api
             // A playlist is served to anyone who may play the title. Where this
             // server does not convert for that friend, it is answered as a copy
             // play: the request is rewritten so no encoder can start.
-            var owner = ResolveRemoteTranscodeFriend(token, path.ItemId, out var remoteUserId, path.IsSubtitleOrFont || path.IsPlaylistOrSegment);
+            string? viewer;
+            var selected = Request.Query["MediaSourceId"];
+            var selectedSource = path.MediaSourceId?.ToString("N") ?? selected.FirstOrDefault();
+            RemoteServer? ResolveSource()
+            {
+                var friend = ResolveRemoteTranscodeFriend(token, path.ItemId, out viewer, path.IsSubtitleOrFont || path.IsPlaylistOrSegment);
+                if (friend == null || selected.Count > 1 || (selected.Count == 1
+                    && (!Guid.TryParse(selected[0], out var queryId) || (path.MediaSourceId.HasValue && path.MediaSourceId != queryId)))) return null;
+                return _peerAccess.SourceVisible(friend, viewer, path.ItemId, selectedSource) ? friend : null;
+            }
+
+            var owner = ResolveSource();
             var copyOnly = owner != null
                 && path.IsPlaylistOrSegment
                 && !(owner.AllowRemoteTranscode && Services.TranscodePolicy.FriendsMayConvertHere(config));
@@ -4312,7 +4452,7 @@ namespace Jellyfin.Plugin.Federation.Api
             if (path.StartsWork)
             {
                 if (!string.IsNullOrEmpty(playSessionId)
-                    && !_remoteTranscodeSessions.TryTouch(owner.FederationId, playSessionId, deviceId, copyOnly ? 0 : limit, path.ItemId))
+                    && !_remoteTranscodeSessions.TryTouch(owner.FederationId, playSessionId, deviceId, copyOnly ? 0 : limit, path.ItemId, viewer, selectedSource))
                 {
                     if (streamLease is { Created: true })
                     {
@@ -4332,7 +4472,8 @@ namespace Jellyfin.Plugin.Federation.Api
                 return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "No local user available to serve this request" });
             }
 
-            await RelayWithDataLimitAsync(owner, cancellationToken, ct => _remoteTranscodeGateway.RelayAsync(HttpContext, path, token, internalRelayKey, _federationManager.GetInternalPlaybackBaseUrl(), internalUserId, ct, copyOnly, soundOnly)).ConfigureAwait(false);
+            await RelayWithDataLimitAsync(owner, cancellationToken, ct => _remoteTranscodeGateway.RelayAsync(HttpContext, path, token, internalRelayKey, _federationManager.GetInternalPlaybackBaseUrl(), internalUserId, ct, copyOnly, soundOnly),
+                () => ResolveSource() != null).ConfigureAwait(false);
             return new EmptyResult();
         }
 
@@ -4357,14 +4498,17 @@ namespace Jellyfin.Plugin.Federation.Api
             if (Plugin.Instance?.Configuration?.ShareConversionLogsWithFriends == false
                 || string.IsNullOrWhiteSpace(playSessionId)
                 || playSessionId.Length > 128
-                || !_remoteTranscodeSessions.TryGetForLog(caller.FederationId, playSessionId, out var itemId, out var startedUtc))
+                || !_remoteTranscodeSessions.TryGetForLog(caller.FederationId, playSessionId, out var itemId, out var startedUtc, out var viewer, out var source)
+                || !_peerAccess.AuthorizeNative(caller, viewer, itemId, FriendAccessPurpose.Playback, source))
             {
                 return NotFound();
             }
 
             var paths = HttpContext.RequestServices.GetService(typeof(MediaBrowser.Common.Configuration.IApplicationPaths)) as MediaBrowser.Common.Configuration.IApplicationPaths;
+            var lease = new FriendPrivacyLease(caller);
             var text = FriendConversionLogs.Collect(paths?.LogDirectoryPath ?? string.Empty, itemId, startedUtc);
             Response.Headers.CacheControl = "private, no-store";
+            if (!lease.Current() || Plugin.Instance?.Configuration.ShareConversionLogsWithFriends != true) return NotFound();
             return text == null ? NoContent() : Content(text, "text/plain; charset=utf-8");
         }
 
@@ -4455,7 +4599,7 @@ namespace Jellyfin.Plugin.Federation.Api
             // Not owner.Enabled: that switch is whether we pull from this friend,
             // not whether we share with them (DirectStream doesn't check it either);
             // sharing is IsItemVisible's job.
-            return owner != null && (subtitleOrFont || owner.AllowRemoteTranscode) && _peerAccess.IsItemVisible(owner, remoteUserId, itemGuid)
+            return owner != null && (subtitleOrFont || owner.AllowRemoteTranscode) && _peerAccess.AuthorizeNative(owner, remoteUserId, itemGuid, FriendAccessPurpose.Playback)
                 ? owner
                 : null;
         }
@@ -4506,7 +4650,10 @@ namespace Jellyfin.Plugin.Federation.Api
                 var url = await LinkedUrlAsync(recipient, user, linked, true, cancellationToken, type.ToString(), index).ConfigureAwait(false);
                 if (url == null) return StatusCode(403);
                 if (maxWidth is > 0) url += $"&maxWidth={Math.Clamp(maxWidth.Value, 64, 4096)}";
-                await _streamHandler.HandleDirectGatewayAsync(url, Request, Response, cancellationToken).ConfigureAwait(false);
+                await RelayWithDataLimitAsync(recipient, cancellationToken,
+                    ct => _streamHandler.HandleDirectGatewayAsync(url, Request, Response, ct),
+                    () => _playbackTokens.TryReadScope(token, itemGuid.ToString("N"), out _, out _, out _, out var current)
+                        && current == linked.Scope && StillLinked(recipient, user, linked), image: true, linkedOrigin: linked.Owner).ConfigureAwait(false);
                 return new EmptyResult();
             }
 
@@ -4529,7 +4676,9 @@ namespace Jellyfin.Plugin.Federation.Api
 
             var loopbackUrl = $"{localUrl}/Items/{itemGuid:N}/Images/{Uri.EscapeDataString(imageType)}{indexSegment}{(query.Count > 0 ? "?" + string.Join("&", query) : string.Empty)}";
 
-            await _streamHandler.HandleDirectGatewayAsync(loopbackUrl, Request, Response, cancellationToken, internalRelayKey).ConfigureAwait(false);
+            await RelayWithDataLimitAsync(ResolveStreamFriend(token, itemGuid, out _), cancellationToken,
+                ct => _streamHandler.HandleDirectGatewayAsync(loopbackUrl, Request, Response, ct, internalRelayKey),
+                () => IsImageTokenAuthorized(token, itemGuid), image: true).ConfigureAwait(false);
             return new EmptyResult();
         }
 
@@ -4829,9 +4978,10 @@ namespace Jellyfin.Plugin.Federation.Api
             }
 
             var remoteUserId = RequestingRemoteUserId();
+            var lease = new FriendPrivacyLease(caller);
             var items = _libraryManager.GetVirtualFolders()
                 .Where(f => !LibraryProvisioningService.IsEntirelyFederatedFolder(f, LibraryProvisioningService.GetFederationRoot())
-                    || (MayReadLinkedTitles(caller) && HasLinkedMapping(f.Name)))
+                    || (MayReadLinkedTitles(caller) && HasLinkedMapping(f.Name, caller)))
                 .Where(f => _peerAccess.IsLibraryVisible(caller, remoteUserId, f.ItemId))
                 .Select(f => new
                 {
@@ -4841,6 +4991,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 })
                 .ToList();
 
+            if (!lease.Current()) return StatusCode(403);
             return Ok(new { Items = items, TotalRecordCount = items.Count });
         }
 
@@ -4969,6 +5120,7 @@ namespace Jellyfin.Plugin.Federation.Api
             var target = limit.HasValue && limit.Value > 0 ? limit.Value : int.MaxValue;
 
             var remoteUserId = RequestingRemoteUserId();
+            var lease = new FriendPrivacyLease(caller);
             var pageItems = new System.Text.Json.Nodes.JsonArray();
             // StartIndex counts visible items, not raw rows. Starting the raw
             // query at this offset repeats items whenever earlier rows were
@@ -5000,7 +5152,11 @@ namespace Jellyfin.Plugin.Federation.Api
             }
 
             var stableOrder = stable?.Ids;
-            var useRememberedHashes = index && includeMediaSources && stable != null;
+            // Hashes are shared across peers. Never reuse or seed them for a
+            // source list narrowed by this caller's library or viewer policy.
+            var useRememberedHashes = index && includeMediaSources && stable != null && caller.ShareAllLibraries
+                && caller.Privacy.LibraryExpirations.Count == 0 && caller.ExcludedItemIds.Count == 0
+                && caller.RemoteUserAccessRules.Count == 0 && Plugin.Instance!.Configuration.GloballyExcludedItemIds.Count == 0;
             var now = DateTime.UtcNow;
             var safetyPage = 0;
             var exhausted = false;
@@ -5149,6 +5305,8 @@ namespace Jellyfin.Plugin.Federation.Api
 
                         items.Remove(item);
                         var outgoing = fromLink ? native : item;
+                        if (!fromLink && outgoing is System.Text.Json.Nodes.JsonObject detail)
+                            _peerAccess.FilterSources(caller, remoteUserId, itemGuid, detail);
                         if (compact && outgoing is System.Text.Json.Nodes.JsonObject compactable)
                         {
                             PeerCatalogWire.CompactItem(compactable);
@@ -5229,6 +5387,7 @@ namespace Jellyfin.Plugin.Federation.Api
                     ["NextCursor"] = rawCursor
                 }.ToJsonString(),
                 Request.Headers.AcceptEncoding.ToString());
+            if (!lease.Current()) return StatusCode(403);
             Response.Headers.Vary = "Accept-Encoding";
             if (contentEncoding != null)
             {
@@ -5274,11 +5433,13 @@ namespace Jellyfin.Plugin.Federation.Api
             }
 
             var json = await FetchInternalJsonAsync($"/Users/{userId:N}/Items/{itemGuid:N}", cancellationToken).ConfigureAwait(false);
-            if (json == null)
+            if (json == null || FederationTokenAuth.ResolveCaller(Request) != caller
+                || !_peerAccess.IsItemVisible(caller, RequestingRemoteUserId(), itemGuid))
             {
                 return NotFound();
             }
 
+            _peerAccess.FilterSources(caller, RequestingRemoteUserId(), itemGuid, json);
             return new ContentResult
             {
                 Content = json.ToJsonString(),
@@ -5322,11 +5483,13 @@ namespace Jellyfin.Plugin.Federation.Api
             }
 
             var json = await FetchInternalJsonAsync($"/Items/{itemGuid:N}/PlaybackInfo?UserId={userId:N}", cancellationToken).ConfigureAwait(false);
-            if (json == null)
+            if (json == null || FederationTokenAuth.ResolveCaller(Request) != caller
+                || !_peerAccess.IsItemVisible(caller, RequestingRemoteUserId(), itemGuid))
             {
                 return NotFound();
             }
 
+            _peerAccess.FilterSources(caller, RequestingRemoteUserId(), itemGuid, json);
             return new ContentResult
             {
                 Content = json.ToJsonString(),
@@ -5355,8 +5518,8 @@ namespace Jellyfin.Plugin.Federation.Api
             return Ok(new PeerUserRulesBody
             {
                 Rules = caller.RemoteUserAccessRules ?? new List<RemoteUserAccessRule>(),
-                AllowDownloads = caller.AllowDownloads,
-                ShareFavorites = Plugin.Instance?.Configuration?.ShareFavoritesWithFriends != false
+                AllowDownloads = FriendPrivacyPolicy.HasScope(caller) && caller.AllowDownloads,
+                ShareFavorites = FriendPrivacyPolicy.Favorites(caller)
             });
         }
 
@@ -5382,7 +5545,9 @@ namespace Jellyfin.Plugin.Federation.Api
             }
 
             Response.Headers.CacheControl = "private, no-store";
-            return Ok(_friendFavorites.GetSharedFavorites(caller, RequestingRemoteUserId()));
+            var lease = new FriendPrivacyLease(caller);
+            var body = _friendFavorites.GetSharedFavorites(caller, RequestingRemoteUserId());
+            return lease.Current() ? Ok(body) : StatusCode(403);
         }
 
         /// <summary>
@@ -5408,7 +5573,9 @@ namespace Jellyfin.Plugin.Federation.Api
             }
 
             Response.Headers.CacheControl = "private, no-store";
-            return Ok(_friendPopular.GetSharedPopular(caller, RequestingRemoteUserId()));
+            var lease = new FriendPrivacyLease(caller);
+            var body = _friendPopular.GetSharedPopular(caller, RequestingRemoteUserId());
+            return lease.Current() ? Ok(body) : StatusCode(403);
         }
 
         /// <summary>
@@ -5432,24 +5599,23 @@ namespace Jellyfin.Plugin.Federation.Api
                 return Unauthorized();
             }
 
-            if (!caller.ShareAllLibraries && (caller.SharedLibraryFolderIds == null || caller.SharedLibraryFolderIds.Count == 0))
+            Response.Headers.CacheControl = "private, no-store";
+            var lease = new FriendPrivacyLease(caller);
+            if (!PrivacyRosterActive(caller))
             {
                 return StatusCode(StatusCodes.Status403Forbidden, new { error = "User enumeration requires an active sharing scope." });
             }
 
             var users = new List<object>();
-            foreach (var u in EnumerateLocalUsers())
+            foreach (var u in _userManager.GetUsers())
             {
-                var t = u.GetType();
-                var id = t.GetProperty("Id")?.GetValue(u);
-                var name = t.GetProperty("Username")?.GetValue(u) as string;
-                if (id is Guid guid && name != null)
+                if (!u.HasPermission(PermissionKind.IsDisabled) && FriendPrivacyPolicy.ShowsUser(caller, u.Id))
                 {
-                    users.Add(new { Id = guid.ToString("N"), Name = name, Policy = new { IsAdministrator = IsAdministratorUser(u) } });
+                    users.Add(new { Id = u.Id.ToString("N"), Name = u.Username, Policy = new { IsAdministrator = IsAdministratorUser(u) } });
                 }
             }
 
-            return Ok(users);
+            return lease.Current() ? Ok(users) : StatusCode(403);
         }
 
         /// <summary>
@@ -5570,19 +5736,23 @@ namespace Jellyfin.Plugin.Federation.Api
         [Authorize(Policy = "RequiresElevation")]
         public IActionResult SetFriendDownloadAccess(string id, [FromBody] DownloadAccessBody body)
         {
-            var config = Plugin.Instance!.Configuration;
-            var server = config.RemoteServers.FirstOrDefault(s => s.Id == id);
-            if (server == null)
+            lock (Plugin.Instance!.SharingLock)
             {
-                return NotFound(new { success = false, message = "Friend not found." });
-            }
+                var config = Plugin.Instance!.Configuration;
+                var server = config.RemoteServers.FirstOrDefault(s => s.Id == id);
+                if (server == null)
+                {
+                    return NotFound(new { success = false, message = "Friend not found." });
+                }
 
-            if (server.Kind == ServerKind.JellyfinAccount)
-                return BadRequest(new { success = false, message = "Flex connections are playback only." });
-            server.AllowDownloads = body?.AllowDownloads ?? true;
-            server.AllowBulkDownloads = body?.AllowBulkDownloads ?? false;
-            Plugin.Instance.SaveConfiguration();
-            return Ok(new { success = true, message = "Download access updated." });
+                if (server.Kind == ServerKind.JellyfinAccount)
+                    return BadRequest(new { success = false, message = "Flex connections are playback only." });
+                if (server.IsThroughLink || body == null || (!body.AllowDownloads.HasValue && !body.AllowBulkDownloads.HasValue)) return BadRequest();
+                server.AllowDownloads = body.AllowDownloads ?? server.AllowDownloads;
+                server.AllowBulkDownloads = body.AllowBulkDownloads ?? server.AllowBulkDownloads;
+                Plugin.Instance.SaveConfiguration();
+                return Ok(new { success = true, message = "Download access updated." });
+            }
         }
 
         #endregion
@@ -5769,10 +5939,31 @@ namespace Jellyfin.Plugin.Federation.Api
         // settings page's Catalog picker both read to know current state.
 
         /// <summary>
-        /// Stops sharing one of this server's own items with every friend,
-        /// present and future. The detail-page "Stop sharing" button and the
-        /// Catalog picker's "Hide from everyone" action both call this.
+        /// Stops sharing an explicit batch of local titles with all friends, in one save.
         /// </summary>
+        [HttpPost("Sharing/DisableBatch")]
+        [Authorize(Policy = "RequiresElevation")]
+        public ActionResult<HideItemsResult> DisableSharingBatch([FromBody] HideItemsBody body)
+        {
+            if (body?.ItemIds is not { Length: > 0 and <= 200 } ids
+                || ids.Any(id => !Guid.TryParse(id, out var parsed) || parsed == Guid.Empty))
+                return BadRequest(new { message = "Supply 1–200 valid item IDs" });
+            if (Plugin.Instance is not { } plugin) return StatusCode(503);
+
+            var hidden = new List<string>();
+            var unavailable = new List<string>();
+            foreach (var id in ids.Select(Guid.Parse).Distinct())
+            {
+                var item = _libraryManager.GetItemById(id);
+                var eligible = item is MediaBrowser.Controller.Entities.Movies.Movie or MediaBrowser.Controller.Entities.TV.Series
+                    && InCatalogScope(item, incoming: false);
+                (eligible ? hidden : unavailable).Add(id.ToString("N"));
+            }
+            SetGlobalExclusions(plugin, hidden, exclude: true);
+            return Ok(new HideItemsResult(hidden.ToArray(), unavailable.ToArray()));
+        }
+
+        /// <summary>Stop sharing one item from its detail page.</summary>
         [HttpPost("Sharing/Disable")]
         [Authorize(Policy = "RequiresElevation")]
         public IActionResult DisableSharing([FromBody] HideItemBody body)
@@ -5782,18 +5973,8 @@ namespace Jellyfin.Plugin.Federation.Api
                 return BadRequest(new { success = false, message = "Invalid item id" });
             }
 
-            var config = Plugin.Instance?.Configuration;
-            if (config != null)
-            {
-                config.GloballyExcludedItemIds ??= new List<string>();
-                var idString = itemGuid.ToString("N");
-                if (!config.GloballyExcludedItemIds.Contains(idString, StringComparer.OrdinalIgnoreCase))
-                {
-                    config.GloballyExcludedItemIds.Add(idString);
-                    Plugin.Instance?.SaveConfiguration();
-                }
-            }
-
+            if (Plugin.Instance is not { } plugin) return StatusCode(503);
+            SetGlobalExclusions(plugin, [itemGuid.ToString("N")], exclude: true);
             return Ok(new { success = true });
         }
 
@@ -5813,17 +5994,38 @@ namespace Jellyfin.Plugin.Federation.Api
                 return BadRequest(new { success = false, message = "Invalid item id" });
             }
 
-            var config = Plugin.Instance?.Configuration;
-            if (config?.GloballyExcludedItemIds != null)
-            {
-                var removed = config.GloballyExcludedItemIds.RemoveAll(id => string.Equals(id, itemGuid.ToString("N"), StringComparison.OrdinalIgnoreCase));
-                if (removed > 0)
-                {
-                    Plugin.Instance?.SaveConfiguration();
-                }
-            }
-
+            if (Plugin.Instance is not { } plugin) return StatusCode(503);
+            SetGlobalExclusions(plugin, [itemGuid.ToString("N")], exclude: false);
             return Ok(new { success = true });
+        }
+
+        // Single-title and batch changes share a publication boundary with
+        // settings saves. Replace the list so active privacy leases detect
+        // changes even when the number of exclusions ends up unchanged.
+        private static void SetGlobalExclusions(Plugin plugin, IEnumerable<string> ids, bool exclude)
+        {
+            lock (plugin.SharingLock)
+            {
+                var config = plugin.Configuration;
+                var previous = config.GloballyExcludedItemIds ?? [];
+                var changed = ids.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                List<string> next;
+                if (exclude)
+                {
+                    changed.ExceptWith(previous);
+                    if (changed.Count == 0) return;
+                    next = [.. previous, .. changed];
+                }
+                else
+                {
+                    next = previous.Where(id => !changed.Contains(id)).ToList();
+                    if (next.Count == previous.Count) return;
+                }
+
+                config.GloballyExcludedItemIds = next;
+                try { plugin.SaveConfiguration(); }
+                catch { config.GloballyExcludedItemIds = previous; throw; }
+            }
         }
 
         /// <summary>
@@ -7092,7 +7294,7 @@ namespace Jellyfin.Plugin.Federation.Api
         /// </summary>
         [HttpPost("QualityUpgrades/RemoveLocal")]
         [Authorize(Policy = "RequiresElevation")]
-        public IActionResult RemoveLocalQualityCopies([FromBody] QualityCleanupRemoveBody body)
+        public async Task<IActionResult> RemoveLocalQualityCopies([FromBody] QualityCleanupRemoveBody body, CancellationToken cancellationToken)
         {
             var ids = (body?.ItemIds ?? new List<string>())
                 .Where(id => !string.IsNullOrWhiteSpace(id))
@@ -7108,7 +7310,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 return BadRequest(new { success = false, message = "A single cleanup is limited to 500 files." });
             }
 
-            var result = _qualityAdvisor.RemoveLocalCopies(ids);
+            var result = await _qualityAdvisor.RemoveLocalCopiesAsync(ids, cancellationToken).ConfigureAwait(false);
             InvalidateQualityUpgradeCache();
             return Ok(new
             {
@@ -7303,10 +7505,16 @@ namespace Jellyfin.Plugin.Federation.Api
 
         #endregion
 
+        private sealed record CatalogPick(Guid Id, string Name, string Type, int? Year, DateTime DateCreated, string? Source);
+
+        private static bool InCatalogScope(MediaBrowser.Controller.Entities.BaseItem item, bool incoming)
+            => incoming ? FederationLibraryManager.GetFederationKey(item) != null
+                : !FederationLibraryManager.IsIneligibleForOutgoingShare(item);
+
         internal static List<MediaBrowser.Controller.Entities.BaseItem> PrepareLocalCatalog(
             IEnumerable<MediaBrowser.Controller.Entities.BaseItem> items, bool incoming = false)
             => items
-                .Where(i => (FederationLibraryManager.GetFederationKey(i) != null) == incoming)
+                .Where(i => InCatalogScope(i, incoming))
                 .OrderByDescending(i => i.DateCreated)
                 .ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(i => i.Id)
@@ -7863,6 +8071,8 @@ namespace Jellyfin.Plugin.Federation.Api
 
     public class UpdateSharingBody
     {
+        public Guid? SharingRevision { get; set; }
+
         public bool? ShareAll { get; set; }
 
         public List<string>? FolderIds { get; set; }
@@ -7872,8 +8082,8 @@ namespace Jellyfin.Plugin.Federation.Api
 
     public class DownloadAccessBody
     {
-        public bool AllowDownloads { get; set; } = true;
+        public bool? AllowDownloads { get; set; }
 
-        public bool AllowBulkDownloads { get; set; } = false;
+        public bool? AllowBulkDownloads { get; set; }
     }
 }

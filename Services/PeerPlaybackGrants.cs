@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using Jellyfin.Plugin.Federation.Configuration;
 
 namespace Jellyfin.Plugin.Federation.Services
 {
@@ -18,40 +19,73 @@ namespace Jellyfin.Plugin.Federation.Services
 
         private static readonly ConcurrentDictionary<(Guid User, Guid Item, string Source), Grant> Grants = new();
 
-        /// <summary>Clock, replaceable in tests.</summary>
         private static readonly ConcurrentDictionary<(Guid User, Guid Item, string Source), Grant> DirectGrants = new();
 
+        /// <summary>Clock, replaceable in tests.</summary>
         internal static Func<DateTime> UtcNow { get; set; } = () => DateTime.UtcNow;
 
+        // Snapshot before requesting a token, never from a mutable row after the await.
+        // Link hashes both directions' keys, the configured URL and federation identity.
+        internal sealed record Issuer(string ServerId, string Binding, string PeerBase, string LenderId, string? LenderBinding)
+        {
+            internal static Issuer Capture(RemoteServer peer)
+            {
+                var lender = peer.IsThroughLink ? Configured(peer.ViaLinkedServerId) : null;
+                return new(peer.Id, BorrowedViewer.Link(peer), RemoteServerClientFactory.EffectiveUrl(peer).TrimEnd('/'),
+                    peer.ViaLinkedServerId, lender == null ? null : BorrowedViewer.Link(lender));
+            }
+
+            private static RemoteServer? Configured(string id) => Plugin.Instance?.Configuration.RemoteServers.Find(s => s.Id == id);
+
+            internal bool Matches(RemoteServer? peer) => peer != null && FriendPrivacyPolicy.Active(peer)
+                && FederationMediaSourceProvider.IsPeerDirect(peer) && !LinkCatalog.IsHiddenLinkedSource(peer)
+                && this == Capture(peer);
+
+            internal bool Current() => Matches(Configured(ServerId));
+        }
+
         /// <summary>Remembers the grant behind one offered source.</summary>
-        public static void Record(Guid userId, Guid itemId, string sourceId, string serverId, Guid remoteItemId, string token, string? remoteMediaSourceId = null)
-        {
-            Prune();
-            Grants[(userId, itemId, Normalize(sourceId))] = new Grant(serverId, remoteItemId, token, UtcNow() + Lifetime, remoteMediaSourceId);
-        }
+        internal static void Record(Guid userId, Guid itemId, string sourceId, Issuer issuer, Guid remoteItemId, string token, string? remoteMediaSourceId = null)
+            => Store(Grants, userId, itemId, sourceId, issuer, remoteItemId, token, remoteMediaSourceId);
 
-        /// <summary>The grant for this viewer's source, or null when unknown or expired.</summary>
+        /// <summary>The grant for this viewer's source, or null when unknown, replaced or expired.</summary>
         public static Grant? Find(Guid userId, Guid itemId, string? sourceId)
-        {
-            var key = (userId, itemId, Normalize(string.IsNullOrEmpty(sourceId) ? itemId.ToString("N") : sourceId));
-            return Grants.TryGetValue(key, out var grant) && grant.ExpiresUtc > UtcNow() ? grant : null;
-        }
+            => Lookup(Grants, userId, itemId, sourceId);
 
-        /// <summary>Drops a grant the friend refused, so the next request mints a fresh one.</summary>
-        /// <summary>
-        /// Remembers the friend token behind a source for what a friend serves
-        /// without converting: subtitles, fonts and copy plays
-        /// (<see cref="CopyPlay"/>). Kept apart from <see cref="Record"/>, whose
-        /// grants also send conversions to the friend.
-        /// </summary>
-        public static void RecordDirect(Guid userId, Guid itemId, string sourceId, string serverId, Guid remoteItemId, string token, string? remoteMediaSourceId = null)
-            => DirectGrants[(userId, itemId, Normalize(sourceId))] = new Grant(serverId, remoteItemId, token, UtcNow() + Lifetime, remoteMediaSourceId);
+        /// <summary>No-conversion grants for subtitles, fonts and copy plays only.</summary>
+        internal static void RecordDirect(Guid userId, Guid itemId, string sourceId, Issuer issuer, Guid remoteItemId, string token, string? remoteMediaSourceId = null)
+            => Store(DirectGrants, userId, itemId, sourceId, issuer, remoteItemId, token, remoteMediaSourceId);
 
         /// <summary>The no-conversion grant for a source, or null.</summary>
         public static Grant? FindDirect(Guid userId, Guid itemId, string? sourceId)
+            => Lookup(DirectGrants, userId, itemId, sourceId);
+
+        private static void Store(ConcurrentDictionary<(Guid, Guid, string), Grant> grants, Guid user, Guid item,
+            string source, Issuer issuer, Guid remoteItem, string token, string? remoteSource)
         {
-            var key = (userId, itemId, Normalize(string.IsNullOrEmpty(sourceId) ? itemId.ToString("N") : sourceId));
-            return DirectGrants.TryGetValue(key, out var grant) && grant.ExpiresUtc > UtcNow() ? grant : null;
+            Prune();
+            var key = (user, item, Normalize(source));
+            var grant = new Grant(issuer, remoteItem, token, UtcNow() + Lifetime, remoteSource);
+            // An older negotiation must not overwrite a replacement between
+            // checking the live row and publishing its result.
+            while (true)
+            {
+                grants.TryGetValue(key, out var previous);
+                if (!issuer.Current()) return;
+                if (previous == null ? grants.TryAdd(key, grant) : grants.TryUpdate(key, grant, previous)) break;
+            }
+
+            if (!issuer.Current()) grants.TryRemove(new(key, grant));
+        }
+
+        private static Grant? Lookup(ConcurrentDictionary<(Guid, Guid, string), Grant> grants, Guid user, Guid item, string? source)
+        {
+            var key = (user, item, Normalize(string.IsNullOrEmpty(source) ? item.ToString("N") : source));
+            if (!grants.TryGetValue(key, out var grant)) return null;
+            if (grant.ExpiresUtc > UtcNow() && grant.Origin.Current()) return grant;
+            // Never remove a replacement grant installed while we checked the old one.
+            grants.TryRemove(new(key, grant));
+            return null;
         }
 
         /// <summary>Drops a no-conversion grant (the friend refused its token).</summary>
@@ -97,7 +131,7 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 if (kv.Value.ExpiresUtc <= now)
                 {
-                    Grants.TryRemove(kv.Key, out _);
+                    Grants.TryRemove(kv);
                 }
             }
 
@@ -105,17 +139,29 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 if (kv.Value.ExpiresUtc <= now)
                 {
-                    DirectGrants.TryRemove(kv.Key, out _);
+                    DirectGrants.TryRemove(kv);
                 }
             }
         }
 
         /// <summary>One remembered grant.</summary>
-        /// <param name="ServerId">The friend.</param>
-        /// <param name="RemoteItemId">The friend's own item id.</param>
-        /// <param name="Token">The item-scoped Playback token.</param>
-        /// <param name="ExpiresUtc">When to stop using it.</param>
-        /// <param name="RemoteMediaSourceId">The exact encoding on the friend, when the item has more than one.</param>
-        public sealed record Grant(string ServerId, Guid RemoteItemId, string Token, DateTime ExpiresUtc, string? RemoteMediaSourceId = null);
+        public sealed class Grant
+        {
+            internal Grant(Issuer origin, Guid remoteItemId, string token, DateTime expiresUtc, string? remoteMediaSourceId)
+            {
+                Origin = origin;
+                RemoteItemId = remoteItemId;
+                Token = token;
+                ExpiresUtc = expiresUtc;
+                RemoteMediaSourceId = remoteMediaSourceId;
+            }
+
+            internal Issuer Origin { get; }
+            public string ServerId => Origin.ServerId;
+            public Guid RemoteItemId { get; }
+            public string Token { get; }
+            public DateTime ExpiresUtc { get; }
+            public string? RemoteMediaSourceId { get; }
+        }
     }
 }

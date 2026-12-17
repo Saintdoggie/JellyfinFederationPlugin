@@ -63,7 +63,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
-            _tokens[Key(token)] = new Entry(federationId, remoteUserId, DateTime.UtcNow + TokenLifetime);
+            _tokens[Key(token)] = new Entry(federationId, remoteUserId, DateTime.UtcNow + TokenLifetime, FriendPrivacyPolicy.Pairing(federationId));
             ScheduleSave();
             return token;
         }
@@ -80,7 +80,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 return false;
             }
 
-            if (entry.ExpiresUtc <= DateTime.UtcNow)
+            if (entry.ExpiresUtc <= DateTime.UtcNow || entry.Pairing != FriendPrivacyPolicy.Pairing(entry.FederationId))
             {
                 _tokens.TryRemove(Key(token), out _);
                 return false;
@@ -125,6 +125,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             Key = kv.Key,
                             FederationId = kv.Value.FederationId,
                             RemoteUserId = kv.Value.RemoteUserId,
+                            Pairing = kv.Value.Pairing,
                             ExpiresUtc = kv.Value.ExpiresUtc
                         })
                         .ToList();
@@ -178,7 +179,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     .OrderByDescending(t => t.ExpiresUtc)
                     .Take(MaxStoredTokens))
                 {
-                    _tokens[t.Key] = new Entry(t.FederationId, t.RemoteUserId, DateTime.SpecifyKind(t.ExpiresUtc, DateTimeKind.Utc));
+                    _tokens[t.Key] = new Entry(t.FederationId, t.RemoteUserId, DateTime.SpecifyKind(t.ExpiresUtc, DateTimeKind.Utc), t.Pairing);
                 }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
@@ -195,7 +196,7 @@ namespace Jellyfin.Plugin.Federation.Services
             return string.IsNullOrEmpty(dir) ? null : Path.Combine(dir, "federation-session-tokens.json");
         }
 
-        private readonly record struct Entry(string FederationId, string RemoteUserId, DateTime ExpiresUtc);
+        private readonly record struct Entry(string FederationId, string RemoteUserId, DateTime ExpiresUtc, string? Pairing);
 
         private sealed class StoredToken
         {
@@ -204,6 +205,8 @@ namespace Jellyfin.Plugin.Federation.Services
             public string FederationId { get; set; } = string.Empty;
 
             public string RemoteUserId { get; set; } = string.Empty;
+
+            public string? Pairing { get; set; }
 
             public DateTime ExpiresUtc { get; set; }
         }

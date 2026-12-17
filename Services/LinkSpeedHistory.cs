@@ -117,6 +117,16 @@ namespace Jellyfin.Plugin.Federation.Services
             }
         }
 
+        internal (double Mbps, DateTime Utc)? LatestSample(string serverId, DateTime now)
+        {
+            lock (_sync)
+            {
+                if (!_state.Servers.TryGetValue(serverId, out var samples)) return null;
+                var last = Recent(samples, now).Where(s => s.Utc <= now && Valid(s.Mbps)).MaxBy(s => s.Utc);
+                return last == null ? null : (last.Mbps, last.Utc);
+            }
+        }
+
         /// <summary>How many recent readings back the average.</summary>
         public int SampleCount(string serverId, DateTime utcNow)
         {

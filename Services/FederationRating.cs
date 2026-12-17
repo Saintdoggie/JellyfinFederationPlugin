@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using MediaBrowser.Controller.Library;
 
 namespace Jellyfin.Plugin.Federation.Services
@@ -23,9 +24,15 @@ namespace Jellyfin.Plugin.Federation.Services
                     break;
                 }
 
-                if (!string.IsNullOrWhiteSpace(entry.Metadata.OfficialRating))
+                var sources = entry.GetSourcesSnapshot();
+                var exact = sources.FirstOrDefault(s => s.ServerId == serverId && (depth > 0 || s.RemoteItemId == remoteItemId));
+                if (!string.IsNullOrWhiteSpace(exact?.OfficialRating)) return exact.OfficialRating;
+                if (exact?.OfficialRating == null && !string.IsNullOrWhiteSpace(entry.Metadata.OfficialRating))
                 {
-                    return entry.Metadata.OfficialRating;
+                    // A cached shared rating has no provenance on older versions.
+                    // An unknown nonempty rating fails closed under a ceiling;
+                    // null would mean an explicitly unrated item (allowed).
+                    return exact != null && sources.Length == 1 ? entry.Metadata.OfficialRating : "unknown-source-rating";
                 }
 
                 key = entry.ParentKey;

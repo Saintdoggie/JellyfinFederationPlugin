@@ -30,13 +30,13 @@ internal static class PeerCatalogWire
         "Id", "Name", "OriginalTitle", "Type", "Overview", "CommunityRating", "OfficialRating",
         "PremiereDate", "DateCreated", "ProductionYear", "RunTimeTicks", "Container",
         "MediaSources", "MediaStreams", "Album", "AlbumId", "AlbumArtist", "Artists", "BackdropImageTags",
-        "Genres", "ImageTags", "IndexNumber", "ParentIndexNumber", "People", "ProviderIds",
+        "Genres", "ImageTags", "PrimaryImageAspectRatio", "IndexNumber", "IndexNumberEnd", "ParentIndexNumber", "People", "ProviderIds",
         "SeasonId", "SeasonName", "SeriesId", "SeriesName", "Studios", "Tags", "LinkedRevision"
     };
 
     private static readonly HashSet<string> MediaSourceFields = new(StringComparer.Ordinal)
     {
-        "Container", "Size", "Bitrate", "RunTimeTicks"
+        "Container", "Size", "Bitrate", "RunTimeTicks", "Name"
     };
 
     private static readonly HashSet<string> PersonFields = new(StringComparer.Ordinal) { "Name", "Role", "Type" };
@@ -88,6 +88,17 @@ internal static class PeerCatalogWire
     {
         Keep(item, ItemFields);
         KeepInEach(item["MediaSources"], MediaSourceFields);
+        if (item["MediaSources"] is JsonArray files)
+        {
+            // A Jellyfin version name can be a filename. Export only an
+            // allowlisted edition, never the original text or path.
+            foreach (var file in files.OfType<JsonObject>())
+            {
+                if (file["Name"] is JsonValue value && value.TryGetValue<string>(out var name)
+                    && EditionIdentity.SourceLabel(name) is { } cut) file["Name"] = cut;
+                else file.Remove("Name");
+            }
+        }
         KeepInEach(item["People"], PersonFields);
         KeepInEach(item["Studios"], StudioFields);
         if (item["MediaStreams"] is JsonArray streams)

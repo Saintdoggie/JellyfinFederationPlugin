@@ -1229,7 +1229,12 @@ public class FederationStreamPathTests : IDisposable
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public async Task GetMediaSources_DirectMode_EmitsEveryRemoteEncodingWithExactIdsAndPaths(bool limited, bool ownerDeclinesConversion)
+    [InlineData(false, false, true)]
+    [InlineData(false, false, true, true)]
+    [InlineData(false, false, false, false, "revoke")]
+    [InlineData(false, false, false, false, "replace")]
+    public async Task GetMediaSources_DirectMode_EmitsEveryRemoteEncodingWithExactIdsAndPaths(
+        bool limited, bool ownerDeclinesConversion, bool workprint = false, bool allChanged = false, string? duringLookup = null)
     {
         var serverId = "direct-multiple-" + Guid.NewGuid().ToString("N");
         var remoteId = Guid.NewGuid();
@@ -1262,9 +1267,14 @@ public class FederationStreamPathTests : IDisposable
         var handler = new DirectPathTokenHandler
         {
             DeclineConversion = ownerDeclinesConversion,
+            DuringLookup = () =>
+            {
+                if (duringLookup == "revoke") server.FriendUserAccessRules.Add(new() { Mode = RemoteUserAccessMode.Blocked });
+                if (duringLookup == "replace") entry.GetPrimarySource()!.LinkedRevision = new string('F', 64);
+            },
             PlaybackInfoJson = "{\"MediaSources\":[" +
-                "{\"Id\":\"" + hevcId + "\",\"Container\":\"mkv\",\"Bitrate\":59000000,\"MediaStreams\":[{\"Type\":1,\"Index\":0,\"Codec\":\"hevc\",\"Height\":2160}]}," +
-                "{\"Id\":\"" + h264Id + "\",\"Container\":\"mp4\",\"Bitrate\":8000000,\"MediaStreams\":[{\"Type\":1,\"Index\":0,\"Codec\":\"h264\",\"Height\":1080}]}]}"
+                "{\"Id\":\"" + hevcId + "\",\"Name\":\"" + (workprint ? "private.Workprint.mkv" : "2160p") + "\",\"Container\":\"mkv\",\"Bitrate\":59000000,\"MediaStreams\":[{\"Type\":1,\"Index\":0,\"Codec\":\"hevc\",\"Height\":2160}]}," +
+                "{\"Id\":\"" + h264Id + "\",\"Name\":\"" + (allChanged ? "Extended Cut" : "1080p") + "\",\"Container\":\"mp4\",\"Bitrate\":8000000,\"MediaStreams\":[{\"Type\":1,\"Index\":0,\"Codec\":\"h264\",\"Height\":1080}]}]}"
         };
         var remoteClient = new RemoteServerClient(server, NullLogger.Instance, new HttpClient(handler) { BaseAddress = new Uri(server.Url) });
         var clientFactory = new Mock<IRemoteServerClientFactory>();
@@ -1281,11 +1291,32 @@ public class FederationStreamPathTests : IDisposable
 
         var sources = (await provider.GetMediaSources(item, CancellationToken.None)).ToList();
 
+        if (allChanged || duringLookup != null)
+        {
+            // Without a compatible version, first-in-list is not a safe default.
+            Assert.Empty(sources);
+            if (allChanged)
+            {
+                var exact = FederationMediaSourceProvider.BuildSourceId(entry.GetPrimarySource()!, hevcId);
+                accessor.Object.HttpContext!.Request.QueryString = new QueryString("?MediaSourceId=" + exact);
+                var selected = Assert.Single(await provider.GetMediaSources(item, CancellationToken.None));
+                Assert.Equal(exact, selected.Id);
+                Assert.Contains("mediaSourceId=" + hevcId, selected.Path);
+                Assert.Contains("Workprint", selected.Name);
+            }
+            return;
+        }
         Assert.Equal(2, sources.Count);
         Assert.Equal(2, sources.Select(source => source.Id).Distinct().Count());
         Assert.Single(sources, source => source.Id == item.Id.ToString("N"));
         var big = sources.Single(source => source.Path.Contains("mediaSourceId=" + hevcId, StringComparison.Ordinal));
         var small = sources.Single(source => source.Path.Contains("mediaSourceId=" + h264Id, StringComparison.Ordinal));
+        if (workprint)
+        {
+            Assert.Equal(item.Id.ToString("N"), small.Id);
+            Assert.Contains("Workprint", big.Name);
+            Assert.DoesNotContain("private", big.Name);
+        }
         Assert.DoesNotContain("capMbps=", small.Path);
         Assert.Equal("h264", small.MediaStreams[0].Codec);
         var capped = limited && !ownerDeclinesConversion;
@@ -1746,6 +1777,8 @@ public class FederationStreamPathTests : IDisposable
 
     private sealed class DirectPathTokenHandler : HttpMessageHandler
     {
+        public Action? DuringLookup { get; init; }
+
         public bool DeclineConversion { get; init; }
 
         public int PlaybackTokenCalls { get; private set; }
@@ -1784,6 +1817,7 @@ public class FederationStreamPathTests : IDisposable
 
             if (path.Contains("/Peer/PlaybackInfo", StringComparison.OrdinalIgnoreCase))
             {
+                DuringLookup?.Invoke();
                 return Json(PlaybackInfoJson);
             }
 

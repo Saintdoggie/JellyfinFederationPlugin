@@ -7,6 +7,7 @@ using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.Federation.Configuration;
+using MediaBrowser.Controller.Library;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 
@@ -31,7 +32,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         internal static HttpClient? HttpClientOverride { get; set; }
 
-        private static HttpClient ProxyHttpClient => HttpClientOverride ?? DefaultProxyHttpClient;
+        internal static HttpClient ProxyHttpClient => HttpClientOverride ?? DefaultProxyHttpClient;
 
         // A single ReadAsync stalling this long (remote briefly saturated, tunnel
         // hiccup, etc.) is treated as a failed attempt and retried rather than
@@ -60,6 +61,12 @@ namespace Jellyfin.Plugin.Federation.Services
         private readonly ExternalCatalogRegistry _externalCatalogs;
         private readonly WanBandwidthMonitor _bandwidthMonitor;
         private readonly AdaptiveSourceRanking _ranking;
+        private readonly PlaybackCache? _playbackCache;
+        private readonly IUserManager? _users;
+        private readonly ILibraryManager? _library;
+        private readonly TimeProvider _clock;
+
+        internal void RefreshPlaybackCache() => _playbackCache?.Refresh();
 
         /// <summary>
         /// Initializes a new instance of the <see cref="FederationStreamHandler"/> class.
@@ -70,7 +77,8 @@ namespace Jellyfin.Plugin.Federation.Services
             RemoteAccessControlService accessControl,
             IRemoteServerClientFactory clientFactory,
             ExternalCatalogRegistry externalCatalogs,
-            WanBandwidthMonitor bandwidthMonitor, AdaptiveSourceRanking? ranking = null)
+            WanBandwidthMonitor bandwidthMonitor, AdaptiveSourceRanking? ranking = null, PlaybackCache? playbackCache = null,
+            IUserManager? users = null, ILibraryManager? library = null, TimeProvider? clock = null)
         {
             _logger = logger;
             _federationManager = federationManager;
@@ -79,6 +87,10 @@ namespace Jellyfin.Plugin.Federation.Services
             _externalCatalogs = externalCatalogs;
             _bandwidthMonitor = bandwidthMonitor;
             _ranking = ranking ?? new AdaptiveSourceRanking();
+            _playbackCache = playbackCache;
+            _users = users ?? playbackCache?.Users;
+            _library = library ?? playbackCache?.Library;
+            _clock = clock ?? playbackCache?.Clock ?? TimeProvider.System;
         }
 
         /// <summary>
@@ -160,6 +172,7 @@ namespace Jellyfin.Plugin.Federation.Services
             // The owner may serve this id from a linked library. A session
             // proves who the viewer is, not which file/link they selected.
             var (token, _, linked, current) = await client.GetItemGrantAsync(remoteItemId, cancellationToken, requestingUserId, expectedRevision: revision).ConfigureAwait(false);
+            if (!client.CurrentPairing) throw new PlaybackCache.RevokedException();
 
             // Compare with the signed path, even on cache misses, after restart,
             // and when the same catalog id now points at a different sibling.
@@ -239,7 +252,8 @@ namespace Jellyfin.Plugin.Federation.Services
             bool isAudio,
             CancellationToken cancellationToken,
             Guid? requestingUserGuid,
-            string? mappingName)
+            string? mappingName,
+            ProxyViewerGuard? viewer)
         {
             if (!Guid.TryParse(remoteItemId, out var remoteGuid))
             {
@@ -281,11 +295,12 @@ namespace Jellyfin.Plugin.Federation.Services
                     continue;
                 }
 
+                viewer?.Select(server, src.RemoteItemId, src.LinkedRevision);
                 try
                 {
                     return await BuildDirectStreamUrlAsync(src.ServerId, src.RemoteItemId.ToString("N"), isAudio, cancellationToken, requestingUserGuid?.ToString("N")).ConfigureAwait(false);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not PlaybackCache.RevokedException)
                 {
                     _logger.LogDebug(ex, "[Federation] Fallback source {ServerId} for item {ItemId} also failed", src.ServerId, remoteItemId);
                 }
@@ -305,6 +320,7 @@ namespace Jellyfin.Plugin.Federation.Services
             bool isAudio,
             CancellationToken cancellationToken,
             Guid? requestingUserGuid,
+            ProxyViewerGuard? viewer,
             string? advertisedContainer = null)
         {
             var candidates = entry.GetSourcesSnapshot()
@@ -342,6 +358,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     continue;
                 }
 
+                viewer?.Select(server, source.RemoteItemId, source.LinkedRevision);
                 try
                 {
                     // External adapters validate the native item while resolving
@@ -355,6 +372,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             source.RemoteItemId.ToString("N"),
                             cancellationToken: cancellationToken,
                             localActingUserId: requestingUserGuid?.ToString("N")).ConfigureAwait(false);
+                        viewer?.Check();
                         if (playback?.MediaSources?.Count is not > 0)
                         {
                             _logger.LogWarning(
@@ -459,30 +477,23 @@ namespace Jellyfin.Plugin.Federation.Services
                     mappingName = entry?.MappingName;
                 }
 
-                // Redundant with FederationMediaSourceProvider already having decided
-                // whether to hand this URL out in the first place (see its comment on
-                // requestingUserFlag) - re-checked here so a URL that outlived the
-                // rule that allowed it (bookmarked, cached, replayed later after the
-                // admin tightens an override) is still denied. No requestingUserId at
-                // all (an older client, or a URL minted before this feature existed)
-                // behaves exactly as before - only a URL that does carry one is
-                // subject to this check. A null mappingName still runs the check
-                // (IsAllowed treats it as "unknown library", failing
-                // CertainLibraries-style rules closed rather than open).
-                if (requestingUserGuid.HasValue && hasRemoteItemGuid)
+                // Static paths have no actor; the controller checks every configured
+                // rule for those. Never downgrade an invalid or revoked actor to static.
+                ProxyViewerGuard? viewer = null;
+                if (!string.IsNullOrEmpty(requestingUserId))
                 {
-                    if (!_accessControl.IsAllowed(server, requestingUserGuid, mappingName, remoteItemGuid))
-                    {
-                        _logger.LogInformation(
-                            "[Federation] Denying proxy stream for item {ItemId} on {Server} to user {UserId} (blocked by a per-remote-user access override)",
-                            remoteItemId,
-                            server.Name,
-                            requestingUserId);
-                        response.StatusCode = StatusCodes.Status403Forbidden;
-                        return;
-                    }
+                    if (requestingUserGuid is not Guid actorId || actorId == Guid.Empty || !hasRemoteItemGuid || entry == null)
+                        throw new PlaybackCache.RevokedException();
+                    if (_users == null || _library == null) throw new PlaybackCache.RevokedException(503);
+                    var download = bool.TryParse(request.Query["download"].FirstOrDefault(), out var save) && save;
+                    viewer = new ProxyViewerGuard(_federationManager, _accessControl, _users, _library, _clock,
+                        actorId, entry.Key, download);
+                    viewer.Select(server, remoteItemGuid, request.Query["linkedRevision"].ToString());
                 }
 
+                using var playback = viewer?.CacheEligible == true && !autoSelect && !isAudio && requestingUserGuid.HasValue
+                    ? _playbackCache?.Open(serverId, remoteItemGuid, requestingUserGuid.Value, request, cancellationToken) : null;
+                if (playback != null) cancellationToken = playback.Token;
                 var activeServerId = serverId;
                 var activeItemId = remoteItemId;
                 string url;
@@ -498,6 +509,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         isAudio,
                         cancellationToken,
                         requestingUserGuid,
+                        viewer,
                         requestedSource?.Container ?? entry.Metadata.Container).ConfigureAwait(false);
                     if (selected == null)
                     {
@@ -527,8 +539,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
 
                     var revision = request.Query["linkedRevision"].ToString();
-                    url = await BuildDirectStreamUrlAsync(serverId, remoteItemId, isAudio, cancellationToken, requestingUserId,
-                        revision.Length == 0 ? null : revision).ConfigureAwait(false);
+                    url = playback?.PreparedUrl ?? await BuildDirectStreamUrlAsync(serverId, remoteItemId, isAudio, cancellationToken,
+                        requestingUserId, revision.Length == 0 ? null : revision).ConfigureAwait(false);
                 }
 
                 _logger.LogInformation("[Federation] Proxying item {ItemId} from server {Server}", activeItemId, server.Name);
@@ -537,15 +549,22 @@ namespace Jellyfin.Plugin.Federation.Services
                 // Source selection and the native transcode request enforce the
                 // bitrate ceiling. Pacing the original bytes here only starves
                 // ffmpeg when the source needs conversion.
-                var upstreamStatus = await RelayAsync(url, request, response, cancellationToken, capMbps: null, observationServerId: activeServerId).ConfigureAwait(false);
+                var upstreamStatus = await RelayAsync(url, request, response, cancellationToken, capMbps: null,
+                    observationServerId: activeServerId, playback: playback, viewer: viewer).ConfigureAwait(false);
 
                 // An ordinary friend may have lost an item grant on restart.
                 // Never renew a rejected linked grant inside an existing stream:
                 // the same catalog id could now refer to a different file.
                 if (upstreamStatus is 401 or 403 && !response.HasStarted)
                 {
+                    viewer?.Check();
+                    playback?.Check();
                     var actor = autoSelect ? requestingUserGuid?.ToString("N") : requestingUserId;
-                    if (server.Kind == ServerKind.Jellyfin && !RemoteServerClient.RetireRejectedNativeGrant(activeServerId, activeItemId, actor, url))
+                    // The owner may reuse an existing viewer grant when preparing.
+                    // Retire that exact rejected token from both places before retry.
+                    var wasPrepared = playback?.RetirePreparation() == true;
+                    if (server.Kind == ServerKind.Jellyfin
+                        && !RemoteServerClient.RetireRejectedNativeGrant(activeServerId, activeItemId, actor, url) && !wasPrepared)
                     {
                         response.StatusCode = upstreamStatus.Value;
                         return;
@@ -563,7 +582,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             response.StatusCode = upstreamStatus.Value;
                             return;
                         }
-                        var retryFallbackUrl = await BuildFallbackSiblingUrlAsync(activeServerId, activeItemId, isAudio, cancellationToken, requestingUserGuid, mappingName).ConfigureAwait(false);
+                        var retryFallbackUrl = await BuildFallbackSiblingUrlAsync(activeServerId, activeItemId, isAudio, cancellationToken, requestingUserGuid, mappingName, viewer).ConfigureAwait(false);
                         if (retryFallbackUrl == null)
                         {
                             throw;
@@ -576,8 +595,13 @@ namespace Jellyfin.Plugin.Federation.Services
                         "[Federation] Remote rejected the streaming token for item {ItemId} on {Server}; re-minted and retrying once",
                         remoteItemId,
                         server.Name);
-                    await RelayAsync(url, request, response, cancellationToken, capMbps: null, observationServerId: activeServerId).ConfigureAwait(false);
+                    await RelayAsync(url, request, response, cancellationToken, capMbps: null,
+                        observationServerId: activeServerId, playback: playback, viewer: viewer).ConfigureAwait(false);
                 }
+            }
+            catch (PlaybackCache.RevokedException revoked)
+            {
+                response.StatusCode = revoked.Status;
             }
             catch (LinkedRevisionChangedException)
             {
@@ -616,8 +640,9 @@ namespace Jellyfin.Plugin.Federation.Services
         }
 
         internal Task<int?> HandleOriginalMediaGatewayAsync(string url, HttpRequest request,
-            HttpResponse response, CancellationToken token, string relayKey, int? mediaBitrate = null, OriginalMediaKind kind = OriginalMediaKind.Video)
-            => RelayAsync(url, request, response, token, internalRelayKey: relayKey, originalMedia: kind, mediaBitrate: mediaBitrate);
+            HttpResponse response, CancellationToken token, string relayKey, int? mediaBitrate = null, OriginalMediaKind kind = OriginalMediaKind.Video,
+            PlaybackCacheProtocol.Owner? owner = null)
+            => RelayAsync(url, request, response, token, internalRelayKey: relayKey, originalMedia: kind, mediaBitrate: mediaBitrate, owner: owner);
 
         /// <summary>
         /// Shared relay core used by both <see cref="HandleProxyAsync"/> (Proxy mode,
@@ -675,7 +700,8 @@ namespace Jellyfin.Plugin.Federation.Services
             HttpResponse response,
             CancellationToken cancellationToken,
             int? capMbps = null,
-            string? internalRelayKey = null, string? observationServerId = null, OriginalMediaKind? originalMedia = null, int? mediaBitrate = null)
+            string? internalRelayKey = null, string? observationServerId = null, OriginalMediaKind? originalMedia = null, int? mediaBitrate = null,
+            PlaybackCacheProtocol.Owner? owner = null, PlaybackCache.Scope? playback = null, ProxyViewerGuard? viewer = null)
         {
             var flex = FlexPrivacy.FindUpstream(url, Plugin.Instance?.Configuration?.RemoteServers);
             var privateFlex = flex != null;
@@ -727,6 +753,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 long bytesRelayed = 0;
                 long observedBytes = 0;
                 var observedReadTime = TimeSpan.Zero;
+                PlaybackCache.ResumeGuard? resumeGuard = null;
                 var lastSlowReadLog = TimeSpan.MinValue;
 
                 while (true)
@@ -760,15 +787,22 @@ namespace Jellyfin.Plugin.Federation.Services
                             remoteReq.Headers.TryAddWithoutValidation("Range", requestRange);
                         }
 
+                        viewer?.Check();
+                        resumeGuard?.Prepare(remoteReq);
+                        if (owner != null && !owner.Authorized()) throw new PlaybackCache.RevokedException();
+                        playback?.Check();
+                        await using var cache = !privateFlex && !headersSent && range != null ? playback?.Begin(remoteReq) : null;
+                        if (!headersSent && playback?.Warm != null && cache == null) return 403;
                         var attemptWatch = Stopwatch.StartNew();
                         var transport = privateFlex ? HttpClientOverride ?? FlexTransport.Client : ProxyHttpClient;
                         using var headerDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                        if (privateFlex) headerDeadline.CancelAfter(TimeSpan.FromSeconds(30));
+                        if (privateFlex || cache != null) headerDeadline.CancelAfter(TimeSpan.FromSeconds(30));
                         using var remoteResp = await transport.SendAsync(
                             remoteReq,
                             HttpCompletionOption.ResponseHeadersRead,
                             headerDeadline.Token).ConfigureAwait(false);
                         headerDeadline.CancelAfter(Timeout.InfiniteTimeSpan);
+                        viewer?.Check();
                         var headersMs = attemptWatch.ElapsedMilliseconds;
                         var firstByteLogged = false;
 
@@ -855,6 +889,8 @@ namespace Jellyfin.Plugin.Federation.Services
                             return (int)remoteResp.StatusCode;
                         }
 
+                        resumeGuard?.Confirm(remoteReq, remoteResp);
+                        if (headersSent && owner != null && !owner.Authorized()) throw new PlaybackCache.RevokedException();
                         // A resume (headers already sent, resuming from a non-zero
                         // offset) asked the remote for "bytes={rangeStart}-" and the
                         // Content-Length already committed to the client covers only
@@ -877,6 +913,12 @@ namespace Jellyfin.Plugin.Federation.Services
 
                         if (!headersSent)
                         {
+                            if (playback?.Warm is { } warm && !cache!.Confirms(warm, remoteResp)) return 403;
+                            if (cache != null && await cache.AcceptAsync(remoteResp, response, cancellationToken).ConfigureAwait(false))
+                                return null;
+                            resumeGuard = cache?.Pin(remoteReq);
+                            if (owner != null && await PlaybackCacheProtocol.ConfirmAsync(owner, request, response, remoteResp, cancellationToken).ConfigureAwait(false))
+                                return null;
                             response.StatusCode = (int)remoteResp.StatusCode;
                             if (remoteResp.Content.Headers.ContentType != null)
                             {
@@ -945,10 +987,12 @@ namespace Jellyfin.Plugin.Federation.Services
                             var beforeRead = Stopwatch.GetTimestamp();
                             try
                             {
-                                var count = await input.ReadAsync(target.AsMemory(0, bufferSize), idleCts.Token).ConfigureAwait(false);
+                                var count = cache?.Reading == true
+                                    ? await cache.ReadAsync(input, target.AsMemory(0, bufferSize), idleCts.Token).ConfigureAwait(false)
+                                    : await input.ReadAsync(target.AsMemory(0, bufferSize), idleCts.Token).ConfigureAwait(false);
                                 return (count, Stopwatch.GetElapsedTime(beforeRead));
                             }
-                            catch (Exception) when (!token.IsCancellationRequested)
+                            catch (Exception ex) when (ex is not PlaybackCache.RevokedException && !token.IsCancellationRequested)
                             {
                                 if (observationServerId != null) _ranking.ObserveStall(observationServerId);
                                 throw;
@@ -994,6 +1038,9 @@ namespace Jellyfin.Plugin.Federation.Services
                                 return null;
                             }
 
+                            // Check at consumption, after slow reads or downstream
+                            // backpressure, even on ordinary and resumed responses.
+                            viewer?.CheckIfDue();
                             attemptBytesRead += read;
                             observedBytes += read;
                             if (observedReadTime.TotalSeconds >= 5)
@@ -1014,7 +1061,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             try
                             {
                                 var write = response.Body.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-                                if (!write.IsCompletedSuccessfully && readAhead == null && !capBytesPerSecond.HasValue)
+                                if (!write.IsCompletedSuccessfully && readAhead == null && cache?.Reading != true && !capBytesPerSecond.HasValue)
                                 {
                                     lookaheadBuffer ??= ArrayPool<byte>.Shared.Rent(bufferSize);
                                     aheadCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1054,6 +1101,7 @@ namespace Jellyfin.Plugin.Federation.Services
                                 _logger.LogDebug("[Federation] Relay first body write completed in {ElapsedMs} ms", startupTimer.Elapsed.TotalMilliseconds);
                             }
                             readAhead?.Uploaded(read);
+                            owner?.Uploaded();
                             rangeStart += read;
                             consecutiveFailures = 0;
 
@@ -1088,6 +1136,17 @@ namespace Jellyfin.Plugin.Federation.Services
                                 nextChunk = await ReadChunkAsync(buffer, cancellationToken).ConfigureAwait(false);
                             }
                         }
+                    }
+                    catch (PlaybackCache.RevokedException revoked)
+                    {
+                        if (firstByteWritten || response.HasStarted) response.HttpContext.Abort();
+                        else
+                        {
+                            response.ContentLength = 0;
+                            response.Headers.Remove("Content-Range");
+                            response.StatusCode = revoked.Status;
+                        }
+                        return null;
                     }
                     catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ++consecutiveFailures < MaxAttempts)
                     {

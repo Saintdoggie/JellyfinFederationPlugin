@@ -1,6 +1,16 @@
 /* Jellyfin Federation adaptive web player preview. No upstream credentials or byte splicing. */
 (function () {
   'use strict';
+  // Registration only: the standard web player keeps ownership of playback.
+  // This runs before DOMContentLoaded, even when the adaptive preview is off.
+  if (!window.FederationRecoveryBridge) window.FederationRecoveryBridge = async function () {
+    return class FederationRecoveryBridge {
+      constructor(deps) {
+        this.name = 'Federation playback recovery'; this.id = 'federation-recovery-bridge'; this.type = 'misc';
+        if (deps && deps.playbackManager) window.__federationRecoveryManager = deps.playbackManager;
+      }
+    };
+  };
   if (window.FederationAdaptivePlayer) return;
   var TICKS = 10000000;
   function normalize(value) { return String(value || '').trim().toLowerCase(); }
@@ -13,14 +23,16 @@
     var language = normalize(field(old, 'Language'));
     var title = normalize(field(old, 'Title'));
     // Unknown tracks are not enough evidence that two copies contain the same language/commentary.
-    if (!language && !title) return null;
+    if (!language || language === 'und' || language === 'unk') return null;
     var matching = alternatives.filter(function (s) {
       return field(s, 'Type') === type && normalize(field(s, 'Language')) === language
-        && normalize(field(s, 'Title')) === title && !!field(s, 'IsForced') === !!field(old, 'IsForced');
+        && normalize(field(s, 'Title')) === title && !!field(s, 'IsForced') === !!field(old, 'IsForced')
+        && !!field(s, 'IsHearingImpaired') === !!field(old, 'IsHearingImpaired');
     });
     return matching.length === 1 ? field(matching[0], 'Index') : null;
   }
   function compatible(current, next, audio, subtitle) {
+    if (!field(current, 'TimelineId') || field(current, 'TimelineId') !== field(next, 'TimelineId')) return null;
     var duration = field(current, 'RunTimeTicks');
     var otherDuration = field(next, 'RunTimeTicks');
     var title = normalize(field(current, 'TimelineName'));
@@ -32,6 +44,7 @@
     return a == null || s == null ? null : { audio: a, subtitle: s };
   }
   function choose(state, sources, now, failed) {
+    if (state.pinned) return null;
     var current = sources.find(function (s) { return field(s, 'Id') === state.currentId; });
     var eligible = sources.filter(function (s) {
       return field(s, 'Id') !== state.currentId && (!state.rejected[field(s, 'Id')] || now >= state.rejected[field(s, 'Id')])
@@ -124,7 +137,7 @@
         // item during startup. Federation copies are sources of this same item.
         // Resolve an explicit copy through PlaybackInfo inside this player instead.
         if (federated && options && options.mediaSourceId && options.mediaSourceId !== item.Id) {
-          this.initialSourceId = options.mediaSourceId;
+          this.initialSourceId = options.mediaSourceId; this.initialItemId = item.Id;
           options.mediaSourceId = null;
         }
         return federated;
@@ -169,7 +182,9 @@
       authorization(api) {
         return 'MediaBrowser Client="Federation adaptive web", Device="Browser", DeviceId="' + String(api.deviceId()).replace(/["\r\n]/g, '') + '", Version="1", Token="' + api.accessToken() + '"';
       }
+      sameViewer() { return !this.viewer || (this.api && this.api.getCurrentUserId() === this.viewer); }
       async request(path, method, signal) {
+        if (!this.sameViewer()) throw new Error('Playback cancelled');
         var response = await fetch(this.api.getUrl('Plugins/Federation/Adaptive/' + path), {
           method: method || 'GET', headers: { Authorization: this.authorization(this.api) }, signal: signal, cache: 'no-store'
         });
@@ -182,6 +197,7 @@
       }
       async playbackInfo(id, position, audio, subtitle, signal) {
         var defaultCap = this.deps.playbackManager.getMaxStreamingBitrate(this);
+        if (!this.sameViewer()) throw new Error('Playback cancelled');
         var maxBitrate = this.qualityCap > 0 && defaultCap > 0 ? Math.min(this.qualityCap, defaultCap) : (this.qualityCap || defaultCap);
         var response = await fetch(this.api.getUrl('Items/' + this.item.Id + '/PlaybackInfo'), {
           method: 'POST', signal: signal, headers: { Authorization: this.authorization(this.api), 'Content-Type': 'application/json' },
@@ -200,11 +216,15 @@
         var revision = this.revision;
         this.item = options.item;
         this.api = this.deps.ServerConnections.getApiClient(this.item.ServerId);
-        this.disabledKey = 'federationAdaptiveDisabled:' + this.api.getCurrentUserId();
+        this.viewer = this.api.getCurrentUserId();
+        if (!this.viewer) throw new Error('Sign in to play');
+        this.disabledKey = 'federationAdaptiveDisabled:' + this.viewer;
         this.enabled = localStorage.getItem(this.disabledKey) !== 'true';
         this.createSurface();
         var sources = await this.sources();
-        var preferred = this.initialSourceId; this.initialSourceId = null;
+        if (revision !== this.revision || !this.sameViewer()) throw new Error('Playback cancelled');
+        var preferred = this.initialItemId === this.item.Id ? this.initialSourceId : null;
+        this.initialSourceId = null; this.initialItemId = null;
         if (preferred && preferred !== options.mediaSource.Id) {
           var replacement = await this.playbackInfo(preferred, options.playerStartPositionTicks / TICKS || 0,
             options.mediaSource.DefaultAudioStreamIndex, options.mediaSource.DefaultSubtitleStreamIndex, null);
@@ -214,7 +234,7 @@
           options.playSessionId = replacement.PlaySessionId;
           options.transcodingOffsetTicks = this.offsetFor(options.url, options.playerStartPositionTicks / TICKS || 0) * TICKS;
         }
-        if (revision !== this.revision) throw new Error('Playback cancelled');
+        if (revision !== this.revision || !this.sameViewer()) throw new Error('Playback cancelled');
         var current = sources.find(function (s) { return field(s, 'Id') === options.mediaSource.Id; });
         // Jellyfin's static source id can differ from the provider's deterministic id.
         // Resolve it from the exact source-bound Path; never guess a different copy.
@@ -224,7 +244,7 @@
           current = sources.find(function (s) { return field(s, 'StaticIdentity') === server + ':' + normalize(remote).replace(/-/g, ''); });
         }
         if (!current) throw new Error('Source is no longer available');
-        this.policy = { currentId: field(current, 'Id'), reference: current, audio: options.mediaSource.DefaultAudioStreamIndex,
+        this.policy = { pinned: !!preferred, currentId: field(current, 'Id'), reference: current, audio: options.mediaSource.DefaultAudioStreamIndex,
           subtitle: options.mediaSource.DefaultSubtitleStreamIndex == null ? -1 : options.mediaSource.DefaultSubtitleStreamIndex,
           lastSwitch: Date.now(), rejected: {}, pendingId: null };
         this.qualityCap = null; this.lastQualityChange = 0; this.healthySince = Date.now();
@@ -234,9 +254,11 @@
           initial = await this.openSource(options.mediaSource, options.url, options.playSessionId,
             this.offsetFor(options.url, options.transcodingOffsetTicks / TICKS || 0), options.playerStartPositionTicks / TICKS || 0);
         } catch (error) {
+          if (revision !== this.revision || !this.enabled || this.policy.pinned) throw error;
           initial = await this.recoverStartup(sources, options);
+          options.mediaSource = initial.source; options.playSessionId = initial.session; options.url = initial.url;
         }
-        if (revision !== this.revision) { this.disposeSource(initial); throw new Error('Playback cancelled'); }
+        if (revision !== this.revision || !this.sameViewer()) { this.disposeSource(initial); throw new Error('Playback cancelled'); }
         this.active = initial;
         initial.video.controls = true; initial.video.style.visibility = 'visible'; initial.video.muted = false;
         this.bind(initial);
@@ -245,27 +267,44 @@
       }
       async recoverStartup(sources, options) {
         var position = options.playerStartPositionTicks / TICKS || 0;
-        var originalSession = options.playSessionId;
-        while (true) {
+        var revision = this.revision;
+        for (var attempt = 0; attempt < 2 && this.enabled && revision === this.revision; attempt++) {
           var candidate = choose(this.policy, sources, Date.now(), true);
           if (!candidate) throw new Error('No replacement source is available');
-          var session = null;
+          var entry = null;
           try {
             var tracks = compatible(this.policy.reference, candidate, this.policy.audio, this.policy.subtitle);
             if (!tracks) throw new Error('Replacement tracks do not match');
             var result = await this.playbackInfo(field(candidate, 'Id'), position, tracks.audio, tracks.subtitle, null);
             var source = result.MediaSources && result.MediaSources[0];
             var url = this.api.getUrl(source.TranscodingUrl);
-            session = result.PlaySessionId || new URL(url, this.api.serverAddress()).searchParams.get('PlaySessionId');
-            var entry = await this.openSource(source, url, session, this.offsetFor(url, position), position, null);
-            this.stopEncoding(originalSession);
+            var session = result.PlaySessionId || new URL(url, this.api.serverAddress()).searchParams.get('PlaySessionId');
+            if (!session || session === options.playSessionId || source.Id !== field(candidate, 'Id')) throw new Error('Replacement unavailable');
+            var actual = compatible(this.policy.reference, Object.assign({}, candidate, { RunTimeTicks: source.RunTimeTicks, Streams: source.MediaStreams }), this.policy.audio, this.policy.subtitle);
+            if (!actual || actual.audio !== tracks.audio || actual.subtitle !== tracks.subtitle || revision !== this.revision || !this.sameViewer()) throw new Error('Replacement changed');
+            entry = await this.openSource(source, url, session, this.offsetFor(url, position), position, null);
+            if (revision !== this.revision || !this.enabled) throw new Error('Playback cancelled');
+            sources = await this.sources();
+            if (revision !== this.revision || !this.enabled || !this.stillEligible(sources, candidate, tracks)) throw new Error('Replacement changed');
+            this.policy.rejected[this.policy.currentId] = Date.now() + 120000;
+            this.policy.audio = tracks.audio; this.policy.subtitle = tracks.subtitle;
             this.policy.currentId = field(candidate, 'Id'); this.policy.reference = candidate; this.policy.lastSwitch = Date.now();
             return entry;
           } catch (_) {
-            if (session) this.stopEncoding(session);
+            if (entry) this.disposeSource(entry);
+            if (revision !== this.revision) break;
             this.policy.rejected[field(candidate, 'Id')] = Date.now() + 60000;
           }
         }
+        throw new Error('No replacement source is available');
+      }
+      stillEligible(sources, candidate, tracks) {
+        if (!this.sameViewer()) return false;
+        return sources.some(s => {
+          if (field(s, 'Id') !== field(candidate, 'Id')) return false;
+          var fresh = compatible(this.policy.reference, s, this.policy.audio, this.policy.subtitle);
+          return fresh && fresh.audio === tracks.audio && fresh.subtitle === tracks.subtitle;
+        });
       }
       offsetFor(url, fallback) {
         return /copytimestamps=true/i.test(url) || /\.m3u8(?:\?|$)/i.test(url) ? 0 : fallback;
@@ -309,6 +348,7 @@
       async openSource(source, url, session, offset, at, signal) {
         var parsed = new URL(url, this.api.serverAddress());
         if (parsed.origin !== new URL(this.api.serverAddress()).origin) throw new Error('Replacement must use the receiving server');
+        parsed.searchParams.set('federationPrepared', '1');
         var video = document.createElement('video'); video.preload = 'auto'; video.playsInline = true; video.muted = true;
         video.style.cssText = 'position:absolute;width:100%;height:100%;object-fit:contain;visibility:hidden;';
         this.surface.appendChild(video);
@@ -322,6 +362,7 @@
               entry.hls.attachMedia(video); entry.hls.loadSource(parsed.href);
               entry.hls.on(Hls.Events.ERROR, (_, data) => {
                 if (!data.fatal) return;
+                if (this.active === entry) this.schedule(true);
                 entry.error = true;
                 console.warn('[Federation] HLS playback failed', {
                   type: data.type, details: data.details,
@@ -344,7 +385,7 @@
         var video = entry.video;
         ['timeupdate', 'pause', 'volumechange', 'waiting'].forEach((name) => video.addEventListener(name, () => {
           if (this.active !== entry) return;
-          if (name === 'timeupdate') { this.waitingAt = 0; if (!this.healthySince) this.healthySince = Date.now(); this.lastTime = this.currentTime(); }
+          if (name === 'timeupdate' && !video.seeking && !video.error && !entry.error && video.readyState >= 2 && entry.confirmed !== video.currentTime + entry.offset) { entry.confirmed = video.currentTime + entry.offset; this.waitingAt = 0; if (!this.healthySince) this.healthySince = Date.now(); this.lastTime = this.currentTime(); }
           if (name === 'waiting' && !this.waitingAt) {
             this.waitingAt = Date.now(); this.healthySince = 0;
             console.debug('[Federation] Playback waiting', { bufferedSeconds: Math.round(bufferedAhead(video, video.currentTime) * 10) / 10 });
@@ -362,20 +403,38 @@
         this.timer = setTimeout(() => this.evaluate().finally(() => this.schedule()), immediate ? 0 : 9000 + Math.random() * 2000);
       }
       async evaluate() {
-        if (!this.enabled || !this.active || this.preparing || document.fullscreenElement === this.active.video
+        if (!this.enabled || !this.active || this.policy.pinned || this.preparing || this.evaluating || document.fullscreenElement === this.active.video
           || document.pictureInPictureElement === this.active.video || (this.paused() && !this.active.error)) return;
         var revision = this.revision;
+        this.evaluating = true;
         try {
           var sources = await this.sources();
-          if (revision !== this.revision || !this.active) return;
+          if (revision !== this.revision || !this.active || !this.sameViewer()) return;
           var failed = this.active.error || !sources.some((s) => field(s, 'Id') === this.policy.currentId)
             || (this.waitingAt && Date.now() - this.waitingAt > 3000 && bufferedAhead(this.active.video, this.active.video.currentTime) < 1);
           var current = sources.find((s) => field(s, 'Id') === this.policy.currentId);
           var healthyMs = !failed && this.healthySince ? Date.now() - this.healthySince : 0;
-          if (current && await this.adjustQuality(current, failed, healthyMs)) return;
-          var next = choose(this.policy, sources, Date.now(), failed);
-          if (next) await this.prepare(next, failed);
+          if (!this.enabled || (failed && Date.now() < (this.nextRecovery || 0))) return;
+          // A stall calls for fewer bits, not the highest score at any cost.
+          // Full host loss can still use the best compatible original.
+          var choices = failed && current && !this.active.error
+            ? sources.filter(s => field(s, 'Id') === this.policy.currentId
+                || (field(s, 'Bitrate') > 0 && field(s, 'Bitrate') < field(current, 'Bitrate')))
+            : sources;
+          var next = choose(this.policy, choices, Date.now(), failed);
+          if (failed) {
+            if (!(this.active.confirmed > 0) || this.failures >= 2) return;
+            this.nextRecovery = Date.now() + 30000;
+            this.failures = (this.failures || 0) + 1;
+            if (next) await this.prepare(next, true);
+            else if (current && !this.active.error) await this.adjustQuality(current, true, 0);
+          } else {
+            if (healthyMs > 60000) this.failures = 0;
+            if (current && await this.adjustQuality(current, false, healthyMs)) return;
+            if (next) await this.prepare(next, false);
+          }
         } catch (_) { /* A ranking service outage must not stop a playable stream. */ }
+        finally { this.evaluating = false; }
       }
       async adjustQuality(source, failed, healthyMs) {
         var now = Date.now();
@@ -406,7 +465,8 @@
           var tracks = compatible(this.policy.reference, next, this.policy.audio, this.policy.subtitle);
           if (!tracks) throw new Error('Tracks no longer match');
           var current = this.active;
-          var position = current.video.currentTime + current.offset + (failed ? 0 : 2 * current.video.playbackRate);
+          var clock = () => failed ? current.confirmed : current.video.currentTime + current.offset;
+          var position = clock() + (failed ? 0 : 2 * current.video.playbackRate);
           var result = await this.playbackInfo(field(next, 'Id'), position, tracks.audio, tracks.subtitle, signal);
           var source = result.MediaSources && result.MediaSources[0];
           if (!source || source.Id !== field(next, 'Id') || !source.TranscodingUrl) throw new Error('Replacement unavailable');
@@ -414,14 +474,18 @@
           if (!actualTracks || actualTracks.audio !== tracks.audio || actualTracks.subtitle !== tracks.subtitle) throw new Error('Replacement metadata changed');
           var url = this.api.getUrl(source.TranscodingUrl);
           preparation.session = result.PlaySessionId || new URL(url, this.api.serverAddress()).searchParams.get('PlaySessionId');
-          if (signal.aborted || this.active !== current) throw new Error('Preparation cancelled');
+          if (!preparation.session || preparation.session === current.session) {
+            preparation.session = null;
+            throw new Error('Expected a fresh play');
+          }
+          if (signal.aborted || this.active !== current || !this.sameViewer()) throw new Error('Preparation cancelled');
           var entry = await this.openSource(source, url, preparation.session, this.offsetFor(url, position), position, signal);
           preparation.candidate = entry;
           entry.video.playbackRate = current.video.playbackRate;
           // Buffer the projected position while the old source remains audible.
           while (true) {
             if (entry.error || entry.video.error || signal.aborted || this.active !== current || current.video.paused && !failed) throw new Error('Replacement failed');
-            var at = current.video.currentTime + current.offset - entry.offset;
+            var at = clock() - entry.offset;
             if (at >= 0 && bufferedAhead(entry.video, at) >= 2 && entry.video.readyState >= 3) {
               entry.video.currentTime = at;
               await entry.video.play();
@@ -431,18 +495,20 @@
           }
           // Validate permission/source membership again immediately before handoff.
           var fresh = await this.sources(signal);
-          if (!fresh.some((s) => field(s, 'Id') === field(next, 'Id') && compatible(this.policy.reference, s, this.policy.audio, this.policy.subtitle))) throw new Error('Replacement permission changed');
-          while (entry.video.seeking || entry.video.readyState < 3 || Math.abs(entry.video.currentTime + entry.offset - current.video.currentTime - current.offset) > 0.15) {
+          if (!this.stillEligible(fresh, next, tracks)) throw new Error('Replacement permission changed');
+          while (entry.video.seeking || entry.video.readyState < 3 || Math.abs(entry.video.currentTime + entry.offset - clock()) > 0.15) {
             if (entry.error || entry.video.error || this.active !== current) throw new Error('Replacement failed');
-            if (!entry.video.seeking) entry.video.currentTime = current.video.currentTime + current.offset - entry.offset;
+            if (!entry.video.seeking) entry.video.currentTime = clock() - entry.offset;
             await delay(30, signal);
           }
-          if (signal.aborted || preparation.revision !== this.revision || this.active !== current || !this.enabled) throw new Error('Preparation cancelled');
+          if (signal.aborted || preparation.revision !== this.revision || this.active !== current || !this.enabled || !this.sameViewer()) throw new Error('Preparation cancelled');
           entry.video.volume = current.video.volume;
           var muted = current.video.muted;
           entry.video.controls = true; this.bind(entry);
           this.active = entry; current.video.muted = true; entry.video.muted = muted;
           entry.video.style.visibility = 'visible'; current.video.style.visibility = 'hidden'; current.video.pause();
+          if (failed) this.policy.rejected[this.policy.currentId] = Date.now() + 120000;
+          this.waitingAt = 0; this.healthySince = Date.now();
           this.policy.currentId = field(next, 'Id'); this.policy.reference = next;
           this.policy.audio = tracks.audio; this.policy.subtitle = tracks.subtitle; this.policy.lastSwitch = Date.now(); this.policy.pendingId = null;
           this.audioStreamIndex = tracks.audio; this.subtitleStreamIndex = tracks.subtitle;
@@ -472,6 +538,7 @@
       }
       cancelPreparation() { if (this.preparing) this.preparing.abort.abort(); }
       cleanup() {
+        this.nextRecovery = 0; this.failures = 0; this.waitingAt = 0;
         this.revision++; clearTimeout(this.timer); clearTimeout(this.noticeTimer); this.cancelPreparation();
         var old = this.active; this.active = null; this.disposeSource(old);
         if (this.surface) this.surface.remove(); this.surface = null;

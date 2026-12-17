@@ -28,6 +28,9 @@
                     --fed-accent: var(--theme-primary-color, var(--primary-accent-color, #00a4dc));
                     --fed-border: rgba(128,128,128,0.30);
                     --fed-border-soft: rgba(128,128,128,0.16);
+                    --fed-pick-bg: var(--theme-background-color, #202427);
+                    --fed-pick-fg: var(--theme-body-text-color, #f1f4f6);
+                    --fed-pick-action: var(--theme-primary-color, #67cef2);
                     --fed-ok-text: #4fbf4a;
                     --fed-err-text: #e06c6c;
                     --fed-warn-text: #e0a04a;
@@ -293,10 +296,29 @@
                 #federationConfigPage .fed-onboard-card label.fed-onboard-row { display: flex; align-items: center; gap: 0.6em; padding: 0.35em 0; cursor: pointer; }
                 #federationConfigPage .fed-onboard-actions { display: flex; gap: 0.8em; justify-content: flex-end; margin-top: 1.2em; }
                 #federationConfigPage .fed-catalog-actionbar-row { display: flex; align-items: center; flex-wrap: wrap; gap: .7em; }
-                #federationConfigPage .fed-catalog-picks { position: sticky; top: 0; z-index: 2; padding: .6em .8em; border: 1px solid var(--fed-border); border-radius: .5em; background: var(--theme-background-color, Canvas); }
+                #federationConfigPage .fed-catalog-picks { position: sticky; top: 3.65em; z-index: 2; padding: .6em .8em; border: 1px solid var(--fed-border); border-radius: .5em; background: var(--fed-pick-bg); color: var(--fed-pick-fg); }
+                #federationConfigPage .fed-catalog-bulk { display:flex; align-items:center; flex-wrap:wrap; gap:.25em .65em; padding-bottom:.35em; margin-bottom:.45em; border-bottom:1px solid var(--fed-border-soft); }
+                #federationConfigPage .fed-catalog-bulk .fed-hint { margin:0 0 0 auto; font-variant-numeric:tabular-nums; }
+                #federationConfigPage .fed-catalog-picks button { max-width:100%; white-space:normal; margin:0; min-height:2.55em; }
+                #federationConfigPage .fed-catalog-picks button:focus-visible, #federationConfigPage .fed-catalog-picks summary:focus-visible { outline:2px solid var(--fed-accent); outline-offset:2px; }
+                #federationConfigPage .fed-catalog-bulk button { color:var(--fed-pick-action); padding:.45em .65em; }
+                #federationConfigPage .fed-catalog-picks button:not(:disabled):hover { text-decoration:underline; }
+                #federationConfigPage .fed-catalog-picks [data-fed-action="catalog-hide-incoming"]:not(:disabled) { color:var(--fed-pick-bg); background:var(--fed-pick-action); }
+                #federationConfigPage .fed-catalog-actionbar-row strong { font-variant-numeric:tabular-nums; }
+                #federationConfigPage .fed-catalog-picks [data-fed-action="catalog-hide-incoming"] { margin-left:auto; }
+                @media (max-width: 38em) {
+                    #federationConfigPage .fed-catalog-bulk { gap:.1em .35em; }
+                    #federationConfigPage .fed-catalog-bulk .fed-hint { margin-left:0; flex-basis:100%; }
+                    #federationConfigPage .fed-catalog-actionbar-row { gap:.25em .65em; }
+                    #federationConfigPage [data-fed-action="catalog-hide-incoming"] { width:100%; }
+                    #federationConfigPage .fed-catalog-picks button { min-height:2.9em; }
+                }
+                @media (max-height: 38em) { #federationConfigPage .fed-catalog-picks { position:static; } }
                 #federationConfigPage .fed-catalog-picks summary { cursor: pointer; padding: .45em 0; }
                 #federationConfigPage .fed-catalog-picks ul { max-height: 10em; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
-                #federationConfigPage .fed-catalog-picks li { display: flex; align-items: center; justify-content: space-between; gap: .5em; border-top: 1px solid var(--fed-border-soft); overflow-wrap: anywhere; }
+                #federationConfigPage .fed-catalog-picks li { display: flex; align-items: center; justify-content: space-between; gap: .5em; border-top: 1px solid var(--fed-border-soft); }
+                #federationConfigPage .fed-catalog-picks li span { min-width:0; overflow-wrap:anywhere; }
+                #federationConfigPage .fed-catalog-picks li button { flex:none; white-space:nowrap; padding-inline:.45em; }
                 #federationConfigPage #fedPanelCatalog [hidden] { display: none !important; }
                 #federationConfigPage .fed-catalog-card-selected .fed-catalog-poster::after { content: '✓'; display: block; width: 1.75em; line-height: 1.75; text-align: center; background: var(--fed-accent); color: #101214; font-weight: bold; }
                 #federationConfigPage .fed-catalog-card:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
@@ -399,6 +421,25 @@
                 #federationConfigPage .fed-diagnostic strong { display: block; font-size: 0.78em; opacity: 0.65; margin-bottom: 0.15em; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
                 #federationConfigPage code { background: rgba(128,128,128,0.14); padding: 0.12em 0.4em; border-radius: 0.25em; font-size: 0.9em; }
 
+                /* Federation health: native disclosure, one line at rest, wrapping readings. */
+                #federationConfigPage #fedHealth { overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
+                #fedHealth, #fedHealth summary, #fedHealth button { scroll-margin-block-start:5em; }
+                #fedHealth summary:focus-visible, #fedHealth button:focus-visible { outline:2px solid var(--fed-accent); outline-offset:3px; }
+                #fedHealthSummary { font-size:.9em; font-weight:400; margin-inline-start:.6em; }
+                #fedHealth .fed-health-line { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.25em 1em; }
+                #fedHealth .fed-health-line > * { margin:0; min-width:0; }
+                #fedHealth .fed-health-line button { white-space:normal; }
+                #fedHealth section { border-top:1px solid var(--fed-border); padding-block:.5em; margin-top:.5em; }
+                #fedHealth dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,13em),1fr)); gap:.65em 1em; margin:.5em 0; }
+                #fedHealth dt, #fedHealth p { font-size:.9em; }
+                #fedHealth dd { margin:.15em 0 0; font-weight:600; }
+                #fedHealth p { line-height:1.45; margin:.45em 0; }
+                #fedHealth .fed-health-issue { padding-inline-start:.7em; border-inline-start:.2em solid var(--fed-warn-text); }
+                @media (max-width:40em) {
+                    #fedHealthSummary { display:block; margin:.35em 0 0; }
+                    #fedHealth dl { grid-template-columns:repeat(2,minmax(0,1fr)); }
+                }
+
                 /* Disclosure blocks (custom mappings, advanced settings, hidden items).
                    Native <details> marker kept - no custom chevron, no animation. */
                 #federationConfigPage details.fed-details { margin: 1em 0; }
@@ -465,12 +506,16 @@
                 #federationConfigPage .fed-actions .emby-button { margin:0; }
                 #federationConfigPage .fed-chiprow { display:flex; flex-wrap:wrap; gap:0 1.3em; margin:-.3em 0 .6em; }
                 #federationConfigPage .fed-chiprow .fed-check-label { margin:.3em 0; }
-                /* Friend manage panel: four sections picked with a small switcher. */
+                /* Friend manage panel: sections picked with a small switcher. */
                 #federationConfigPage .fed-seg { display:inline-flex; flex-wrap:wrap; gap:.25em; padding:.25em; border:1px solid var(--fed-border-soft); border-radius:.65em; background:var(--fed-surface); align-self:flex-start; }
                 #federationConfigPage .fed-seg-btn { border:0; border-radius:.45em; background:transparent; color:inherit; font:inherit; font-weight:600; padding:.5em .9em; cursor:pointer; opacity:.72; }
                 #federationConfigPage .fed-seg-btn:hover { opacity:1; background:rgba(128,128,128,.12); }
                 #federationConfigPage .fed-seg-btn.fed-seg-btn-active { opacity:1; color:var(--fed-accent); background:rgba(128,128,128,.18); }
                 #federationConfigPage .fed-friend-summary { margin:0; }
+                #federationConfigPage [data-privacy-peer] { min-width:0; overflow-wrap:anywhere; }
+                #federationConfigPage [data-privacy-peer] fieldset { min-width:0; border:1px solid var(--fed-border-soft); margin:1em 0; padding:1em; }
+                #federationConfigPage [data-privacy-peer] .fed-label { display:block; margin:.75em 0; }
+                #federationConfigPage [data-privacy-peer] .fed-input { display:block; width:100%; max-width:32em; min-width:0; box-sizing:border-box; margin:.3em 0; }
                 #federationConfigPage .fed-friend-section h4.fed-subhead { margin:1.1em 0 .35em; }
                 #federationConfigPage .fed-friend-section > h4.fed-subhead:first-child { margin-top:0; }
                 #federationConfigPage .fed-friend-danger { border-top:1px solid var(--fed-border-soft); padding-top:.6em; }
@@ -578,6 +623,16 @@
                     <button is="emby-button" type="button" class="raised emby-button" data-fed-action="new-friend-open" id="fedNewFriendOpen">Add a friend</button>
                 </div>
 
+                <details id="fedHealth" class="fed-details">
+                    <summary>Federation health <span id="fedHealthSummary" role="status" aria-live="polite"></span></summary>
+                    <div class="fed-health-line">
+                        <span id="fedHealthLocal"></span>
+                        <button type="button" is="emby-button" class="emby-button button-flat" id="fedHealthRefresh">Refresh snapshot</button>
+                    </div>
+                    <p>Direct Jellyfin friends only. Refresh reads saved measurements without contacting friends.</p>
+                    <div id="fedHealthRows"></div>
+                </details>
+
                 <div id="fedNewFriend" class="fed-subcard" style="display:none;">
                     <h4 class="fed-subhead">Add a friend</h4>
                     <div class="inputContainer">
@@ -613,6 +668,21 @@
                     <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="rescan-availability">Check all now</button>
                 </div>
                 <div id="fedFriendList"></div>
+
+                <details class="fed-details" id="fedMovieRequestsAdmin">
+                    <summary>Movie requests <span class="fed-summary-hint">inbox and trusted owners</span></summary>
+                    <div class="fed-details-body">
+                        <p class="fieldDescription">Choose who your viewers may ask and whose requests you will review. Both servers must opt in. Turning a direction off clears its local requests. Requests expire after 90 days.</p>
+                        <div id="fedMovieRequestsPolicies"></div>
+                        <div class="fed-list-head">
+                            <h3>Request inbox</h3>
+                            <button type="button" class="emby-button button-flat" id="fedMovieRequestsReload">Refresh</button>
+                        </div>
+                        <p class="fieldDescription">Accepting does not download or share anything. Add the movie yourself. Viewers are notified in Jellyfin Web once they have access to a playable copy.</p>
+                        <div id="fedMovieRequestsStatus" role="status"></div>
+                        <div id="fedMovieRequestsInbox"></div>
+                    </div>
+                </details>
 
                 <details class="fed-details" id="fedPoolsSection">
                     <summary>Pools <span class="fed-summary-hint">groups where every member shares with every other</span></summary>
@@ -652,7 +722,7 @@
                 <div class="fed-panel-head">
                     <div class="fed-panel-head-text">
                         <h3 class="sectionTitle">Hide titles</h3>
-                        <p class="fieldDescription">Select titles across pages, searches and media types. Each destination keeps its own selection.</p>
+                        <p class="fieldDescription">Pick individual titles or select all results across pages. Changing the search keeps your picks.</p>
                     </div>
                 </div>
 
@@ -679,6 +749,11 @@
                 </div>
 
                 <div class="fed-catalog-picks" id="fedCatalogActionBar">
+                    <div class="fed-catalog-bulk" role="group" aria-label="Select titles">
+                        <button type="button" class="emby-button button-flat" data-fed-action="catalog-select-loaded" disabled>Select loaded</button>
+                        <button type="button" class="emby-button button-flat" data-fed-action="catalog-select-all" disabled>Select all results</button>
+                        <span id="fedCatalogRange" class="fed-hint"></span>
+                    </div>
                     <div class="fed-catalog-actionbar-row">
                         <strong id="fedCatalogSelectedCount" role="status">0 selected</strong>
                         <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="catalog-clear-selection" disabled>Clear selection</button>
@@ -687,6 +762,7 @@
                     <details id="fedCatalogReview" hidden>
                         <summary>Review selected titles</summary>
                         <ul id="fedCatalogReviewList"></ul>
+                        <button type="button" class="emby-button button-flat" data-fed-action="catalog-review-more" hidden>Show more selected titles</button>
                     </details>
                     <div id="fedCatalogStatus" role="status" class="fed-srvstatus" style="display:none;"></div>
                 </div>
@@ -729,6 +805,39 @@
                         <p class="fieldDescription">Copy a friend's title onto this server so it stays when the friend is offline. An exclamation mark means you already have a copy. Transfers resume automatically after a restart or if the source drops out.</p>
                     </div>
                 </div>
+                <details class="fed-details" id="fedBackupPanel">
+                    <summary>Automatic library backups</summary>
+                    <p class="fieldDescription">Keep private copies of movies and episodes outside your libraries. Playback comes first. Stopping backups keeps every copy.</p>
+                    <label class="fed-label" for="fedBackupPeer">Trusted friend</label>
+                    <select class="emby-select fed-select" id="fedBackupPeer"></select>
+                    <div id="fedBackupControls" hidden>
+                        <label class="fed-check-label"><input class="fed-check" id="fedBackupAllowBackup" type="checkbox" /> Let this friend back up my shared originals</label>
+                        <p class="fieldDescription">Enable downloads and bulk downloads in Friends first. The receiver must be online when you first save so this server can verify its backup identity. Your library and user restrictions still apply.</p>
+                        <label class="fed-check-label"><input class="fed-check" id="fedBackupPull" type="checkbox" /> Back up this friend’s titles here each night</label>
+                        <p class="fieldDescription">Choose synced libraries (including future titles) or individual titles. Only one known source per provider ID qualifies, counting this server and its synced catalog. The friend must grant access too.</p>
+                        <div id="fedBackupLibraries"></div>
+                        <div class="fed-chiprow">
+                            <button type="button" class="emby-button button-flat" id="fedBackupTitles">Pick titles</button>
+                            <button type="button" class="emby-button button-flat" id="fedBackupClear">Clear choices</button>
+                            <span id="fedBackupCount" class="fed-hint"></span>
+                        </div>
+                        <div class="fed-download-toolbar">
+                            <label class="fed-label">Start hour (UTC)<input class="emby-input" type="number" min="0" max="23" required id="fedBackupStartUtc" /></label>
+                            <label class="fed-label">Stop hour (UTC)<input class="emby-input" type="number" min="0" max="23" required id="fedBackupEndUtc" /></label>
+                            <label class="fed-label">Storage limit (GiB)<input class="emby-input" type="number" min="1" max="1000000" required id="fedBackupQuotaGiB" /></label>
+                            <label class="fed-label">Keep free (GiB)<input class="emby-input" type="number" min="1" max="1000000" required id="fedBackupReserveGiB" /></label>
+                            <label class="fed-label">Speed (KiB/s)<input class="emby-input" type="number" min="64" max="102400" required id="fedBackupKiBPerSecond" /></label>
+                        </div>
+                        <p class="fieldDescription">The storage limit counts all private copies and unfinished transfers. Speed applies in both directions. Saving binds this schedule to your administrator account.</p>
+                        <div class="fed-chiprow">
+                            <button type="button" class="emby-button button-flat" id="fedBackupPreview">Preview only</button>
+                            <button type="button" class="raised emby-button" id="fedBackupSave">Save backup settings</button>
+                        </div>
+                        <div id="fedBackupRows"></div>
+                        <button type="button" class="emby-button button-flat" id="fedBackupNext" hidden>Next page</button>
+                    </div>
+                    <div id="fedBackupStatus" class="fed-srvstatus" role="status"></div>
+                </details>
                 <div id="fedDownloadLiveStrip" class="fed-download-live" style="display:none;" role="status"></div>
                 <div class="fed-subtabs" role="tablist" aria-label="Downloads">
                     <button id="fedDownloadSelectTab" type="button" class="fed-subtab fed-subtab-active" data-fed-action="download-view" data-view="select" role="tab" aria-controls="fedDownloadSelectView" aria-selected="true">Pick titles</button>
@@ -856,7 +965,7 @@
                     </div>
                     <div class="fed-card" data-fed-save="config">
                         <label class="fed-check-label"><input type="checkbox" id="fedChkPreferQuality" class="emby-checkbox fed-check" /> Look for local copies I could remove</label>
-                        <p class="fed-storage-note">After removal, the title plays from your friend's server, so it needs that server to be online. Watch progress is not moved between copies yet.</p>
+                        <p class="fed-storage-note">After removal, playback depends on your friend being online. Watch progress stays on this server. Each viewer can resume only when a matching movie or episode is available to them. Different cuts and uncertain matches are skipped.</p>
                     </div>
                     <div id="fedQualityUpgradePanel"></div>
                     <button type="button" class="fed-storage-action" data-fed-action="quality-exclusions-toggle">Titles I chose to keep</button>
@@ -890,6 +999,22 @@
                             <p class="fieldDescription">A small label in the player's corner names the server (never its address). Viewers can turn it off in their own browser.</p>
                             <label class="fed-check-label"><input type="checkbox" id="fedChkFastStart" class="emby-checkbox fed-check" /> Start friends' titles faster</label>
                             <p class="fieldDescription">Reads less of a friend's file before the first frame. Picture and sound are identical. Leave on unless a particular title fails to play.</p>
+                            <div class="fed-subcard" data-fed-save="playback-cache">
+                                <h4 class="fed-subhead">Playback cache</h4>
+                                <label class="inputLabel" for="fedPlaybackCacheBudget">Temporary memory for all viewers</label>
+                                <select id="fedPlaybackCacheBudget" class="emby-select" aria-describedby="fedPlaybackCacheHelp" disabled>
+                                    <option value="0">Off (default)</option>
+                                    <option value="4">4 MiB</option>
+                                    <option value="8">8 MiB</option>
+                                    <option value="16">16 MiB</option>
+                                    <option value="32">32 MiB</option>
+                                    <option value="64">64 MiB</option>
+                                </select>
+                                <p class="fieldDescription" id="fedPlaybackCacheHelp">Choose a size to read ahead while this server relays a friend's original movie or episode. Recent bytes can be reused for 45 seconds if the friend confirms access and the file still matches. Requires compatible servers and an uncapped connection. Nothing is saved to disk.</p>
+                                <label class="fed-check-label"><input id="fedPlaybackCacheNextEpisode" type="checkbox" class="emby-checkbox fed-check" aria-describedby="fedPlaybackCacheNextHelp" disabled /> Prepare the next episode with participating friends</label>
+                                <p class="fieldDescription" id="fedPlaybackCacheNextHelp">Both servers must turn this on. Near the end of an episode, the same friend can check access for the next episode in that season. This shares the viewer ID and episode IDs, not watch history. No video is downloaded in advance.</p>
+                                <div id="fedPlaybackCacheStatus" role="status" class="fieldDescription"></div>
+                            </div>
                             <label class="fed-check-label"><input type="checkbox" id="fedChkSmartSourceSelection" class="emby-checkbox fed-check" /> Pick the best copy when a title is on several servers</label>
                             <p class="fieldDescription">Plays the copy that starts quickly and won't buffer on the measured connection, then the best picture it can carry.</p>
                             <details class="fed-more">
@@ -1246,8 +1371,6 @@
                     } catch (e) { /* use the current server */ }
                     if (window.__federationDisposePage) { window.__federationDisposePage(); }
                     var friendHealth = {};
-                    var healthRequest = null;
-                    var lastHealthCheck = 0;
                     var currentConfig = { RemoteServers: [], LibraryMappings: [] };
                     var currentPools = [];
                     var customMappings = [];
@@ -1593,6 +1716,215 @@
                         }
                     }
 
+                    /* Friend privacy: start */
+                    // Separate dirty fields: changing what we display must never turn sharing back on.
+                    var privacyPending = {};
+                    function privacyRemember(el, kind) {
+                        if (kind !== 'favorites' && kind !== 'viewers') { return; }
+                        if (!/^fedChk(Share(Viewers|Favorites|Popular)WithFriends|ShowFriends(Viewers|Favorites|Popular))$/.test(el.id)) { return; }
+                        if (!privacyPending[kind]) { privacyPending[kind] = {}; }
+                        privacyPending[kind][el.id.slice(6)] = el.checked;
+                    }
+                    function privacyDownloadChange(id, bulk, checked) {
+                        var key = 'download:' + id;
+                        var pending = privacyPending[key] || {};
+                        pending[bulk ? 'AllowBulkDownloads' : 'AllowDownloads'] = checked;
+                        if (!bulk && !checked) { pending.AllowBulkDownloads = false; }
+                        privacyPending[key] = pending;
+                    }
+                    function privacyChanges(kind) {
+                        var changes = privacyPending[kind] || {};
+                        delete privacyPending[kind];
+                        return changes;
+                    }
+                    function privacyIntroductions(el) {
+                        var checked = el.checked;
+                        el.disabled = true;
+                        fedFetch('/Plugins/Federation/Settings/Introductions', { method: 'POST', body: JSON.stringify(checked) })
+                            .then(readJson).then(function () { currentConfig.AllowFriendsOfFriends = checked; })
+                            .catch(function () { el.checked = !checked; showError('Could not save introductions. Reload to check the saved setting.'); })
+                            .then(function () { el.disabled = false; });
+                    }
+                    function privacyValue(obj, key) {
+                        return !obj ? undefined : obj[key] !== undefined ? obj[key] : obj[key.charAt(0).toUpperCase() + key.slice(1)];
+                    }
+                    function privacyNode(parent, tag, text, cls) {
+                        var node = document.createElement(tag);
+                        if (cls) { node.className = cls; }
+                        if (text !== undefined) { node.textContent = text; }
+                        parent.appendChild(node);
+                        return node;
+                    }
+                    function privacyButton(parent, label, action) {
+                        var button = privacyNode(parent, 'button', label, 'emby-button button-flat');
+                        button.type = 'button';
+                        button.addEventListener('click', action);
+                        return button;
+                    }
+                    function privacyCheck(parent, text, checked) {
+                        var label = privacyNode(parent, 'label', undefined, 'fed-check-label');
+                        var input = privacyNode(label, 'input', undefined, 'fed-check');
+                        input.type = 'checkbox';
+                        input.checked = checked === true;
+                        privacyNode(label, 'span', text);
+                        return input;
+                    }
+                    function privacySelect(parent, text, field, choices, current) {
+                        var label = privacyNode(parent, 'label', text, 'fed-label');
+                        var select = privacyNode(label, 'select', undefined, 'emby-select fed-input');
+                        select.setAttribute('data-privacy-field', field);
+                        choices.forEach(function (pair) { privacyNode(select, 'option', pair[1]).value = pair[0]; });
+                        select.value = current;
+                        return select;
+                    }
+                    function privacyId(id) { return String(id).replace(/-/g, '').toLowerCase(); }
+                    function privacyGuid(id) {
+                        // Jellyfin virtual folders often use compact IDs. ASP.NET's Guid binder expects dashed JSON.
+                        return privacyId(id).replace(/^([a-f0-9]{8})([a-f0-9]{4})([a-f0-9]{4})([a-f0-9]{4})([a-f0-9]{12})$/, '$1-$2-$3-$4-$5');
+                    }
+                    function privacyScope(parent, data, type, label) {
+                        var settings = privacyValue(data, 'settings');
+                        var selected = privacyValue(settings, type + 'Ids') || [];
+                        var mode = type + 'Visibility';
+                        var select = privacySelect(parent, label, mode, [['None', 'None'], ['Selected', 'Only selected'], ['All', 'All, including future additions']], privacyValue(settings, mode));
+                        var list = privacyNode(parent, 'div');
+                        var choices = privacyValue(data, type + 's') || [];
+                        if (!choices.length) { privacyNode(list, 'p', 'No choices available.', 'fed-hint'); }
+                        var equal = type === 'user' ? privacyId : String;
+                        var boxes = choices.map(function (option) {
+                            var id = privacyValue(option, 'id');
+                            var box = privacyCheck(list, privacyValue(option, 'name'), selected.some(function (x) { return equal(id) === equal(x); }));
+                            box.setAttribute('data-privacy-' + type, '');
+                            box.value = type === 'user' ? privacyGuid(id) : id;
+                            return box;
+                        });
+                        function toggle() { list.hidden = select.value !== 'Selected'; }
+                        select.addEventListener('change', toggle);
+                        toggle();
+                        return function (body) {
+                            body[mode] = select.value;
+                            body[type + 'Ids'] = boxes.filter(function (box) { return box.checked; }).map(function (box) { return box.value; });
+                        };
+                    }
+                    function privacyDeadline(parent, text, utc) {
+                        var label = privacyNode(parent, 'label', text, 'fed-label');
+                        var input = privacyNode(label, 'input', undefined, 'emby-input fed-input');
+                        input.type = 'datetime-local';
+                        input.step = '1';
+                        if (utc) {
+                            var date = new Date(utc);
+                            input.value = new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+                        }
+                        var initial = input.value;
+                        return function () {
+                            if (!input.reportValidity()) { throw new Error('date'); }
+                            // Preserve exact seconds, precision and DST offset on unrelated edits.
+                            if (input.value === initial) { return utc || null; }
+                            return input.value ? new Date(input.value).toISOString() : null;
+                        };
+                    }
+                    function privacyPreview(target, data) {
+                        var preview = privacyValue(data, 'preview');
+                        function get(key) { return privacyValue(preview, key); }
+                        target.replaceChildren();
+                        if (!get('active')) { privacyNode(target, 'p', 'Access has expired or this friend is switched off.'); return; }
+                        function row(title, key) { privacyNode(target, 'p', title + ': ' + ((get(key) || []).join(', ') || 'None')); }
+                        row('Libraries', 'libraries');
+                        row('Sample of visible local titles', 'titles');
+                        row('User list', 'users');
+                        row('Introductions', 'friends');
+                        if (get('lent')) { row('Friends lent over this link', 'lent'); }
+                        var allowed = [['downloads', 'Downloads'], ['bulk', 'Bulk copies'], ['favorites', 'Favorites'], ['popular', 'Popular']]
+                            .filter(function (pair) { return get(pair[0]); }).map(function (pair) { return pair[1]; });
+                        privacyNode(target, 'p', 'Allowed: ' + (allowed.join(', ') || 'None of downloads, bulk copies, favorites or popular'));
+                        privacyNode(target, 'p', 'Viewer reports: ' + (get('viewerReports') || 'Off') + '. Exclusions: ' + (get('exclusions') || 0) + '.');
+                        if (get('rule')) { privacyNode(target, 'p', 'Rule: ' + get('rule') + (get('rating') ? ' · rating up to ' + get('rating') : '')); }
+                    }
+                    function privacyMount(root) {
+                        var url = '/Plugins/Federation/Friends/' + encodeURIComponent(root.getAttribute('data-privacy-peer')) + '/Privacy';
+                        root.textContent = 'Loading sharing settings…';
+                        function reload() { return privacyMount(root); }
+                        return fedFetch(url).then(readJson).then(function (data) {
+                            if (!root.isConnected) { return; }
+                            var settings = privacyValue(data, 'settings');
+                            function get(key) { return privacyValue(settings, key); }
+                            if (!get('revision')) { throw new Error('invalid'); }
+                            root.replaceChildren();
+                            privacyNode(root, 'h4', 'Preview what they see', 'fed-subhead');
+                            privacyNode(root, 'p', 'Saved permissions now, including server-wide limits. Sample titles are not a complete catalog.', 'fed-hint');
+                            var rules = privacyValue(data, 'rules') || [];
+                            var picker = privacySelect(root, 'Preview as', 'preview', [['', 'Friend default']].concat(rules.map(function (r) {
+                                return [privacyValue(r, 'id'), privacyValue(r, 'name')];
+                            })), '');
+                            var preview = privacyNode(root, 'div', undefined, 'fed-subcard');
+                            preview.setAttribute('aria-live', 'polite');
+                            privacyPreview(preview, data);
+                            function refresh() {
+                                picker.disabled = true;
+                                preview.textContent = 'Checking access…';
+                                return fedFetch(url + '?previewRule=' + encodeURIComponent(picker.value)).then(readJson)
+                                    .then(function (response) { privacyPreview(preview, response); })
+                                    .catch(function () { preview.textContent = 'Preview unavailable. Reload to check permissions.'; })
+                                    .then(function () { picker.disabled = false; });
+                            }
+                            picker.addEventListener('change', refresh);
+                            privacyButton(root, 'Refresh preview', refresh);
+                            var fields = privacyNode(root, 'fieldset');
+                            privacyNode(fields, 'legend', 'Privacy for this friend');
+                            var users = privacyScope(fields, data, 'user', 'Local users they can list');
+                            var friends = privacyScope(fields, data, 'friend', 'Other friends they can see');
+                            privacyNode(fields, 'p', 'Introductions require Settings → Friends. On an owner link this list also limits which friendships are lent, including their connection keys.', 'fed-hint');
+                            var reports = privacySelect(fields, 'When someone plays their titles', 'viewerReports', [['Off', 'No reports'], ['Anonymous', 'Anonymous'], ['Named', 'Name visible users only']], get('viewerReports'));
+                            privacyNode(fields, 'p', 'Only listed users contribute to favorites and popular counts. Unlisted viewers are anonymous. With Share everything, an expired library timer also hides names in activity and request headers. Older servers may skip anonymous reports. Playback still sends a user ID for access checks. Server-wide switches always win.', 'fed-hint');
+                            var favorites = privacyCheck(fields, 'Share favorite titles and counts', get('shareFavorites'));
+                            var popular = privacyCheck(fields, 'Share popular titles and counts', get('sharePopular'));
+                            privacyNode(fields, 'h4', 'Temporary access', 'fed-subhead');
+                            privacyNode(fields, 'p', 'Local time. Blank means no deadline. The earliest applicable date wins, even with Share everything. Dates never add a library.', 'fed-hint');
+                            var end = privacyDeadline(fields, 'All access ends', get('expiresUtc'));
+                            var timers = (privacyValue(data, 'libraries') || []).map(function (lib) {
+                                var id = privacyValue(lib, 'id');
+                                var timer = (get('libraryExpirations') || []).find(function (e) { return privacyId(privacyValue(e, 'libraryId')) === privacyId(id); });
+                                return { id: id, read: privacyDeadline(fields, privacyValue(lib, 'name'), privacyValue(timer, 'expiresUtc')) };
+                            });
+                            var message = privacyNode(root, 'p', 'Changes here take effect only after saving.', 'fed-hint');
+                            message.setAttribute('role', 'status');
+                            var save = privacyButton(root, 'Save privacy', function () {
+                                var body = { revision: get('revision'), viewerReports: reports.value, shareFavorites: favorites.checked, sharePopular: popular.checked, libraryExpirations: [] };
+                                users(body); friends(body);
+                                try {
+                                    body.expiresUtc = end();
+                                    timers.forEach(function (timer) {
+                                        var utc = timer.read();
+                                        if (utc) { body.libraryExpirations.push({ libraryId: privacyGuid(timer.id), expiresUtc: utc }); }
+                                    });
+                                } catch (e) { message.textContent = 'Enter a valid date and time or clear the field.'; return; }
+                                fields.disabled = save.disabled = reset.disabled = true;
+                                message.textContent = 'Saving…';
+                                fedFetch(url, { method: 'POST', body: JSON.stringify(body) }).then(function (response) {
+                                    if (response.status === 409) {
+                                        message.textContent = 'Sharing changed elsewhere. Reload before editing again.';
+                                        reset.disabled = false;
+                                        return;
+                                    }
+                                    return readJson(response).then(reload).then(function () {
+                                        var status = root.querySelector('[role="status"]');
+                                        if (status) { status.textContent = 'Privacy saved. Preview updated.'; }
+                                    });
+                                }).catch(function () {
+                                    fields.disabled = save.disabled = reset.disabled = false;
+                                    message.textContent = 'Could not confirm the save. Reload to check the saved settings.';
+                                });
+                            });
+                            save.setAttribute('data-privacy-save', '');
+                            save.className = 'raised emby-button';
+                            var reset = privacyButton(root, 'Reload saved settings', reload);
+                        }).catch(function () {
+                            root.textContent = 'Privacy unavailable. Check administrator access and the friendship. ';
+                            privacyButton(root, 'Retry', reload);
+                        });
+                    }
+                    /* Friend privacy: end */
+
                     /* ---------------- Per-friend sharing ---------------- */
 
                     function loadLocalLibraries() {
@@ -1619,6 +1951,7 @@
 
                     function renderSharingBlock(server) {
                         var pending = pendingSharing[server.Id] || {
+                            SharingRevision: privacyValue(server, 'sharingRevision'),
                             ShareAll: server.ShareAllLibraries !== false,
                             FolderIds: (server.SharedLibraryFolderIds || []).slice(),
                             // Loaded from saved config only as raw ids, so an
@@ -1749,24 +2082,36 @@
                     }
 
                     function saveSharing(serverId) {
-                        var pending = pendingSharing[serverId] || { ShareAll: true, FolderIds: [], ExcludedItems: [] };
+                        var pending = pendingSharing[serverId];
+                        if (!pending || !pending.SharingRevision) {
+                            setSharingStatus(serverId, 'Reload before editing sharing.', 'err');
+                            return;
+                        }
                         setSharingStatus(serverId, 'Saving…', 'info');
                         fedFetch('/Plugins/Federation/Friends/' + encodeURIComponent(serverId) + '/Sharing', {
                             method: 'POST',
                             body: JSON.stringify({
+                                SharingRevision: pending.SharingRevision,
                                 ShareAll: pending.ShareAll,
                                 FolderIds: pending.FolderIds,
                                 ExcludedItemIds: pending.ExcludedItems.map(function (it) { return it.id; })
                             })
                         })
-                        .then(function (r) { return readJson(r); })
+                        .then(function (r) {
+                            if (r.status === 409) {
+                                pending.SharingRevision = null;
+                                return { success: false, message: 'Sharing changed elsewhere. Reload before editing again.' };
+                            }
+                            return readJson(r);
+                        })
                         .then(function (res) {
+                            if (res.success) { pending.SharingRevision = privacyValue(res, 'sharingRevision'); }
                             setSharingStatus(serverId, res.message, res.success ? 'ok' : 'err');
                             if (res.success) {
                                 return loadConfiguration(true);
                             }
                         })
-                        .catch(function (e) { setSharingStatus(serverId, 'Failed: ' + e.message, 'err'); });
+                        .catch(function () { setSharingStatus(serverId, 'Could not confirm sharing. Reload to check your changes.', 'err'); });
                     }
 
                     function showRemoteTranscodeStatus(id, msg, kind) {
@@ -2129,6 +2474,32 @@
                         .catch(function (e) { showRemoteTranscodeStatus('#fedWatchPartyStatus', 'Could not save: ' + e.message, 'err'); });
                     }
 
+                    /* Playback cache settings */
+                    function playbackCacheSettings(save) {
+                        var select = pageEl && pageEl.querySelector('#fedPlaybackCacheBudget');
+                        if (!select || select.dataset.busy || (!save && autosaveTimers['playback-cache'])) { return; }
+                        var status = pageEl.querySelector('#fedPlaybackCacheStatus');
+                        var next = pageEl.querySelector('#fedPlaybackCacheNextEpisode');
+                        var options = save ? { method: 'POST', body: JSON.stringify({ BudgetMiB: Number(select.value), NextEpisode: select.value !== '0' && next.checked }) } : {};
+                        next.disabled = true;
+                        select.dataset.busy = 'true';
+                        select.disabled = true;
+                        status.textContent = save ? 'Saving…' : '';
+                        return fedFetch('/Plugins/Federation/Settings/PlaybackCache', options).then(readJson)
+                        .then(function (settings) {
+                            var amount = settings.BudgetMiB != null ? settings.BudgetMiB : settings.budgetMiB;
+                            if ([0, 4, 8, 16, 32, 64].indexOf(amount) < 0) { throw new Error(); }
+                            select.value = String(amount);
+                            next.checked = amount > 0 && (settings.NextEpisode != null ? settings.NextEpisode : settings.nextEpisode) === true;
+                            next.disabled = amount === 0;
+                            select.disabled = false;
+                            status.textContent = save ? 'Saved.' : '';
+                        }).catch(function () {
+                            status.textContent = save ? 'Could not confirm the change. Reload Settings to check.' : 'Playback cache settings unavailable.';
+                        }).then(function () { delete select.dataset.busy; });
+                    }
+                    /* End playback cache settings */
+
                     function loadViewerSettings() {
                         fedFetch('/Plugins/Federation/Settings/Viewers')
                         .then(function (r) { return readJson(r); })
@@ -2144,10 +2515,7 @@
                         showRemoteTranscodeStatus('#fedViewersStatus', 'Saving…', 'info');
                         fedFetch('/Plugins/Federation/Settings/Viewers', {
                             method: 'POST',
-                            body: JSON.stringify({
-                                ShowFriendsViewers: q('#fedChkShowFriendsViewers').checked,
-                                ShareViewersWithFriends: q('#fedChkShareViewersWithFriends').checked
-                            })
+                            body: JSON.stringify(privacyChanges('viewers'))
                         })
                         .then(function (r) { return readJson(r); })
                         .then(function (res) {
@@ -2307,12 +2675,7 @@
                         showRemoteTranscodeStatus('#fedFavoritesStatus', 'Saving…', 'info');
                         fedFetch('/Plugins/Federation/Settings/Favorites', {
                             method: 'POST',
-                            body: JSON.stringify({
-                                ShowFriendsFavorites: q('#fedChkShowFriendsFavorites').checked,
-                                ShareFavoritesWithFriends: q('#fedChkShareFavoritesWithFriends').checked,
-                                ShowFriendsPopular: q('#fedChkShowFriendsPopular').checked,
-                                SharePopularWithFriends: q('#fedChkSharePopularWithFriends').checked
-                            })
+                            body: JSON.stringify(privacyChanges('favorites'))
                         })
                         .then(function (r) { return readJson(r); })
                         .then(function (res) {
@@ -2339,8 +2702,7 @@
                     }
 
                     function saveDownloadAccess(serverId) {
-                        var allow = q('.fedAllowDownloads[data-id="' + cssEscape(serverId) + '"]');
-                        var bulk = q('.fedAllowBulkDownloads[data-id="' + cssEscape(serverId) + '"]');
+
                         var status = q('#fedDownloadAccessStatus-' + serverId);
                         function show(msg, kind) {
                             if (!status) { return; }
@@ -2351,10 +2713,7 @@
                         show('Saving…', 'info');
                         fedFetch('/Plugins/Federation/Friends/' + encodeURIComponent(serverId) + '/DownloadAccess', {
                             method: 'POST',
-                            body: JSON.stringify({
-                                AllowDownloads: !!(allow && allow.checked),
-                                AllowBulkDownloads: !!(bulk && bulk.checked && allow && allow.checked)
-                            })
+                            body: JSON.stringify(privacyChanges('download:' + serverId))
                         })
                         .then(function (r) { return readJson(r); })
                         .then(function (res) {
@@ -2967,6 +3326,7 @@
                             } else if (isOpen) {
                                 var sections = server.Kind === 3 ? [] : [['sharing', 'What they see']];
                                 if (!server.Kind) {
+                                    sections.push(['privacy', 'Privacy']);
                                     sections.push(['permissions', 'What they can do']);
                                     // Per-user rules are pushed to the friend's own plugin;
                                     // Plex has no equivalent user list.
@@ -2989,6 +3349,8 @@
                                 if (section === 'sharing') {
                                     html += '<p class="fed-hint fed-friend-summary">' + escapeHtml(friendSharingSummary(server)) + '</p>';
                                     html += renderSharingBlock(server);
+                                } else if (section === 'privacy') {
+                                    html += '<div class="fed-friend-section" data-privacy-peer="' + escapeHtml(server.Id) + '"></div>';
                                 } else if (section === 'permissions') {
                                     html += renderFriendPermissions(server);
                                 } else if (section === 'users') {
@@ -3035,6 +3397,7 @@
                         c.innerHTML = html;
                         renderFriendHealth();
                         applyDirectLinkStatus();
+                        c.querySelectorAll('[data-privacy-peer]').forEach(privacyMount);
                         renderLinkStatus();
                         renderExternalProviderWarnings();
                         loadLocalLibraries();
@@ -3137,6 +3500,10 @@
                                     html += '<div class="fed-inline"><input is="emby-input" class="emby-input fed-link-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="Code shown on ' + escapeHtml(name) + '" aria-label="Code shown on ' + escapeHtml(name) + '" />';
                                     html += '<button is="emby-button" type="button" class="raised emby-button" data-fed-action="link-code" data-id="' + escapeHtml(id) + '">Link</button></div>';
                                 }
+                                if (st.theyAcceptedMyEntry && st.iAcceptedTheirEntry) {
+                                    html += '<p class="fed-hint">Both codes were entered. Access stays off here until confirmation succeeds.</p>';
+                                    html += '<button is="emby-button" type="button" class="raised emby-button" data-fed-action="link-retry" data-id="' + escapeHtml(id) + '">Retry confirmation</button>';
+                                }
                                 html += msg + '<button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="link-cancel" data-id="' + escapeHtml(id) + '">Cancel</button>';
                             } else {
                                 html += '<p class="fieldDescription">For a second server of your own. Once linked, each server uses the other\'s friends as its own, with nothing for those friends to accept: to them, both servers are the same server. Settings are not shared. Click Link here and on ' + escapeHtml(name) + ', then type each server\'s code on the other.</p>';
@@ -3155,6 +3522,9 @@
                         var options = { method: 'POST' };
                         if (kind === 'start') {
                             path += '/Start';
+                        } else if (kind === 'retry') {
+                            path += '/Code';
+                            options.body = JSON.stringify({ Code: '' });
                         } else if (kind === 'code') {
                             var input = block ? block.querySelector('.fed-link-input') : null;
                             path += '/Code';
@@ -3229,7 +3599,7 @@
 
                     function probeExternalProviders() {
                         (currentConfig.RemoteServers || []).forEach(function (server, i) {
-                            if (server.Kind === 0 || server.Kind === 2 || externalProviderState[server.Id]) { return; }
+                            if (server.Kind !== 1 || server.Enabled === false || externalProviderState[server.Id]) { return; }
                             externalProviderState[server.Id] = 'checking';
                             fedFetch('/Plugins/Federation/TestServer', {
                                 method: 'POST',
@@ -3246,6 +3616,180 @@
                             });
                         });
                     }
+
+                    /* Federation health dashboard. Local snapshot only; never render names, errors or addresses. */
+                    var fedHealth = (function () {
+                        var owner, box, summary, local, rows, refresh, pending;
+                        var fixes = {
+                            AccessDenied: 'Access denied. Confirm sharing with the other admin. If a server was reinstalled, review Reconnect under Manage → Connection.',
+                            MissingEndpoint: 'Plugin endpoint not found. Verify the plugin is enabled and check the server base path.',
+                            RateLimited: 'Too many requests. Wait before trying again and check the reverse proxy limits.',
+                            Timeout: 'Check timed out. Verify the friend is awake and check the network or tunnel.',
+                            Redirect: 'Address changed. Confirm the destination with the other admin before updating Connection.',
+                            Network: 'Connection failed. Check name resolution, the certificate and the route between servers.',
+                            ServerError: 'Server error. Ask the other admin to check Jellyfin and the reverse proxy.',
+                            ProbeFailed: 'Check failed. Verify that both servers are running compatible plugin versions.',
+                            RelayStall: 'Relay stalled. Check for competing transfers or try a lower playback bitrate.'
+                        };
+                        function field(o, name) {
+                            if (!o) { return; }
+                            return o[name] !== undefined ? o[name] : o[name[0].toUpperCase() + name.slice(1)];
+                        }
+                        function version(v) { return typeof v === 'string' && /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(v) ? v : 'Unknown'; }
+                        function count(n) { return Number.isSafeInteger(n) && n >= 0; }
+                        function measure(n, unit) {
+                            return Number.isFinite(n) && n >= 0 ? (n > 0 && n < .1 ? '<0.1' : Number(n.toFixed(1))) + ' ' + unit : 'Unknown';
+                        }
+                        function time(v) { return typeof v === 'string' ? Date.parse(v) : NaN; }
+                        function age(v, now) {
+                            var minutes = Math.floor((now - time(v)) / 60000);
+                            if (!Number.isFinite(minutes) || minutes < 0) { return 'Unknown'; }
+                            return minutes < 1 ? 'just now' : minutes < 60 ? minutes + ' min ago' : minutes < 1440 ? Math.floor(minutes / 60) + ' h ago' : Math.floor(minutes / 1440) + ' d ago';
+                        }
+                        function add(parent, tag, text) {
+                            var el = document.createElement(tag);
+                            if (text) { el.textContent = text; }
+                            parent.appendChild(el);
+                            return el;
+                        }
+                        function metric(dl, label, value) {
+                            var pair = add(dl, 'div');
+                            add(pair, 'dt', label);
+                            add(pair, 'dd', value);
+                        }
+                        function key(id) {
+                            return typeof id === 'string' && /^[\da-f]{8}-?[\da-f]{4}-?[\da-f]{4}-?[\da-f]{4}-?[\da-f]{12}$/i.test(id) ? id.replace(/-/g, '').toLowerCase() : '';
+                        }
+                        function locate(id) {
+                            // Focus the existing Manage button. Don't reopen a panel, lose edits or run a test.
+                            var badge = Array.from(activePage.querySelectorAll('#fedFriendList [data-server-health]')).find(function (el) {
+                                return key(el.getAttribute('data-server-health')) === id;
+                            });
+                            var button = badge && badge.closest('.fed-server').querySelector('[data-fed-action="manage-friend"]');
+                            if (button) { button.focus(); if (button.scrollIntoView) { button.scrollIntoView({ block: 'center' }); } }
+                            else { summary.textContent = 'Friend list changed. Reload this page.'; }
+                        }
+                        function render(data) {
+                            var friends = field(data, 'friends'), now = time(field(data, 'capturedUtc'));
+                            if (!Array.isArray(friends) || !Number.isFinite(now)) { throw new Error(); }
+                            var totals = { Online: 0, Offline: 0, Confirming: 0, Stale: 0, Unknown: 0, Disabled: 0 };
+                            var streams = 0, measured = 0;
+                            local.textContent = 'This server: Federation ' + version(field(data, 'pluginVersion'));
+                            friends.forEach(function (row, index) {
+                                var state = field(row, 'reachability'), stale = field(row, 'stale') === true;
+                                if (state !== 'Online' && state !== 'Offline' && state !== 'Disabled') { state = 'Unknown'; }
+                                if (state !== 'Offline' && state !== 'Disabled') {
+                                    if (stale) { state = 'Stale'; }
+                                    else if (field(row, 'confirming') === true) { state = 'Confirming'; }
+                                }
+                                totals[state]++;
+                                var section = add(rows, 'section'), line = add(section, 'div'), name = 'Friend ' + (index + 1);
+                                line.className = 'fed-health-line';
+                                add(line, 'h4', name + ': ' + state + (stale && state === 'Offline' ? ' (stale check)' : ''));
+                                var id = key(field(row, 'serverId'));
+                                if (id) {
+                                    var find = add(line, 'button', 'Find in Friends');
+                                    find.type = 'button';
+                                    find.className = 'emby-button button-flat fed-health-find';
+                                    find.setAttribute('aria-label', 'Find ' + name + ' in Friends');
+                                    find.onclick = function () { if (current()) { locate(id); } };
+                                }
+                                if (state === 'Disabled') { add(section, 'p', 'Switched off under Manage → Connection. No checks expected.'); return; }
+                                var dl = add(section, 'dl'), speed = field(row, 'throughput'), traffic = field(row, 'traffic');
+                                var active = field(traffic, 'activeStreams'), gateway = field(traffic, 'gatewayStreams');
+                                if (count(active)) { streams += active; measured++; }
+                                metric(dl, 'Last check', age(field(row, 'checkedUtc'), now));
+                                metric(dl, 'Last seen', age(field(row, 'lastSeenUtc'), now));
+                                metric(dl, 'Last reported plugin', version(field(row, 'pluginVersion')));
+                                metric(dl, 'Last successful latency', measure(field(row, 'latencyMs'), 'ms'));
+                                metric(dl, field(speed, 'source') === 'Relay' ? 'Relay throughput' : 'Link throughput', !speed ? 'Unknown' :
+                                    measure(field(speed, 'mbps'), 'Mbps') + ' (' + age(field(speed, 'atUtc'), now) + (field(speed, 'stale') ? ', stale' : '') + ')');
+                                metric(dl, 'Active streams served', count(active) && count(gateway) && active >= gateway ? (active - gateway) + ' original, ' + gateway + ' gateway' : 'Unknown');
+                                metric(dl, 'Upload (10 s average)', measure(field(traffic, 'uploadMbps'), 'Mbps'));
+                                metric(dl, 'Reserved for playback here', measure(field(row, 'reservedMbps'), 'Mbps'));
+                                if (state === 'Offline') { add(section, 'p', 'Titles stay hidden until the friend returns. Cached titles are not deleted.'); }
+                                if (state === 'Confirming') { add(section, 'p', 'One check failed. Waiting for confirmation before marking this friend offline.'); }
+                                if (stale || state === 'Unknown') { add(section, 'p', 'No recent check. Wait for the next background check, then refresh.'); }
+                                var failures = field(row, 'failures');
+                                if (Array.isArray(failures)) {
+                                    failures.slice(0, 5).forEach(function (failure) {
+                                        var category = field(failure, 'category');
+                                        if (typeof category === 'string' && Object.prototype.hasOwnProperty.call(fixes, category)) {
+                                            add(section, 'p', age(field(failure, 'atUtc'), now) + ': ' + fixes[category]).className = 'fed-health-issue';
+                                        }
+                                    });
+                                }
+                            });
+                            if (!friends.length) { summary.textContent = 'No direct Jellyfin friends'; return; }
+                            var parts = Object.keys(totals).filter(function (k) { return totals[k]; }).map(function (k) { return totals[k] + ' ' + k.toLowerCase(); });
+                            if (measured) { parts.push(streams + ' active stream' + (streams === 1 ? '' : 's') + (measured + totals.Disabled < friends.length ? ' (partial)' : '')); }
+                            summary.textContent = parts.join(', ') + ' as of ' + new Date(now).toLocaleTimeString();
+                            add(rows, 'p', 'Streams include up to 2 minutes of idle time. Upload includes downloads. Reserved bandwidth is not usage. Issues show the last 24 hours.');
+                        }
+                        function stop() {
+                            if (pending) { pending.abort(); pending = null; }
+                            if (box) {
+                                rows.textContent = local.textContent = summary.textContent = '';
+                                refresh.onclick = null;
+                                box.open = false;
+                            }
+                            owner = box = rows = summary = refresh = local = null;
+                        }
+                        function session() {
+                            try {
+                                var api = window.ApiClient;
+                                if (!api || !api.accessToken || !api.getCurrentUserId) { return null; }
+                                if (api.serverAddress && api.serverAddress().replace(/\/+$/, '') !== apiBase) { return null; }
+                                var token = api.accessToken(), user = api.getCurrentUserId();
+                                return token && user ? { page: activePage, token: token, user: user } : null;
+                            } catch (e) { return null; }
+                        }
+                        function current() {
+                            if (!owner) { return false; }
+                            var active = session();
+                            if (active && owner.page === active.page && owner.token === active.token && owner.user === active.user && owner.page.isConnected) { return true; }
+                            refresh.hidden = true;
+                            stop();
+                            return false;
+                        }
+                        function load(replace) {
+                            if (!box || !current()) { return; }
+                            if (pending && replace !== true) { return; }
+                            if (pending) { pending.abort(); }
+                            var request = pending = new AbortController();
+                            rows.textContent = local.textContent = '';
+                            summary.textContent = 'Reading snapshot…';
+                            refresh.setAttribute('aria-disabled', 'true');
+                            var timeout = setTimeout(function () { request.abort(); }, 10000);
+                            fedFetch('/Plugins/Federation/Health', { cache: 'no-store', signal: request.signal }).then(readJson).then(function (data) {
+                                if (pending === request && current()) { render(data); }
+                            }).catch(function () {
+                                if (pending !== request || !current()) { return; }
+                                rows.textContent = local.textContent = '';
+                                summary.textContent = 'Snapshot unavailable. Check administrator access and refresh.';
+                            }).finally(function () {
+                                clearTimeout(timeout);
+                                if (pending === request) { pending = null; refresh.removeAttribute('aria-disabled'); }
+                            });
+                        }
+                        function start() {
+                            stop();
+                            box = activePage.querySelector('#fedHealth');
+                            if (!box) { return; }
+                            owner = session();
+                            summary = box.querySelector('#fedHealthSummary');
+                            local = box.querySelector('#fedHealthLocal');
+                            rows = box.querySelector('#fedHealthRows');
+                            refresh = box.querySelector('#fedHealthRefresh');
+                            refresh.removeAttribute('aria-disabled');
+                            refresh.hidden = !owner;
+                            if (!owner) { summary.textContent = 'Sign in as an administrator to see diagnostics.'; return; }
+                            refresh.onclick = function () { load(); };
+                            load();
+                        }
+                        return { start: start, stop: stop, reload: function () { load(true); }, current: current };
+                    })();
+                    /* End Federation health dashboard. */
 
                     function renderFriendHealth() {
                         qa('[data-server-health]').forEach(function (el) {
@@ -3278,16 +3822,19 @@
                     }
 
                     // Background availability snapshots (the silent pinger's view),
-                    // keyed by server id. Refreshed alongside the one-off health
-                    // check below; a manual Rescan posts first so its result is
-                    // immediate rather than up to 2 minutes stale.
+                    // keyed by server id. Never fan out to peers to render badges.
+                    // A manual Rescan still posts first for an immediate round.
                     var availabilityState = {};
                     function loadAvailability() {
                         return fedFetch('/Plugins/Federation/Availability')
                         .then(function (r) { return readJson(r); })
                         .then(function (rows) {
                             (rows || []).forEach(function (row) {
-                                if (row && row.serverId) { availabilityState[row.serverId] = row.reachability; }
+                                var id = row && (row.serverId || row.ServerId);
+                                if (!id) { return; }
+                                var reach = row.reachability || row.Reachability;
+                                availabilityState[id] = reach;
+                                friendHealth[id] = { status: reach === 'Online' ? 'online' : 'unknown', checkedAtUtc: row.lastCheckedUtc || row.LastCheckedUtc };
                             });
                             renderFriendHealth();
                             loadBrowseServers();
@@ -3299,28 +3846,9 @@
                         if (statusEl) { statusEl.textContent = 'Checking every server…'; }
                         return fedFetch('/Plugins/Federation/Availability/Rescan', { method: 'POST' })
                         .then(function (r) { return readJson(r); })
-                        .then(function () { return loadAvailability(); })
+                        .then(function () { fedHealth.reload(); return loadAvailability(); })
                         .then(function () { if (statusEl) { statusEl.textContent = 'Availability rechecked — offline servers’ titles are hidden until they return. Nothing was deleted.'; } })
                         .catch(function (e) { if (statusEl) { statusEl.textContent = 'Recheck failed: ' + (e && e.message ? e.message : 'unknown error'); } });
-                    }
-
-                    function loadFriendHealth(force) {
-                        if (healthRequest) { return healthRequest; }
-                        if (!force && Date.now() - lastHealthCheck < 60000) { return Promise.resolve(); }
-                        if (!currentConfig.RemoteServers.length) { return Promise.resolve(); }
-                        lastHealthCheck = Date.now();
-                        healthRequest = fedFetch('/Plugins/Federation/TestAllServers', { method: 'POST' })
-                        .then(function (r) { return readJson(r); })
-                        .then(function (res) {
-                            (res.results || []).forEach(function (r) {
-                                friendHealth[r.serverId] = { status: r.status || (r.online ? 'online' : 'unreachable'), checkedAtUtc: r.checkedAtUtc || new Date().toISOString() };
-                            });
-                        })
-                        .catch(function () {
-                            currentConfig.RemoteServers.forEach(function (s) { friendHealth[s.Id] = { status: 'unknown' }; });
-                        })
-                        .then(function () { healthRequest = null; renderFriendHealth(); loadAvailability(); });
-                        return healthRequest;
                     }
 
                     function collectServer(i) {
@@ -3402,19 +3930,19 @@
                         if (!server) { return; }
                         var body = JSON.parse(JSON.stringify(server));
                         body.Enabled = server.Enabled === false;
-                        fedFetch('/Plugins/Federation/Servers/' + encodeURIComponent(server.Id), { method: 'PUT', body: JSON.stringify(body) })
+                        fedFetch('/Plugins/Federation/Servers/' + encodeURIComponent(server.Id) + '?setEnabled=' + body.Enabled, { method: 'PUT', body: JSON.stringify(body) })
                         .then(function (r) { return readJson(r); })
                         .then(function () { server.Enabled = body.Enabled; renderFriends(); })
                         .catch(function () { showError('Could not switch ' + (server.Name || 'this friend') + (body.Enabled ? ' on.' : ' off.')); });
                     }
 
-                    function saveServerDetails(i, silent) {
+                    function saveServerDetails(i, silent, setEnabled) {
                         var server = collectServer(i);
                         if (!server.Url && currentConfig.RemoteServers[i].Kind !== 3) {
                             return Promise.resolve();
                         }
 
-                        return fedFetch('/Plugins/Federation/Servers/' + encodeURIComponent(server.Id), {
+                        return fedFetch('/Plugins/Federation/Servers/' + encodeURIComponent(server.Id) + (setEnabled ? '?setEnabled=' + server.Enabled : ''), {
                             method: 'PUT',
                             body: JSON.stringify(server)
                         })
@@ -3423,6 +3951,7 @@
                         })
                         .then(function () {
                             var s = currentConfig.RemoteServers[i];
+                            if (s.Enabled !== server.Enabled || s.Url !== server.Url) { fedHealth.reload(); }
                             s.Name = server.Name;
                             s.Url = server.Url;
                             s.UserId = server.UserId;
@@ -3450,7 +3979,6 @@
                     function testServer(i) {
                         setServerDot(i, 'unknown');
                         setServerStatus(i, 'Checking connection…', 'info');
-                        loadFriendHealth(true);
                         var server = collectServer(i);
                         fedFetch('/Plugins/Federation/TestServer', {
                             method: 'POST',
@@ -5541,7 +6069,7 @@
                             return;
                         }
 
-                        if (!window.confirm('Final confirmation: delete these exact local media files from this server? Future playback will depend on the federated server.')) {
+                        if (!window.confirm('Final confirmation: delete these exact local media files from this server? Future playback depends on the federated server. Watch progress can be restored only for matching editions each viewer can access.')) {
                             return;
                         }
 
@@ -5755,8 +6283,11 @@
                         if (!localLibrariesCache || localLibrariesCache.length === 0) {
                             html += '<p class="fed-muted">No libraries found on your server to share.</p>';
                         } else {
+                            var revision = escapeHtml(privacyValue(server, 'sharingRevision') || '');
+                            var granted = (privacyValue(server, 'sharedLibraryFolderIds') || []).map(privacyId);
                             localLibrariesCache.forEach(function (lib) {
-                                html += '<label class="fed-onboard-row"><input type="checkbox" class="fed-check fedOnbShare" data-lib="' + escapeHtml(lib.id) + '" checked /> ' + escapeHtml(lib.name) + '</label>';
+                                var shared = privacyValue(server, 'shareAllLibraries') === true || granted.indexOf(privacyId(lib.id)) !== -1;
+                                html += '<label class="fed-onboard-row"><input type="checkbox" class="fed-check fedOnbShare" data-lib="' + escapeHtml(lib.id) + '" data-privacy-revision="' + revision + '"' + (shared ? ' checked' : '') + ' /> ' + escapeHtml(lib.name) + '</label>';
                             });
                             html += '<p class="fed-muted">Unchecked libraries are invisible to them.</p>';
                         }
@@ -5791,7 +6322,7 @@
                         var saveSharingFirst = Promise.resolve();
                         if (shareBoxes.length > 0) {
                             var folderIds = [];
-                            var all = true;
+                            var all = server.ShareAllLibraries === true;
                             Array.prototype.forEach.call(shareBoxes, function (box) {
                                 if (box.checked) {
                                     folderIds.push(box.getAttribute('data-lib'));
@@ -5802,6 +6333,7 @@
                             saveSharingFirst = fedFetch('/Plugins/Federation/Friends/' + encodeURIComponent(server.Id) + '/Sharing', {
                                 method: 'POST',
                                 body: JSON.stringify({
+                                    SharingRevision: shareBoxes[0].getAttribute('data-privacy-revision'),
                                     ShareAll: all,
                                     FolderIds: all ? [] : folderIds,
                                     ExcludedItemIds: server.ExcludedItemIds || []
@@ -6206,6 +6738,7 @@
                     var catalogSelections = { outgoing: Object.create(null), incoming: Object.create(null) };
                     var catalogSelected = catalogSelections.incoming;
                     var catalogBusy = false;
+                    var catalogReviewLimit = 100;
                     var catalogLoading = false;
                     var catalogSentinelObserver = null;
                     var catalogRequestEpoch = 0;
@@ -6256,6 +6789,7 @@
                     }
 
                     function renderCatalogGrid() {
+                        updateCatalogActionBar();
                         var grid = q('#fedCatalogGrid');
                         if (!grid) {
                             return;
@@ -6281,6 +6815,77 @@
                         grid.innerHTML = html;
                     }
 
+                    function catalogUrl(options) {
+                        return '/Plugins/Federation/BrowseLocalItems?' + options
+                            + (catalogScope === 'incoming' ? '&incoming=true' : '')
+                            + '&type=' + encodeURIComponent(catalogType)
+                            + (catalogQuery ? '&query=' + encodeURIComponent(catalogQuery) : '');
+                    }
+
+                    function updateCatalogBulkControls() {
+                        var loaded = q('[data-fed-action="catalog-select-loaded"]');
+                        var all = q('[data-fed-action="catalog-select-all"]');
+                        var shown = catalogItems.length;
+                        var stale = q('#fedCatalogSearch').value !== catalogQuery;
+                        var noun = catalogType === 'Series' ? (catalogTotal === 1 ? 'show' : 'shows') : (catalogTotal === 1 ? 'movie' : 'movies');
+                        var visiblePicks = catalogItems.reduce(function (count, item) { return count + (catalogSelected[item.id] ? 1 : 0); }, 0);
+                        var elsewhere = catalogSelectedIds().length - visiblePicks;
+                        var picked = shown > 0 && shown === visiblePicks;
+                        loaded.disabled = catalogBusy || !shown || stale;
+                        loaded.textContent = picked ? 'Deselect loaded' : 'Select loaded';
+                        loaded.hidden = shown === catalogTotal && !picked;
+                        all.disabled = catalogBusy || !catalogLoaded || !shown || stale || (picked && shown === catalogTotal);
+                        all.textContent = catalogTotal ? 'Select all ' + catalogTotal + ' ' + noun : 'Select all results';
+                        q('#fedCatalogRange').textContent = stale ? 'Search to update results' :
+                            (catalogLoaded ? shown + ' of ' + catalogTotal + ' loaded' +
+                                (elsewhere > 0 ? ', ' + elsewhere + ' selected outside this view' : '') : '');
+                    }
+
+                    function selectLoadedCatalog() {
+                        if (catalogBusy || q('#fedCatalogSearch').value !== catalogQuery) { return; }
+                        var remove = catalogItems.every(function (item) { return !!catalogSelected[item.id]; });
+                        catalogItems.forEach(function (item) {
+                            if (remove) { delete catalogSelected[item.id]; }
+                            else { catalogSelected[item.id] = item; }
+                        });
+                        setCatalogStatus('');
+                        renderCatalogGrid();
+                    }
+
+                    function selectCatalogMatches() {
+                        if (catalogBusy || !catalogLoaded || !catalogTotal || q('#fedCatalogSearch').value !== catalogQuery) { return; }
+                        // Card counts alone do not prove membership: a rename or
+                        // removal between pages can make the counts agree again.
+                        // Validate even a single fully loaded page before adding picks.
+                        var epoch = catalogRequestEpoch;
+                        var selection = catalogSelected;
+                        var expected = catalogTotal;
+                        catalogBusy = true;
+                        updateCatalogActionBar();
+                        setCatalogStatus('Selecting ' + expected + ' results across all pages…', 'info');
+                        return fedFetch(catalogUrl('selectionOnly=true')).then(readJson).then(function (result) {
+                            if (epoch !== catalogRequestEpoch || selection !== catalogSelected) { return; }
+                            var items = result && result.items;
+                            var ids = new Set();
+                            if (!Array.isArray(items) || result.totalRecordCount !== expected || items.length !== expected ||
+                                !items.every(function (item) {
+                                    if (!item || typeof item.id !== 'string' || !item.id || ids.has(item.id)) { return false; }
+                                    ids.add(item.id);
+                                    return true;
+                                }) || !catalogItems.every(function (item) { return ids.has(item.id); })) {
+                                throw new Error('The results changed. Search again to refresh them.');
+                            }
+                            items.forEach(function (item) { selection[item.id] = item; });
+                            setCatalogStatus('');
+                            renderCatalogGrid();
+                        }).catch(function (err) {
+                            if (epoch === catalogRequestEpoch) { setCatalogStatus('Selection unchanged. ' + err.message + ' Try again.', 'err'); }
+                        }).finally(function () {
+                            catalogBusy = false;
+                            updateCatalogActionBar();
+                        });
+                    }
+
                     function loadCatalog(reset) {
                         if (reset) {
                             catalogRequestEpoch++;
@@ -6300,10 +6905,7 @@
                         catalogLoading = true;
                         var requestEpoch = catalogRequestEpoch;
                         var start = catalogStartIndex;
-                        var url = '/Plugins/Federation/BrowseLocalItems?startIndex=' + start + '&limit=60'
-                            + (catalogScope === 'incoming' ? '&incoming=true' : '')
-                            + '&type=' + encodeURIComponent(catalogType)
-                            + (catalogQuery ? '&query=' + encodeURIComponent(catalogQuery) : '');
+                        var url = catalogUrl('startIndex=' + start + '&limit=60');
                         return fedFetch(url)
                         .then(function (r) { return readJson(r); })
                         .then(function (res) {
@@ -6380,10 +6982,11 @@
                         return Object.keys(catalogSelected);
                     }
 
-                    function catalogReviewHtml() {
-                        return catalogSelectedIds().map(function (id) {
+                    function catalogReviewHtml(limit) {
+                        return catalogSelectedIds().slice(0, limit).map(function (id) {
                             var item = catalogSelected[id];
-                            var title = escapeHtml(item.name || 'Untitled') + (item.year ? ' (' + item.year + ')' : '');
+                            var title = escapeHtml(item.name || 'Untitled') + (item.year ? ' (' + escapeHtml(String(item.year)) + ')' : '');
+                            if (item.sourceName) { title += ' — ' + escapeHtml(item.sourceName); }
                             return '<li><span>' + title + '</span><button type="button" class="emby-button button-flat" data-fed-action="catalog-remove-selection" data-id="' + escapeHtml(id) + '" aria-label="Remove ' + title + ' from selection"' + (catalogBusy ? ' disabled' : '') + '>Remove</button></li>';
                         }).join('');
                     }
@@ -6397,7 +7000,7 @@
                             card.setAttribute('aria-pressed', 'false');
                         }
                         updateCatalogActionBar();
-                        q(catalogSelectedIds().length ? '#fedCatalogReview summary' : '#fedCatalogSearch').focus();
+                        (catalogSelectedIds().length ? q('#fedCatalogReview').querySelector('summary') : q('#fedCatalogSearch')).focus();
                     }
 
                     function updateCatalogActionBar() {
@@ -6416,6 +7019,10 @@
                         localButton.disabled = count === 0 || catalogBusy;
                         q('[data-fed-action="catalog-clear-selection"]').disabled = count === 0 || catalogBusy;
                         q('#fedCatalogScope').disabled = catalogBusy;
+                        q('#fedCatalogSearch').disabled = catalogBusy;
+                        q('#fedCatalogType').disabled = catalogBusy;
+                        q('[data-fed-action="catalog-search"]').disabled = catalogBusy;
+                        updateCatalogBulkControls();
                         var countEl = q('#fedCatalogSelectedCount');
                         if (countEl) {
                             countEl.textContent = count + ' selected';
@@ -6423,7 +7030,16 @@
                         var review = q('#fedCatalogReview');
                         review.hidden = count === 0;
                         if (review.hidden) { review.open = false; }
-                        q('#fedCatalogReviewList').innerHTML = catalogReviewHtml();
+                        if (!review.open) { catalogReviewLimit = 100; }
+                        renderCatalogReview();
+                    }
+
+                    function renderCatalogReview() {
+                        var list = q('#fedCatalogReviewList');
+                        var position = list.scrollTop;
+                        list.innerHTML = catalogReviewHtml(catalogReviewLimit);
+                        list.scrollTop = position;
+                        q('[data-fed-action="catalog-review-more"]').hidden = catalogSelectedIds().length <= catalogReviewLimit;
                     }
 
                     function clearCatalogSelection() {
@@ -6488,20 +7104,18 @@
                     }
 
                     function sendCatalogHide(ids, incoming, onHidden) {
-                        var path = incoming ? '/Plugins/Federation/HiddenItems/HideBatch' : '/Plugins/Federation/Sharing/Disable';
-                        var size = incoming ? 200 : 1;
+                        var path = incoming ? '/Plugins/Federation/HiddenItems/HideBatch' : '/Plugins/Federation/Sharing/DisableBatch';
+                        var size = 200;
                         var queue = Promise.resolve();
                         for (var start = 0; start < ids.length; start += size) {
                             (function (chunk) {
                                 queue = queue.then(function () {
-                                    var body = incoming ? { ItemIds: chunk } : { ItemId: chunk[0] };
+                                    var body = { ItemIds: chunk };
                                     return fedFetch(path, { method: 'POST', body: JSON.stringify(body) })
                                         .then(readJson).then(function (result) {
-                                            if (incoming && result && Array.isArray(result.hiddenItemIds)) {
+                                            if (result && Array.isArray(result.hiddenItemIds)) {
                                                 var confirmed = new Set(result.hiddenItemIds);
                                                 chunk.filter(function (id) { return confirmed.has(id); }).forEach(onHidden);
-                                            } else if (!incoming && result && result.success === true) {
-                                                onHidden(chunk[0]);
                                             }
                                         }).catch(function () { /* Keep the unconfirmed picks for retry. */ });
                                 });
@@ -6521,6 +7135,7 @@
                         return sendCatalogHide(ids, incoming, function (id) {
                             delete catalogSelected[id];
                             hidden++;
+                            if (hidden % 200 === 0) { setCatalogStatus(hidden + ' of ' + ids.length + ' hidden…', 'info'); }
                         }).then(function () {
                             if (incoming && hidden) { loadHiddenItems(); }
                             return loadCatalog(true);
@@ -6554,6 +7169,7 @@
                         fedFetch('/Plugins/Federation/Friends/' + encodeURIComponent(server.Id) + '/Sharing', {
                             method: 'POST',
                             body: JSON.stringify({
+                                SharingRevision: privacyValue(server, 'sharingRevision'),
                                 ShareAll: server.ShareAllLibraries !== false,
                                 FolderIds: server.SharedLibraryFolderIds || [],
                                 ExcludedItemIds: merged
@@ -6864,6 +7480,116 @@
                         })
                         .catch(function () { /* diagnostics are best-effort */ });
                     }
+
+                    /* Library backup:start */
+                    var backupDispose = function () {};
+                    function backupInit(page) {
+                        backupDispose();
+                        function el(id) { return page.querySelector('#fedBackup' + id); }
+                        var panel = el('Panel');
+                        if (!panel) { return; }
+                        var epoch = 0, peers = [], peer, selected, next = 0, picking = false;
+                        var numbers = ['StartUtc', 'EndUtc', 'QuotaGiB', 'ReserveGiB', 'KiBPerSecond'];
+                        var statuses = {
+                            off: 'Off', scheduled: 'Waiting for the overnight window', playback: 'Waiting for playback to finish',
+                            checking: 'Checking the original', checked: 'Page checked', waiting: 'Waiting to check', copying: 'Copying',
+                            eligible: 'Candidate', duplicate: 'Another copy known', exists: 'Already backed up', complete: 'Copy verified',
+                            resume: 'Partial copy', space: 'Storage limit or reserve reached', unknown: 'Size unknown', changed: 'Source changed or unsupported',
+                            retry: 'Interrupted. Will retry', denied: 'Check permissions on both servers', limited: 'Friend busy or at its limit',
+                            paused: 'Paused', busy: 'Transfer slot busy', unavailable: 'Original unavailable', integrity: 'Verification failed'
+                        };
+                        function get(obj, key) {
+                            return obj[key] !== undefined ? obj[key] : obj[key.charAt(0).toLowerCase() + key.slice(1)];
+                        }
+                        function status(text) { el('Status').textContent = text; }
+                        function count() { el('Count').textContent = selected.size + ' of 128 choices'; }
+                        function size(n) { return (Number(n || 0) / 1048576).toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' MiB'; }
+                        function clearRows() { el('Rows').textContent = ''; el('Next').hidden = true; }
+                        function reset() {
+                            epoch++; peers = []; peer = null; selected = new Set();
+                            el('Peer').textContent = ''; el('Libraries').textContent = ''; clearRows();
+                            el('Controls').hidden = true; el('Save').disabled = false; status('');
+                        }
+                        function request(body, preview, done) {
+                            var ticket = ++epoch;
+                            status(body && !preview ? 'Saving…' : 'Checking local settings…');
+                            el('Save').disabled = true;
+                            fedFetch('/Plugins/Federation/Backup' + (preview ? '/Preview' : ''), body ? { method: 'POST', body: JSON.stringify(body) } : {})
+                            .then(readJson).then(function (result) {
+                                if (ticket === epoch && panel.open) { el('Save').disabled = false; done(result); }
+                            }).catch(function () {
+                                if (ticket === epoch) { el('Save').disabled = false; status('Could not finish. Check access and limits, then reopen backups for current settings.'); }
+                            });
+                        }
+                        function choice(parent, key, name) {
+                            var label = document.createElement('label'), input = document.createElement('input');
+                            label.className = 'fed-check-label'; input.className = 'fed-check'; input.type = 'checkbox'; input.checked = selected.has(key);
+                            input.onchange = function () {
+                                if (input.checked && selected.size >= 128) { input.checked = false; status('Choose up to 128 libraries and titles.'); return; }
+                                if (input.checked) { selected.add(key); } else { selected.delete(key); }
+                                count(); if (!picking) { clearRows(); }
+                            };
+                            label.appendChild(input); label.appendChild(document.createTextNode(name)); parent.appendChild(label);
+                        }
+                        function choose() {
+                            epoch++; clearRows(); el('Save').disabled = false; el('Libraries').textContent = '';
+                            peer = peers.find(function (p) { return get(p, 'Handle') === el('Peer').value; });
+                            el('Controls').hidden = !peer;
+                            if (!peer) { status('Select a trusted friend.'); return; }
+                            var options = get(peer, 'Options'); selected = new Set(get(options, 'Selections') || []); count();
+                            numbers.forEach(function (name) { el(name).value = get(options, name); });
+                            el('AllowBackup').checked = !!get(options, 'AllowBackup'); el('Pull').checked = !!get(options, 'Pull');
+                            el('AllowBackup').disabled = !get(peer, 'CanGrant') && !el('AllowBackup').checked;
+                            el('Pull').disabled = !get(peer, 'CanPull') && !el('Pull').checked;
+                            el('Preview').disabled = el('Titles').disabled = !get(peer, 'CanPull');
+                            get(peer, 'Libraries').forEach(function (l) { choice(el('Libraries'), get(l, 'Id'), get(l, 'Name')); });
+                            status('Local backup: ' + (statuses[get(peer, 'Status')] || 'Unknown') + '.');
+                        }
+                        function submit(mode, offset) {
+                            if (!peer) { return; }
+                            var options = { AllowBackup: el('AllowBackup').checked, Pull: mode !== 'titles' && el('Pull').checked, Selections: Array.from(selected) };
+                            if (numbers.some(function (name) { options[name] = Number(el(name).value); return !el(name).reportValidity(); })) { return; }
+                            if (options.StartUtc === options.EndUtc) { status('Choose different start and stop hours.'); return; }
+                            if ((options.Pull || mode === 'preview') && !selected.size) { status('Choose at least one library or title.'); return; }
+                            picking = mode === 'titles'; clearRows();
+                            var body = { Handle: get(peer, 'Handle'), Revision: get(peer, 'Revision'), Options: options, Offset: offset, Choices: picking };
+                            request(body, mode !== 'save', function (result) {
+                                if (mode === 'save') { peer.Revision = get(result, 'Revision'); peer.Options = options; status('Backup settings saved. Reopen to check progress.'); return; }
+                                var rows = get(result, 'Rows');
+                                rows.forEach(function (row) {
+                                    var state = get(row, 'Status');
+                                    var name = get(row, 'Label') + ' (' + get(row, 'Mapping') + '), ' + size(get(row, 'Size')) + ': ' + (statuses[state] || 'Unknown');
+                                    if (state === 'exists') { name += ' — record ' + String(get(row, 'Record')).slice(0, 12); }
+                                    if (picking) { choice(el('Rows'), get(row, 'Title'), name); }
+                                    else { var line = document.createElement('p'); line.textContent = name; el('Rows').appendChild(line); }
+                                });
+                                next = get(result, 'Next') || 0; el('Next').hidden = !next;
+                                status(!rows.length ? 'No matching titles in the synced catalog.' : picking ? 'Pick individual titles, then preview your choices.' :
+                                    'Local estimate for this page: ' + size(get(result, 'Planned')) + ' additional, ' + size(get(result, 'Used')) + ' already stored. Permissions and sizes are verified at transfer.');
+                            });
+                        }
+                        panel.ontoggle = function () {
+                            reset();
+                            if (panel.open) {
+                                request(null, false, function (data) {
+                                    peers = get(data, 'Peers'); el('Peer').add(new Option('Select a friend…', ''));
+                                    peers.forEach(function (p) { el('Peer').add(new Option(get(p, 'Name'), get(p, 'Handle'))); });
+                                    status(peers.length ? 'Select a trusted friend.' : 'No eligible direct friends on a private or secure connection.');
+                                });
+                            }
+                        };
+                        el('Peer').onchange = choose;
+                        el('Clear').onclick = function () {
+                            selected.clear(); count(); clearRows();
+                            el('Libraries').querySelectorAll('input').forEach(function (i) { i.checked = false; });
+                        };
+                        el('Titles').onclick = function () { submit('titles', 0); };
+                        el('Preview').onclick = function () { submit('preview', 0); };
+                        el('Next').onclick = function () { submit(picking ? 'titles' : 'preview', next); };
+                        el('Save').onclick = function () { submit('save', 0); };
+                        backupDispose = function () { panel.ontoggle = null; panel.open = false; reset(); };
+                    }
+                    /* Library backup:end */
 
                     /* ---------------- Downloads ---------------- */
 
@@ -7486,10 +8212,12 @@
                             loadViewerSettings();
                             loadHardwareSettings();
                             loadDirectLinkStatus();
+                            playbackCacheSettings(false);
 
                             renderFriends();
                             probeExternalProviders();
-                            loadFriendHealth(false);
+                            loadAvailability();
+                            if (silent) { fedHealth.reload(); }
                             if (!librariesDirty) {
                                 renderMappings();
                             }
@@ -7530,6 +8258,7 @@
                     var AUTOSAVE = {
                         config: function () { saveConfiguration(); },
                         'remote-transcode': function () { saveRemoteTranscodeSettings(); },
+                        'playback-cache': function () { playbackCacheSettings(true); },
                         hardware: function () { saveHardwareSettings(); },
                         favorites: function () { saveFavoritesSettings(); },
                         'watch-parties': function () { saveWatchPartySettings(); },
@@ -7646,7 +8375,6 @@
                             ShowFederatedCloudBadges: q('#fedChkCloudBadge').checked,
                             DedupProviderIds: q('#fedTxtDedupIds').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean),
                             AutoProvisionLibraries: q('#fedChkAutoProvision').checked,
-                            AllowFriendsOfFriends: q('#fedChkFriendsOfFriends').checked,
                             EnablePlexStrmExport: currentConfig.EnablePlexStrmExport === true,
                             PlexStrmExportPath: currentConfig.PlexStrmExportPath || '',
                             PreferHigherQualityRemotes: q('#fedChkPreferQuality').checked,
@@ -7825,6 +8553,7 @@
                         }
 
                         activeTab = tab;
+                        if (typeof fedHealth !== 'undefined') { tab === 'friends' ? fedHealth.start() : fedHealth.stop(); }
                         armCatalogSentinel(false);
                         armBrowseSentinel(false);
                         qa('.fed-tabpanel').forEach(function (panel) {
@@ -7909,6 +8638,7 @@
                         }, true);
 
                         page.addEventListener('input', function (e) {
+                            if (e.target && e.target.id === 'fedCatalogSearch') { updateCatalogBulkControls(); }
                             if (e.target && e.target.id === 'fedSettingsFilter') {
                                 runSettingsFilter();
                             }
@@ -8134,6 +8864,7 @@
                                     break;
                                 case 'link-start':
                                 case 'link-code':
+                                case 'link-retry':
                                 case 'link-cancel':
                                 case 'link-remove':
                                     linkAction(t.getAttribute('data-fed-action').slice(5), t.getAttribute('data-id'), t.closest('.fed-link-block'));
@@ -8282,8 +9013,18 @@
                                 case 'catalog-toggle':
                                     toggleCatalogSelect(t.getAttribute('data-id'), t);
                                     break;
+                                case 'catalog-select-loaded':
+                                    selectLoadedCatalog();
+                                    break;
+                                case 'catalog-select-all':
+                                    selectCatalogMatches();
+                                    break;
+                                case 'catalog-review-more':
+                                    catalogReviewLimit += 100;
+                                    renderCatalogReview();
+                                    break;
                                 case 'catalog-clear-selection':
-                                    clearCatalogSelection();
+                                    if (!catalogBusy) { clearCatalogSelection(); setCatalogStatus(''); }
                                     break;
                                 case 'catalog-remove-selection':
                                     removeCatalogSelection(t.getAttribute('data-id'));
@@ -8353,7 +9094,7 @@
                                     .catch(function (err) { showError('Sync could not start: ' + err.message); setSaveMsg('Sync could not start', true); });
                                     break;
                                 case 'confirm-removal':
-                                    if (!window.confirm('Remove ' + (t.getAttribute('data-count') || 'these') + ' titles from this library? Watch progress on them is lost.')) {
+                                    if (!window.confirm('Remove ' + (t.getAttribute('data-count') || 'these') + ' titles from this library? Watch progress can be restored only if matching movies or episodes return and the viewer has access.')) {
                                         break;
                                     }
 
@@ -8365,7 +9106,7 @@
                                     break;
                                 case 'full-resync':
                                     var resyncName = t.getAttribute('data-library') || '';
-                                    if (!window.confirm('Full resync of "' + resyncName + '"?\n\nEverything your friends\' libraries put into it is deleted, the library is recreated (with its current type) and then downloaded again. Watch progress on these titles is lost, and the library is empty until the download finishes. Your own media is not touched.')) {
+                                    if (!window.confirm('Full resync of "' + resyncName + '"?\n\nEverything your friends\' libraries put into it is deleted, the library is recreated (with its current type) and then downloaded again. The library will be empty during the rebuild. Watch progress can be restored only for matching movies and episodes each viewer can access. Your own media is not touched.')) {
                                         break;
                                     }
 
@@ -8432,8 +9173,10 @@
                                 return;
                             }
 
+                            if (t.id === 'fedChkFriendsOfFriends') { privacyIntroductions(t); return; }
                             var saveKind = autosaveKind(t);
                             if (saveKind) {
+                                privacyRemember(t, saveKind);
                                 scheduleAutosave(saveKind);
                             }
 
@@ -8442,6 +9185,7 @@
                             }
 
                             if (t.classList.contains('fedAllowBulkDownloads')) {
+                                privacyDownloadChange(t.getAttribute('data-id'), t.classList.contains('fedAllowBulkDownloads'), t.checked);
                                 scheduleFriendSave(saveDownloadAccess, t.getAttribute('data-id'));
                                 return;
                             }
@@ -8553,6 +9297,7 @@
                             if (t.classList.contains('fedAllowDownloads')) {
                                 var bulkToggle = q('.fedAllowBulkDownloads[data-id="' + cssEscape(t.getAttribute('data-id')) + '"]');
                                 if (bulkToggle && !t.checked) { bulkToggle.checked = false; }
+                                privacyDownloadChange(t.getAttribute('data-id'), t.classList.contains('fedAllowBulkDownloads'), t.checked);
                                 scheduleFriendSave(saveDownloadAccess, t.getAttribute('data-id'));
                                 return;
                             }
@@ -8659,7 +9404,7 @@
                             for (var n = 0; n < serverClasses.length; n++) {
                                 if (t.classList.contains(serverClasses[n])) {
                                     var si = parseInt(t.getAttribute('data-i') || '0', 10);
-                                    saveServerDetails(si, true).then(function () {
+                                    saveServerDetails(si, true, t.classList.contains('fedSrvEnabled')).then(function () {
                                         loadStatus();
                                     });
                                     return;
@@ -8723,9 +9468,128 @@
                     var healthPollInterval = null;
                     var logPollInterval = null;
                     var syncStatusPollInterval = null;
+                    /* movie-requests:start */
+                    function initMovieRequests(page) {
+                        var section = page.querySelector('#fedMovieRequestsAdmin');
+                        if (!section) { return; }
+                        var policies = section.querySelector('#fedMovieRequestsPolicies');
+                        var inbox = section.querySelector('#fedMovieRequestsInbox');
+                        var status = section.querySelector('#fedMovieRequestsStatus');
+                        var reload = section.querySelector('#fedMovieRequestsReload');
+                        var base = '/Plugins/Federation/MovieRequests/';
+                        var revision = 0;
+                        function get(item, key) {
+                            return item[key] !== undefined ? item[key] : item[key.charAt(0).toLowerCase() + key.slice(1)];
+                        }
+                        function friend(id) {
+                            var servers = (currentConfig && currentConfig.RemoteServers) || [];
+                            var index = servers.findIndex(function (s) { return s.Id === id; });
+                            var name = index >= 0 && servers[index].Name;
+                            if (name && /^[a-zA-Z0-9 _'()-]{1,64}$/.test(name)) { return name; }
+                            return 'Friend ' + (index >= 0 ? index + 1 : String(id).slice(0, 8));
+                        }
+                        function add(parent, tag, text, classes) {
+                            var node = document.createElement(tag);
+                            if (text) { node.textContent = text; }
+                            if (classes) { node.className = classes; }
+                            parent.appendChild(node);
+                            return node;
+                        }
+                        function action(parent, label, subject, fn) {
+                            var button = add(parent, 'button', label, 'emby-button raised');
+                            button.type = 'button';
+                            button.setAttribute('aria-label', label + ' · ' + subject);
+                            button.onclick = fn;
+                        }
+                        function checkbox(parent, label, subject, checked) {
+                            var wrap = add(parent, 'label', '', 'fed-check-label');
+                            var check = add(wrap, 'input', '', 'emby-checkbox fed-check');
+                            check.type = 'checkbox'; check.checked = checked === true;
+                            check.setAttribute('aria-label', label + ' · ' + subject);
+                            add(wrap, 'span', label);
+                            return check;
+                        }
+                        function draw(data) {
+                            var friends = get(data, 'Friends') || [];
+                            var rows = get(data, 'Inbox') || [];
+                            if (!friends.length) { policies.textContent = 'No eligible direct friends.'; }
+                            friends.forEach(function (entry) {
+                                var id = get(entry, 'ServerId');
+                                var name = friend(id);
+                                var line = add(policies, 'div', '', 'fed-inline');
+                                var code = get(entry, 'OwnerCode');
+                                add(line, 'strong', name + (code ? ' · owner ' + code : ''), 'fed-grow');
+                                var expected = get(entry, 'Revision');
+                                if (typeof expected !== 'string' || !expected.trim()) {
+                                    add(line, 'span', 'Settings unavailable. Refresh before editing.', 'fed-muted');
+                                    return;
+                                }
+                                var send = checkbox(line, 'Let viewers ask', name, get(entry, 'Send'));
+                                var receive = checkbox(line, 'Receive requests', name, get(entry, 'Receive'));
+                                action(line, 'Apply', name, function () {
+                                    load('Policy', { ServerId: id, Send: send.checked, Receive: receive.checked, ExpectedRevision: expected });
+                                });
+                            });
+                            if (!rows.length) { inbox.textContent = 'No requests yet.'; }
+                            rows.forEach(function (row) {
+                                var film = get(row, 'Film');
+                                var title = get(film, 'Title') + ' (' + get(film, 'Year') + ')';
+                                var line = add(inbox, 'div', '', 'fed-inline');
+                                var subject = title + ' · ' + friend(get(row, 'ServerId'));
+                                add(line, 'span', subject, 'fed-grow').style.overflowWrap = 'anywhere';
+                                if (get(row, 'State') === 'Pending') {
+                                    action(line, 'Accept', subject, function () { load('Decide', { Id: get(row, 'Id'), Accept: true }); });
+                                    action(line, 'Deny', subject, function () { load('Decide', { Id: get(row, 'Id'), Accept: false }); });
+                                } else {
+                                    add(line, 'span', get(row, 'State') === 'Approved' ? 'Accepted' : 'Declined', 'fed-muted');
+                                }
+                            });
+                        }
+                        function clear() {
+                            ++revision; policies.textContent = ''; inbox.textContent = ''; status.textContent = ''; reload.disabled = false;
+                        }
+                        function load(path, body) {
+                            clear();
+                            var turn = revision;
+                            var account = getToken();
+                            function current() { return revision === turn && page === activePage && section.open && getToken() === account; }
+                            if (!current()) { return; }
+                            reload.disabled = true;
+                            status.textContent = body ? 'Saving…' : 'Checking requests…';
+                            var save = body ? fedFetch(base + path, { method: 'POST', body: JSON.stringify(body) }) : Promise.resolve();
+                            save.then(function (response) {
+                                if (response && !response.ok) { throw response; }
+                                if (!current()) { throw new Error(); }
+                                return fedFetch(base + 'Admin', { cache: 'no-store' });
+                            }).then(function (response) {
+                                if (!response.ok) { throw new Error(); }
+                                return response.json();
+                            }).then(function (data) {
+                                if (!current()) { return; }
+                                draw(data);
+                                status.textContent = body ? 'Saved.' : '';
+                                reload.disabled = false;
+                            }).catch(function (error) {
+                                if (!current()) { return; }
+                                clear();
+                                status.textContent = path === 'Policy' && error && error.status === 409
+                                    ? 'This friend or their request settings changed. Refresh and review before applying again.'
+                                    : 'Could not confirm requests. Refresh and try again.';
+                            });
+                        }
+                        reload.onclick = function () { load(); };
+                        section.ontoggle = function () { if (section.open) { load(); } else { clear(); } };
+                        page.movieRequestsDispose = function () { clear(); section.open = false; section.ontoggle = null; reload.onclick = null; };
+                        clear();
+                    }
+                    /* movie-requests:end */
+
                     var activePage = null;
 
                     function stopPagePolling() {
+                        if (typeof backupDispose === 'function') { backupDispose(); }
+                        if (activePage && activePage.movieRequestsDispose) { activePage.movieRequestsDispose(); }
+                        if (typeof fedHealth !== 'undefined') { fedHealth.stop(); }
                         armCatalogSentinel(false);
                         armBrowseSentinel(false);
                         catalogRequestEpoch++;
@@ -8755,7 +9619,9 @@
                         stopPagePolling();
                         activePage = page;
                         pageEl = page;
+                        if (typeof backupInit === 'function') { backupInit(page); }
                         attachHandlers(page);
+                        initMovieRequests(page);
 
                         var savedTab = null;
                         try {
@@ -8784,13 +9650,14 @@
                         }
 
                         watchingPollInterval = setInterval(function () { if (pageIsVisible()) { loadWatching(); } }, 5000);
-                        healthPollInterval = setInterval(function () { if (pageIsVisible()) { loadFriendHealth(false); } }, 60000);
+                        healthPollInterval = setInterval(function () { if (pageIsVisible()) { loadAvailability(); } }, 60000);
                         startLinkPolling();
                         loadLogs();
                         logPollInterval = setInterval(function () { if (pageIsVisible()) { loadLogs(); } }, 10000);
                         loadSyncStatus();
                         // Every 2 s while a sync runs (it may also be the scheduled one), every 30 s otherwise.
                         syncStatusPollInterval = setInterval(function () {
+                            if (activeTab === 'friends') { fedHealth.current(); }
                             if (pageIsVisible() && (syncStatusRunning || ++syncStatusTick % 15 === 0)) { loadSyncStatus(); }
                         }, 2000);
                     }

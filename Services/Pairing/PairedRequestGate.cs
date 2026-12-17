@@ -41,7 +41,7 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
             (GetHead, R(P + "Peer/Play/" + Seg + "/[A-Za-z0-9._,~/-]{1,1024}"), PairedAuth.ItemToken),
             (Get, R(P + "Peer/Images/" + Seg + "/" + Seg + "(/[0-9]{1,4})?"), PairedAuth.ItemToken),
             (GetHead, R(P + "DirectStream/" + Seg), PairedAuth.ItemToken),
-            (Post, R(P + "Peer/(CatalogChanged|PlayControl|Viewers|AvailabilitySchedule)"), PairedAuth.HeaderToken),
+            (Post, R(P + "Peer/(CatalogChanged|PlayControl|Viewers|ViewerProof|NativeAccess|AvailabilitySchedule|MovieRequests)"), PairedAuth.HeaderToken),
             (Post, R(P + "Peer/Party/(Announce|" + Seg + "/(Join|Leave|Event))"), PairedAuth.HeaderToken),
             (Post, R(P + "(PlaybackToken|RegisterUserSession)"), PairedAuth.HeaderToken),
             (Post, R(P + "Friends/(RemoteUserRules|Unfriend)"), PairedAuth.HeaderToken),

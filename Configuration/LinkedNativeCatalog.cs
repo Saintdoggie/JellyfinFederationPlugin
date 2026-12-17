@@ -47,15 +47,15 @@ public partial class FederationController
         && !Request.Headers.ContainsKey("X-Federation-Native-Only")
         && Plugin.Instance?.Configuration.RemoteServers.Any(IsOrigin) == true;
 
-    private static bool IsOrigin(RemoteServer server) => server.Linked && LinkCatalog.ReceivesHere(server)
+    private static bool IsOrigin(RemoteServer server) => server.Linked && FriendPrivacyPolicy.Active(server) && LinkCatalog.ReceivesHere(server)
         && !string.IsNullOrEmpty(server.LinkKey) && !string.IsNullOrEmpty(server.IssuedLinkKey)
         && LinkedServerService.CannotLink(server) == null;
 
-    private static bool HasLinkedMapping(string name)
+    private static bool HasLinkedMapping(string name, RemoteServer recipient)
     {
         var config = Plugin.Instance!.Configuration;
         return config.LibraryMappings.Any(m => m.Enabled && string.Equals(m.LocalLibraryName, name, StringComparison.OrdinalIgnoreCase)
-            && m.RemoteLibrarySources.Any(src => config.RemoteServers.Any(s => s.Id == src.ServerId && IsOrigin(s))));
+            && m.RemoteLibrarySources.Any(src => config.RemoteServers.Any(s => s.Id == src.ServerId && IsOrigin(s) && FriendPrivacyPolicy.ShowsFriend(s, recipient))));
     }
 
     private LinkedCopy? LinkedSource(RemoteServer recipient, string? user, Guid localId)
@@ -74,7 +74,7 @@ public partial class FederationController
         foreach (var source in entry.GetSourcesSnapshot())
         {
             var owner = config.RemoteServers.FirstOrDefault(s => s.Id == source.ServerId);
-            if (owner == null || !IsOrigin(owner) || LinkedServerService.SameServer(owner, recipient.FederationId, recipient.Url)
+            if (owner == null || !IsOrigin(owner) || !FriendPrivacyPolicy.ShowsFriend(owner, recipient) || LinkedServerService.SameServer(owner, recipient.FederationId, recipient.Url)
                 || !RemoteAccessControlService.IsAllowedForEveryConfiguredUser(owner, entry.MappingName, source.RemoteItemId, entry.Metadata.OfficialRating, _cache)) continue;
             var libraries = mapping.RemoteLibrarySources.Where(s => s.ServerId == owner.Id)
                 .Select(s => Guid.TryParse(s.RemoteLibraryId, out var id) ? id : Guid.Empty).Where(id => id != Guid.Empty).Distinct().ToArray();
@@ -88,9 +88,9 @@ public partial class FederationController
     // either side's choice. Only a friend lent by this specific link qualifies.
     internal static RemoteServer? LentRecipient(PluginConfiguration config, RemoteServer link, string recipient)
     {
-        if (!link.Linked || !link.Enabled || link.IsThroughLink || string.IsNullOrWhiteSpace(recipient) || !LinkCatalog.SendsThere(link)
+        if (!link.Linked || !FriendPrivacyPolicy.Active(link) || link.IsThroughLink || string.IsNullOrWhiteSpace(recipient) || !LinkCatalog.SendsThere(link)
             || FederationPeerAccessService.IdsEqual(recipient, config.LocalFederationId)) return null;
-        var lent = config.RemoteServers.FirstOrDefault(s => s.ViaLinkedServerId == link.Id && s.Enabled
+        var lent = config.RemoteServers.FirstOrDefault(s => s.ViaLinkedServerId == link.Id && FriendPrivacyPolicy.Active(s)
             && s.Kind == ServerKind.Jellyfin && FederationPeerAccessService.IdsEqual(s.FederationId, recipient));
         return lent == null || config.RemoteServers.Any(s => !s.IsThroughLink && LinkedServerService.SameServer(s, recipient, lent.Url)) ? null : lent;
     }
@@ -107,11 +107,13 @@ public partial class FederationController
         if (request?.Items is not { Length: > 0 and <= InternalIdsPerFetch } || request.Libraries is not { Length: > 0 and <= 200 }) return BadRequest();
         var result = new JsonArray();
         if (LentRecipient(Plugin.Instance!.Configuration, link, request.Recipient) == null) return Ok(result);
+        var lease = new FriendPrivacyLease(link);
         var libraries = request.Libraries.ToHashSet();
         var ids = request.Items.Distinct().Where(id => _libraryManager.GetItemById(id) is { } item
             && _peerAccess.IsItemVisible(link, null, id)
             && _peerAccess.ResolveLibraryFolderIds(item).Any(folder => Guid.TryParse(folder, out var library) && libraries.Contains(library) && _peerAccess.IsLibraryVisible(link, null, folder))
             && link.RemoteUserAccessRules.All(rule => _peerAccess.IsItemVisible(link, rule.RemoteUserId, id))).ToHashSet();
+        if (!lease.Current()) return StatusCode(403);
         if (ids.Count == 0) return Ok(result);
         if (!request.Metadata)
         {
@@ -124,10 +126,12 @@ public partial class FederationController
         var path = $"/Users/{user:N}/Items?Recursive=true&EnableUserData=false&Ids={string.Join(',', ids.Select(id => id.ToString("N")))}"
             + "&Fields=BasicSyncInfo,MediaSources,MediaStreams,Overview,Genres,Tags,Studios,People,ProviderIds,OriginalTitle,OfficialRating,CommunityRating,PremiereDate,ProductionYear,DateCreated,ImageTags,BackdropImageTags";
         var response = await FetchInternalJsonAsync(path, cancellationToken).ConfigureAwait(false);
+        if (!lease.Current() || LentRecipient(Plugin.Instance!.Configuration, link, request.Recipient) == null) return StatusCode(403);
         if (response?["Items"] is not JsonArray items) return StatusCode(503);
         foreach (var row in items.OfType<JsonObject>())
         {
             if (!Guid.TryParse(row["Id"]?.GetValue<string>(), out var id) || !ids.Contains(id) || !_peerAccess.IsItemVisible(link, null, id)) continue;
+            _peerAccess.FilterSources(link, null, id, row, originalOnly: true);
             PeerCatalogWire.CompactItem(row);
             result.Add(row.DeepClone());
         }
@@ -181,11 +185,21 @@ public partial class FederationController
     {
         if (string.IsNullOrWhiteSpace(report.Key) || report.Key.Length > 64 || report.ItemId == Guid.Empty) return BadRequest();
         // This server has no card. The original owner's dashboard setting applies.
-        var pin = LinkedSource(caller, report.ViewerId, report.ItemId);
-        if (pin == null || !ViewerPins.Accept(caller.Id, report, pin.Scope)) return NoContent();
-        var copy = await ConfirmLinkedAsync(caller, report.ViewerId, report.ItemId, ct).ConfigureAwait(false);
-        if (copy == null || copy.Scope != pin.Scope) return StatusCode(403);
+        var subject = AnonymousViewer.RuleSubject(caller, report);
+        var pin = LinkedSource(caller, subject, report.ItemId);
+        if (pin == null || FriendPrivacyPolicy.Reports(pin.Owner) == ViewerReporting.Off) return NoContent();
+        var stopping = report.Event == ViewerEvents.Stop;
+        if (!stopping && (_remoteViewers == null || !await _remoteViewers.IsVerifiedViewer(caller, report).ConfigureAwait(false))) return StatusCode(403);
+        if (!ViewerPins.Accept(caller.Id, report, pin.Scope, out var viewer)) return NoContent();
+        var copy = await ConfirmLinkedAsync(caller, stopping ? null : viewer.ToString("N"), report.ItemId, ct).ConfigureAwait(false);
+        if (copy == null || copy.Scope != pin.Scope || FriendPrivacyPolicy.Reports(copy.Owner) == ViewerReporting.Off) return StatusCode(403);
         report.ItemId = copy.NativeId;
+        if (stopping) report = new PeerViewerReport { Key = report.Key, ItemId = copy.NativeId, Event = ViewerEvents.Stop };
+        else if (report.AnonymousProof != null || !FriendPrivacyPolicy.Named(copy.Owner, viewer))
+        {
+            if (_viewerReporter == null) return StatusCode(403);
+            report = _viewerReporter.Redact(copy.Owner, report, viewer, caller);
+        }
         var (status, _) = await _clientFactory.GetClient(copy.Owner).SendLinkAsync<LinkAnswer>(HttpMethod.Post,
             "Viewer/" + Uri.EscapeDataString(caller.FederationId), report, copy.Owner.LinkKey, ct).ConfigureAwait(false);
         return status is >= 200 and < 300 ? NoContent() : StatusCode(403);

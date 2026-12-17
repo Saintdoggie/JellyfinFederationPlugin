@@ -21,7 +21,7 @@ namespace Jellyfin.Plugin.Federation.Services
     /// <see cref="Configuration.PluginConfiguration.MaxRemoteTranscodesPerFriend"/>
     /// still applies separately, in <see cref="RemoteTranscodeSessionRegistry"/>.
     /// </summary>
-    public sealed class FriendDataLimits : IDisposable
+    public sealed partial class FriendDataLimits : IDisposable
     {
         /// <summary>Response header carrying why a request was refused.</summary>
         public const string RefusalHeader = "X-Federation-Refusal";
@@ -114,8 +114,12 @@ namespace Jellyfin.Plugin.Federation.Services
         /// still fit are written, <paramref name="limitReached"/> is cancelled and
         /// the write throws, which stops the relay without it retrying.
         /// </summary>
-        internal Stream Meter(Stream body, string friendId, long capBytes, CancellationTokenSource limitReached)
-            => new MeteredStream(body, this, friendId, capBytes, limitReached);
+        internal Stream Meter(Stream body, string friendId, long capBytes, CancellationTokenSource limitReached, Func<bool>? authorized = null)
+            => new MeteredStream(body, this, friendId, capBytes, limitReached, authorized);
+
+        // Artwork has never counted against the monthly media quota.
+        internal static Stream GuardImage(Stream body, CancellationTokenSource stop, Func<bool> authorized)
+            => new MeteredStream(body, null, string.Empty, 0, stop, authorized);
 
         /// <summary>
         /// Registers a stream of <paramref name="friendId"/> identified by
@@ -410,6 +414,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             private readonly object _gate = new();
             private readonly Dictionary<string, long> _past = new(StringComparer.Ordinal);
+            internal readonly UploadWindow Upload = new();
             private int _monthId = -1;
             private string _monthKey = string.Empty;
             private long _used;
@@ -543,18 +548,21 @@ namespace Jellyfin.Plugin.Federation.Services
         private sealed class MeteredStream : Stream
         {
             private readonly Stream _inner;
-            private readonly FriendDataLimits _owner;
+            private readonly FriendDataLimits? _owner;
             private readonly string _friendId;
             private readonly long _capBytes;
             private readonly CancellationTokenSource _limitReached;
 
-            public MeteredStream(Stream inner, FriendDataLimits owner, string friendId, long capBytes, CancellationTokenSource limitReached)
+            private readonly Func<bool>? _authorized;
+
+            public MeteredStream(Stream inner, FriendDataLimits? owner, string friendId, long capBytes, CancellationTokenSource limitReached, Func<bool>? authorized)
             {
                 _inner = inner;
                 _owner = owner;
                 _friendId = friendId;
                 _capBytes = capBytes;
                 _limitReached = limitReached;
+                _authorized = authorized;
             }
 
             public override bool CanRead => false;
@@ -583,36 +591,40 @@ namespace Jellyfin.Plugin.Federation.Services
 
             public override void Write(byte[] buffer, int offset, int count)
             {
-                var granted = (int)_owner.Reserve(_friendId, count, _capBytes);
+                if (_authorized?.Invoke() == false) StopTransfer();
+                var granted = _owner == null ? count : (int)_owner.Reserve(_friendId, count, _capBytes);
                 if (granted > 0)
                 {
                     _inner.Write(buffer, offset, granted);
+                    _owner?.ObserveWrite(_friendId, granted);
                 }
 
                 if (granted < count)
                 {
-                    StopAtCap();
+                    StopTransfer();
                 }
             }
 
             public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
             {
-                var granted = (int)_owner.Reserve(_friendId, buffer.Length, _capBytes);
+                if (_authorized?.Invoke() == false) StopTransfer();
+                var granted = _owner == null ? buffer.Length : (int)_owner.Reserve(_friendId, buffer.Length, _capBytes);
                 if (granted > 0)
                 {
                     await _inner.WriteAsync(buffer.Slice(0, granted), cancellationToken).ConfigureAwait(false);
+                    _owner?.ObserveWrite(_friendId, granted);
                 }
 
                 if (granted < buffer.Length)
                 {
-                    StopAtCap();
+                    StopTransfer();
                 }
             }
 
             public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
                 => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
-            private void StopAtCap()
+            private void StopTransfer()
             {
                 _limitReached.Cancel();
                 throw new OperationCanceledException(_limitReached.Token);

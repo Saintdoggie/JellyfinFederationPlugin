@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "1.1.0.0",
+        "changelog": "1.1.0: Select all matching movies across pages, review exceptions and hide in batches. New links require confirmation on both updated servers. Adds playback recovery, edition-aware watch progress, scoped friend controls, health checks, opt-in backups, movie requests and bounded playback caching. Improves Flex TV imports and keeps existing direct friendships.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-17T14:03:23Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/1.1.0/Jellyfin.Federation.zip",
+        "checksum": "0e2580b760a5fb36ccf135bbd98c4005"
+      },
+      {
         "version": "1.0.2.0",
         "changelog": "1.0.2: Only show live playback on the server supplying the file. Keep remote device connections out of the activity log. Include shared originals from linked servers through the existing friendship, without duplicating direct friends. Includes multi-page Hide titles.",
         "targetAbi": "12.0.0.0",

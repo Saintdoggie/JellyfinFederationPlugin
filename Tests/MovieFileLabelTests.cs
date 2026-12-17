@@ -17,8 +17,6 @@ public class MovieFileLabelTests
     [InlineData("Marvel’s Example- Part 2 -", "Example: Part 2", 2025, 0)]
     [InlineData("Example- Part 2-FPL_MainFeature_t11", "Example: Part 2", 2025, 0)]
     [InlineData("Example (Live Action)", "Example", 2025, 0)]
-    [InlineData("Example Theatrical", "Example", 2025, 0)]
-    [InlineData("Example Extended T00", "Example", 2025, 0)]
     [InlineData("Example ENG + PTBR AUDIO", "Example", 2003, 0)]
     [InlineData("Example 2049 (2003)", "Example 2049", 2003, 1)]
     public void FileLabelMatchesOneFullTitle(string label, string title, int year, int difference)
@@ -39,6 +37,8 @@ public class MovieFileLabelTests
     [Theory]
     [InlineData("02 - Red Cars 2 [2003]", "Red Cars", 2003, 2)]
     [InlineData("02 - Red Cars [2009]", "Red Cars", 2009, 2)]
+    [InlineData("Example Theatrical", "Example", 2025, 0)]
+    [InlineData("Example Extended T00", "Example", 2025, 0)]
     [InlineData("Red Cars [2009] T00", "Red Cars", 2009, 0)]
     [InlineData("Red Cars 2049", "Red Cars", 2003, 0)]
     [InlineData("Red Cars 3-C1 T00", "Red Cars 2", 2003, 0)]

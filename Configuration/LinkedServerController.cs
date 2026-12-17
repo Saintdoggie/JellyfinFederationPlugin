@@ -87,8 +87,8 @@ namespace Jellyfin.Plugin.Federation.Configuration
         [Authorize(Policy = "RequiresElevation")]
         public IActionResult CancelPending([FromRoute] string friendId)
         {
-            _links.Cancel(friendId);
-            return Ok(new { success = true });
+            return _links.Cancel(friendId) ? Ok(new { success = true })
+                : Ok(new { success = false, message = LinkedServerService.ConfirmAgain });
         }
 
         /// <summary>Admin: unlink (the friendship itself stays).</summary>
@@ -133,6 +133,25 @@ namespace Jellyfin.Plugin.Federation.Configuration
 
             var answer = _links.PeerVerify(caller, body);
             return answer.Error == "not-started" ? Conflict(answer) : Ok(answer);
+        }
+
+        /// <summary>Finish an approved pair, with a live check back to the configured friend.</summary>
+        [HttpPost("Peer/Linked/Confirm")]
+        [AllowAnonymous]
+        public async Task<IActionResult> Confirm([FromBody] LinkFinal? body, CancellationToken cancellationToken)
+        {
+            var caller = FederationTokenAuth.ResolveCaller(Request);
+            if (caller == null) return Unauthorized();
+            return Ok(await _links.PeerConfirmAsync(caller, body, cancellationToken).ConfigureAwait(false));
+        }
+
+        /// <summary>Check only the active finalization. This never starts or publishes a link.</summary>
+        [HttpPost("Peer/Linked/Witness")]
+        [AllowAnonymous]
+        public IActionResult Witness([FromBody] LinkFinal? body)
+        {
+            var caller = FederationTokenAuth.ResolveCaller(Request);
+            return caller == null ? Unauthorized() : Ok(_links.PeerWitness(caller, body));
         }
 
         /// <summary>Peer: this server's friends, for a linked server.</summary>

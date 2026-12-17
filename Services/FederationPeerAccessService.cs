@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Text.Json.Nodes;
 using Jellyfin.Plugin.Federation.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
@@ -23,6 +24,60 @@ namespace Jellyfin.Plugin.Federation.Services
     /// </summary>
     public class FederationPeerAccessService
     {
+        /// <summary>Owner gate for requests, live cache validation and replicas.
+        /// Pass a fresh authenticated direct row and the bound viewer, never a query
+        /// string. This does not grant a linked re-export or mint a token.</summary>
+        internal bool AuthorizeNative(RemoteServer friend, string? viewer, Guid itemId, FriendAccessPurpose purpose, string? mediaSourceId = null)
+        {
+            if (purpose == FriendAccessPurpose.Request && (!Guid.TryParse(viewer, out var subject) || subject == Guid.Empty)) return false;
+            if (!HasCurrentShare(friend, viewer, itemId, mediaSourceId, allowCompanion: false)) return false;
+            return purpose switch
+            {
+                FriendAccessPurpose.Request or FriendAccessPurpose.Discovery or FriendAccessPurpose.Playback => true,
+                FriendAccessPurpose.Download => IsDownloadAllowedForRemoteUser(friend, viewer),
+                FriendAccessPurpose.Replica => IsBulkDownloadAllowedForRemoteUser(friend, viewer),
+                _ => false
+            };
+        }
+
+        // Only after DirectStream or DirectImage validates a playback, session or image grant.
+        // Companion receives our media but never issues us a reciprocal credential.
+        internal bool AuthorizeIssuedMedia(RemoteServer friend, string? viewer, Guid itemId, string? mediaSourceId = null)
+            => HasCurrentShare(friend, viewer, itemId, mediaSourceId, allowCompanion: true);
+
+        private bool HasCurrentShare(RemoteServer friend, string? viewer, Guid itemId, string? mediaSourceId, bool allowCompanion)
+        {
+            var lease = new FriendPrivacyLease(friend);
+            var eligible = friend.Kind == ServerKind.Companion
+                ? allowCompanion
+                : friend.Kind == ServerKind.Jellyfin && !string.IsNullOrEmpty(friend.ApiKey);
+            return eligible && itemId != Guid.Empty && !friend.IsThroughLink && !string.IsNullOrWhiteSpace(friend.IssuedApiKey)
+                && Plugin.Instance?.Configuration.RemoteServers.Contains(friend) == true
+                && IsItemVisible(friend, viewer, itemId) && SourceVisible(friend, viewer, itemId, mediaSourceId) && lease.Current();
+        }
+
+        internal bool SourceVisible(RemoteServer peer, string? viewer, Guid item, string? mediaSourceId)
+        {
+            if (string.IsNullOrEmpty(mediaSourceId)) return true;
+            if (!Guid.TryParse(mediaSourceId, out var source)) return false;
+            return source == item || (IsItemVisible(peer, viewer, source) && _libraryManager.GetItemById(item) is Video video
+                && video.GetAlternateVersion(source)?.Id == source);
+        }
+
+        // Filter before compacting: compact wire rows no longer carry source IDs.
+        // Linked copies expose exactly the pinned original, never its other files.
+        internal void FilterSources(RemoteServer peer, string? viewer, Guid itemId, JsonObject item, bool originalOnly = false)
+        {
+            if (item["MediaSources"] is not JsonArray sources) return;
+            for (var i = sources.Count - 1; i >= 0; i--)
+            {
+                if (sources[i] is not JsonObject row || row["Id"] is not JsonValue value
+                    || !value.TryGetValue<string>(out var id) || !Guid.TryParse(id, out var source)
+                    || source == Guid.Empty || (source != itemId && (originalOnly || !SourceVisible(peer, viewer, itemId, id))))
+                    sources.RemoveAt(i);
+            }
+        }
+
         private readonly ILibraryManager _libraryManager;
 
         /// <summary>
@@ -41,6 +96,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public bool IsLibraryVisible(RemoteServer caller, string? remoteUserId, string libraryFolderId)
         {
+            if (!FriendPrivacyPolicy.LibraryActive(caller, libraryFolderId)) return false;
             if (!caller.ShareAllLibraries
                 && !(caller.SharedLibraryFolderIds ?? new System.Collections.Generic.List<string>())
                     .Any(id => IdsEqual(id, libraryFolderId)))
@@ -64,7 +120,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 // still browse into it; IsItemVisible is what actually filters
                 // which items inside it come back.
                 RemoteUserAccessMode.CertainItems => true,
-                _ => true
+                _ => false
             };
         }
 
@@ -103,6 +159,9 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public bool IsItemVisible(RemoteServer caller, string? remoteUserId, Guid itemId, string? libraryFolderId)
         {
+            if (caller.Privacy?.LibraryExpirations is not { Count: 0 })
+                return FriendPrivacyPolicy.LibraryActive(caller, libraryFolderId) && IsItemVisible(caller, remoteUserId, itemId);
+
             return IsItemVisible(
                 caller,
                 remoteUserId,
@@ -144,6 +203,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 return false;
             }
 
+            if (!FriendPrivacyPolicy.Active(caller)) return false;
+            // An expired collection cannot be bypassed via Share All, another parent,
+            // or a missing library association. Resolve only when deadlines exist.
+            if (caller.Privacy.LibraryExpirations is not { Count: 0 }
+                && (libraryFolderIds.Value.Count == 0 || !libraryFolderIds.Value.All(id => FriendPrivacyPolicy.LibraryActive(caller, id)))) return false;
             if (!caller.ShareAllLibraries
                 && !libraryFolderIds.Value.Any(folderId => (caller.SharedLibraryFolderIds ?? new System.Collections.Generic.List<string>())
                     .Any(id => IdsEqual(id, folderId))))
@@ -186,7 +250,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 RemoteUserAccessMode.CertainLibraries => libraryFolderIds.Value.Any(folderId =>
                     rule.LibraryFolderIds.Any(id => IdsEqual(id, folderId))),
                 RemoteUserAccessMode.CertainItems => IsItemOrAncestorListed(itemId, rule.ItemIds),
-                _ => true
+                _ => false
             };
         }
 
@@ -237,6 +301,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public bool IsDownloadAllowedForRemoteUser(RemoteServer caller, string? remoteUserId)
         {
+            if (!FriendPrivacyPolicy.Active(caller)) return false;
             if (string.IsNullOrWhiteSpace(remoteUserId))
             {
                 // Friend-level gate still applies; per-user gate is skipped when

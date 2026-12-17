@@ -239,4 +239,48 @@ public sealed class PeerCatalogWireTests
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
         }
     }
+
+    [Theory]
+    [InlineData("DirectorsCut", "Director's Cut")]
+    [InlineData("TheatricalCut", "Theatrical")]
+    [InlineData("ExtendedEdition", "Extended")]
+    [InlineData("AltEnding.B", "Alternate ending b")]
+    [InlineData("ExtendedEdition.DirectorsCut.AltEnding.B.DirectorsCut", "Alternate ending b + Director's Cut + Extended")]
+    public async Task FileEditionSurvivesCompactAndFullPages(string marker, string label)
+    {
+        async Task<MediaBrowser.Model.Dto.BaseItemDto> RoundTrip(string version)
+        {
+            var item = JsonNode.Parse(FullItem)!.AsObject();
+            item["MediaSources"]![0]!["Name"] = $"/private/secret-file.{version}.1080p.mkv";
+            var full = Assert.Single((await ParseAsync(Page(item.ToJsonString()), compress: false))!);
+            PeerCatalogWire.CompactItem(item);
+            var json = item.ToJsonString();
+            Assert.DoesNotContain("private", json);
+            Assert.DoesNotContain("secret-file", json);
+            var compact = Assert.Single((await ParseAsync(Page(json), compress: true))!);
+            Assert.Equal(Serialize(full), Serialize(compact));
+            return compact;
+        }
+
+        var marked = await RoundTrip(marker);
+        EditionMergeTests.AssertSeparateTimelines(marked, await RoundTrip("Remux"), await RoundTrip("Workprint.v2"));
+        Assert.Equal(label, Assert.Single(marked.MediaSources!).Name);
+        Assert.Equal(label, EditionIdentity.Label(label));
+        Assert.Equal(label, EditionIdentity.Label(EditionIdentity.Key(label)));
+    }
+
+    [Fact]
+    public async Task CompactEditionPreservesOnlyTheSafeCutNotTheSourceFilename()
+    {
+        var item = JsonNode.Parse(FullItem)!.AsObject();
+        item["MediaSources"]![0]!["Name"] = "/private/Film.Directors.Cut.mkv";
+        item["PrimaryImageAspectRatio"] = 0.65;
+        item["IndexNumberEnd"] = 4;
+        PeerCatalogWire.CompactItem(item);
+        Assert.DoesNotContain("private", item.ToJsonString());
+        var parsed = Assert.Single((await ParseAsync(Page(item.ToJsonString()), compress: true))!);
+        Assert.Equal("Director's Cut", Assert.Single(parsed.MediaSources!).Name);
+        Assert.Equal(0.65, parsed.PrimaryImageAspectRatio);
+        Assert.Equal(4, parsed.IndexNumberEnd);
+    }
 }

@@ -79,6 +79,7 @@ namespace Jellyfin.Plugin.Federation.Services
         private readonly MediaBrowser.Common.Net.INetworkManager? _network;
         private readonly PlaybackRouteMetrics? _routeMetrics;
         private readonly FederationBandwidthAllocator? _bandwidth;
+        private readonly MediaBrowser.Controller.SyncPlay.ISyncPlayManager? _sync;
         private readonly MediaBrowser.Controller.Session.ISessionManager? _sessions;
 
         // One on-screen explanation per device and title; players retry a refused request.
@@ -100,8 +101,10 @@ namespace Jellyfin.Plugin.Federation.Services
             MediaBrowser.Common.Net.INetworkManager? network = null,
             PlaybackRouteMetrics? routeMetrics = null,
             FederationBandwidthAllocator? bandwidth = null,
-            MediaBrowser.Controller.Session.ISessionManager? sessions = null)
+            MediaBrowser.Controller.Session.ISessionManager? sessions = null,
+            MediaBrowser.Controller.SyncPlay.ISyncPlayManager? sync = null)
         {
+            _sync = sync;
             _sessions = sessions;
             _bandwidth = bandwidth;
             _routeMetrics = routeMetrics;
@@ -241,6 +244,12 @@ namespace Jellyfin.Plugin.Federation.Services
             }
             if (!path.FetchedByReceiver)
             {
+                if (!handoff.Current)
+                {
+                    context.Result = new StatusCodeResult(StatusCodes.Status409Conflict);
+                    return;
+                }
+
                 if (path.StartsWork)
                 {
                     _handoffs.Record(playSessionId, handoff.ServerId);
@@ -312,6 +321,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 fetched = await WithStandbyAsync(context, path, handoff, fetched, relayPrefix, playSessionId).ConfigureAwait(false);
+                if (!handoff.Current)
+                {
+                    context.Result = new StatusCodeResult(StatusCodes.Status409Conflict);
+                    return;
+                }
                 if (handoff.ViaLink)
                 {
                     _logger.LogInformation("[Federation] {Kind} for {ItemId} handed to {Server}: it {Work}, and the video comes over the direct link to this home viewer", path.Kind, path.ItemId, handoff.ServerName, handoff.CopyPlay ? "repackages its file without converting (copy play)" : "converts");
@@ -617,6 +631,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 return null;
             }
 
+            var issuer = PeerPlaybackGrants.Issuer.Capture(server);
+            var pairing = PlaybackRecoverySessions.Pairing(server);
             var normalizedSourceId = string.IsNullOrEmpty(sourceId) ? item.Id.ToString("N") : sourceId;
             PeerPlaybackGrants.Grant? grant;
 
@@ -696,7 +712,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             if (grant == null
-                || !string.Equals(grant.ServerId, server.Id, StringComparison.OrdinalIgnoreCase)
+                || grant.Origin != issuer || !issuer.Matches(server)
                 || grant.RemoteItemId != source.RemoteItemId)
             {
                 if (copyPlay && path.Kind == RemoteMediaKind.HlsMaster)
@@ -707,7 +723,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 return null;
             }
 
-            var peerBase = RemoteServerClientFactory.EffectiveUrl(server).TrimEnd('/');
+            var peerBase = grant.Origin.PeerBase;
             var clientScheme = FederationDirectStreamRedirectFilter.RequestScheme(request);
             var playerSeesPeer = !path.FetchedByReceiver || path.Kind is RemoteMediaKind.HlsMaster or RemoteMediaKind.HlsVariant;
 
@@ -736,6 +752,15 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 // A web-server header (the friend's or ours) would make the browser
                 // refuse every segment; converted here, the video stays on this site.
+                return null;
+            }
+
+            // A grant refresh or header check may have outlived the sharing rule.
+            if (_federationManager.GetServer(source.ServerId) is not { Enabled: true } current
+                || PlaybackRecoverySessions.Pairing(current) != pairing || !grant.Origin.Matches(current)
+                || !_access.IsAllowed(current, user.Id, entry.MappingName, source.RemoteItemId)
+                || _federationManager.Cache.GetEntryByKey(key)?.GetSourcesSnapshot().Contains(source) != true)
+            {
                 return null;
             }
 
@@ -775,11 +800,15 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var nativePath = path.ToNativePath(source.RemoteItemId, path.MediaSourceId.HasValue ? remoteMediaSourceId : null);
+            if (!grant.Origin.Current()) return null;
             var url = $"{peerBase}/Plugins/Federation/Peer/Play/{Uri.EscapeDataString(grant.Token)}/{nativePath}{query}";
-            return new Handoff(url, server.Id, server.Name, user.Id, normalizedSourceId, peerBase, path.Kind, playerBase, viaLink, source.Bitrate is > 0 ? source.Bitrate : null)
+            return new Handoff(url, issuer.ServerId, server.Name, user.Id, normalizedSourceId, peerBase, path.Kind, playerBase, viaLink, source.Bitrate is > 0 ? source.Bitrate : null)
             {
                 Source = source,
                 Entry = entry,
+                ItemId = item.Id,
+                Origin = grant.Origin,
+                Pairing = pairing,
                 SubtitlesOnly = subtitlesOnly,
                 CopyPlay = copyPlay
             };
@@ -806,6 +835,22 @@ namespace Jellyfin.Plugin.Federation.Services
             return (null, FederationMediaSourceProvider.BuildSourceId(source));
         }
 
+        internal bool StandbyAllowed(Handoff original, FederatedSource other, string pairing)
+        {
+            if (original.UserId == Guid.Empty || _sync?.IsUserActive(original.UserId) != false
+                || original.Source is not { } source || original.Entry == null
+                || _federationManager.Cache.GetEntryByKey(original.Entry.Key) is not { } current
+                || string.Equals(other.ServerId, original.ServerId, StringComparison.OrdinalIgnoreCase)
+                || !HandoffStandby.MaySwitch(original.ItemId, original.SourceId, source, other)) return false;
+            var members = current.GetSourcesSnapshot();
+            bool Allowed(FederatedSource copy, string expected)
+                => members.Contains(copy) && _federationManager.GetServer(copy.ServerId) is
+                    { Kind: ServerKind.Jellyfin, Enabled: true, IsThroughLink: false } peer
+                    && !LinkCatalog.IsHiddenLinkedSource(peer) && PlaybackRecoverySessions.Pairing(peer) == expected
+                    && _access.IsAllowed(peer, original.UserId, current.MappingName, copy.RemoteItemId);
+            return Allowed(source, original.Pairing) && Allowed(other, pairing);
+        }
+
         /// <summary>
         /// The other friends' copies that could take over this play, in the cached
         /// order: enabled, reachable, converting for us, and allowed for the viewer
@@ -813,13 +858,14 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         private List<FederatedSource> OtherServers(Handoff handoff)
         {
-            if (handoff.Entry == null || handoff.Source == null)
+            if (handoff.Entry == null || handoff.Source == null || _sync?.IsUserActive(handoff.UserId) != false)
             {
                 return new List<FederatedSource>();
             }
 
             return handoff.Entry.GetSourcesSnapshot()
                 .Where(s => !string.Equals(s.ServerId, handoff.ServerId, StringComparison.OrdinalIgnoreCase)
+                    && HandoffStandby.MaySwitch(handoff.ItemId, handoff.SourceId, handoff.Source, s)
                     && !LinkCatalog.IsHiddenLinkedSource(_federationManager.GetServer(s.ServerId))
                     && FederationMediaSourceProvider.UsesRemoteTranscode(_federationManager.GetServer(s.ServerId)))
                 .GroupBy(s => s.ServerId, StringComparer.OrdinalIgnoreCase)
@@ -849,7 +895,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 var variantPath = path with { Kind = RemoteMediaKind.HlsVariant, Suffix = "main.m3u8" };
-                foreach (var other in OtherServers(handoff))
+                foreach (var other in OtherServers(handoff).Take(2))
                 {
                     if (!HandoffStandby.SameCut(handoff.Source, other))
                     {
@@ -863,7 +909,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
 
                     var standby = await ResolveAsync(context, variantPath, other, reserve: false, audioIndex).ConfigureAwait(false);
-                    if (standby == null || HandoffStandby.IsReduced(handoff.Url, standby.Url))
+                    if (standby == null || !standby.Current || !StandbyAllowed(handoff, other, standby.Pairing) || HandoffStandby.IsReduced(handoff.Url, standby.Url))
                     {
                         // Not converting for this viewer, or its link cannot carry
                         // this play at full quality.
@@ -910,7 +956,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             var request = context.HttpContext.Request;
             if (path.Kind != RemoteMediaKind.HlsMaster
-                || failed.Source == null
+                || failed.Source == null || !failed.Current
                 || !HandoffStandby.Wanted(Plugin.Instance?.Configuration)
                 || !HandoffStandby.AllowsAnotherCopy(request.Query))
             {
@@ -918,7 +964,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             FederationItemPersistenceService.SmartSelectionMemory.NoteFailure(failed.ServerId);
-            foreach (var other in OtherServers(failed))
+            foreach (var other in OtherServers(failed).Take(2))
             {
                 try
                 {
@@ -936,8 +982,14 @@ namespace Jellyfin.Plugin.Federation.Services
                         continue;
                     }
 
+                    if (!StandbyAllowed(failed, other, next.Pairing))
+                    {
+                        _bandwidth?.Release(next.ServerId, playSessionId);
+                        continue;
+                    }
+
                     var (fetched, status) = await FetchAsync(next, true, relayPrefix, context.HttpContext.RequestAborted, HandoffStandby.StartCooldown).ConfigureAwait(false);
-                    if (fetched != null)
+                    if (fetched != null && StandbyAllowed(failed, other, next.Pairing))
                     {
                         _logger.LogInformation("[Federation] {Failed} did not start {ItemId} (HTTP {Status}); starting it on {Server} instead", failed.ServerName, path.ItemId, failed.FailedStatus, next.ServerName);
                         return (fetched, next);
@@ -1104,6 +1156,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 byte[]? viaLinkBytes = null;
                 if (link != null)
                 {
+                    if (!handoff.Current) return (null, StatusCodes.Status409Conflict);
                     using var linkRequest = Make(true);
                     using var linkTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     linkTimeout.CancelAfter(wait);
@@ -1133,6 +1186,13 @@ namespace Jellyfin.Plugin.Federation.Services
                 peerTimeout.CancelAfter(wait);
                 for (var attempt = 0; ; attempt++)
                 {
+                    // Recheck before a link fallback or a fresh connection. A failed
+                    // request can outlive the friendship that issued this token.
+                    if (!handoff.Current)
+                    {
+                        viaLinkResponse?.Dispose();
+                        return (null, StatusCodes.Status409Conflict);
+                    }
                     using var request = Make(false);
                     if (attempt > 0)
                     {
@@ -1142,6 +1202,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     try
                     {
                         using var response = viaLinkResponse ?? await Send(request, peerTimeout.Token).ConfigureAwait(false);
+                        if (!handoff.Current) return (null, StatusCodes.Status409Conflict);
                         if (!response.IsSuccessStatusCode)
                         {
                             return (null, (int)response.StatusCode);
@@ -1151,6 +1212,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         var bytes = viaLinkBytes ?? (playlist
                             ? await HttpContentReader.ReadBytesAsync(response.Content, MaxPlaylistBytes, bodyToken).ConfigureAwait(false)
                             : await response.Content.ReadAsByteArrayAsync(bodyToken).ConfigureAwait(false));
+                        if (!handoff.Current) return (null, StatusCodes.Status409Conflict);
                         var contentType = response.Content.Headers.ContentType?.ToString() ?? "application/octet-stream";
                         if (playlist)
                         {
@@ -1196,6 +1258,11 @@ namespace Jellyfin.Plugin.Federation.Services
 
         internal sealed record Handoff(string Url, string ServerId, string ServerName, Guid UserId, string SourceId, string PeerBase, RemoteMediaKind Kind, string PlayerBase, bool ViaLink, long? SourceBitrate = null)
         {
+            public Guid ItemId { get; init; }
+            public string Pairing { get; init; } = string.Empty;
+            public PeerPlaybackGrants.Issuer? Origin { get; init; }
+            public bool Current => Origin != null && Origin.ServerId == ServerId && Origin.PeerBase == PeerBase && Origin.Current();
+
             /// <summary>Gets the copy this handoff plays.</summary>
             public FederatedSource? Source { get; init; }
 

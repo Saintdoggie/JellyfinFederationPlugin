@@ -673,13 +673,12 @@ def smoke():
             print('PEER PASS: friends\' viewers show on the owner\'s dashboard (name (friend), position, pause, stop), not for blocked viewers or with the owner\'s switch off; Playback Info connection; hardware shared', flush=True)
         stage = 'disable source'
         settings = qa.request(base, '/Plugins/Federation/Configuration', admin)
-        settings['RemoteServers'][0]['Enabled'] = False
-        qa.request(base, '/Plugins/Federation/Configuration', admin, settings)
+        toggle = f'/Plugins/Federation/Servers/{friend}?setEnabled='
+        qa.request(base, toggle + 'false', admin, settings['RemoteServers'][0], method='PUT')
         qa.request(base, old_proxy_path, viewer, expected=403, raw=True)
         refreshed()
         qa.check(not movies(base, admin) and not movies(base, viewer), 'Disabled source remains visible')
-        settings['RemoteServers'][0]['Enabled'] = True
-        qa.request(base, '/Plugins/Federation/Configuration', admin, settings)
+        qa.request(base, toggle + 'true', admin, settings['RemoteServers'][0], method='PUT')
         qa.wait_for(refreshed, 'Reenabled source did not return')
         resume_path = None
         if not OLD_SOURCE:

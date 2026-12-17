@@ -70,8 +70,18 @@ public sealed class LinkedServerServiceTests
     {
         public List<(HttpMethod Method, string Path, string? Body, string? OwnerKey)> Calls { get; } = new();
 
-        public Func<string, string?, (HttpStatusCode, string)> Answer { get; set; } = (_, _) => (HttpStatusCode.OK, "{\"ok\":true}");
+        public string Attempt { get; } = Guid.NewGuid().ToString("N");
+        public Func<string, string?, (HttpStatusCode, string)> Answer { get; set; }
 
+        public Handler()
+        {
+            Answer = (path, _) => path.EndsWith("/Friends", StringComparison.Ordinal)
+                ? (HttpStatusCode.OK, "[]")
+                : (HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new { ok = true, attempt = Attempt }));
+        }
+
+        public TaskCompletionSource? VerificationSent { get; set; }
+        public Task DeliverVerification { get; set; } = Task.CompletedTask;
         private Task _beforeReply = Task.CompletedTask;
 
         public TaskCompletionSource HoldReply()
@@ -81,11 +91,18 @@ public sealed class LinkedServerServiceTests
             return reply;
         }
 
+        public void AllowNewReplies() => _beforeReply = Task.CompletedTask;
+
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var body = request.Content == null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
             request.Headers.TryGetValues(RemoteServerClient.OwnerKeyHeader, out var keys);
             Calls.Add((request.Method, request.RequestUri!.AbsolutePath, body, keys?.FirstOrDefault()));
+            if (request.RequestUri!.AbsolutePath.EndsWith("/Verify", StringComparison.Ordinal))
+            {
+                VerificationSent?.TrySetResult();
+                await DeliverVerification.WaitAsync(cancellationToken);
+            }
             var (status, text) = Answer(request.RequestUri!.AbsolutePath, body);
             await _beforeReply.WaitAsync(cancellationToken);
             return new HttpResponseMessage(status) { Content = new StringContent(text, Encoding.UTF8, "application/json") };
@@ -125,6 +142,15 @@ public sealed class LinkedServerServiceTests
             UtcNow = () => Now,
             AfterImport = (_, _) => Task.CompletedTask
         };
+        var standard = handler.Answer;
+        handler.Answer = (path, body) =>
+        {
+            if (!path.EndsWith("/Confirm", StringComparison.Ordinal)) return standard(path, body);
+            var message = System.Text.Json.JsonSerializer.Deserialize<LinkFinal>(body!, System.Text.Json.JsonSerializerOptions.Web)!;
+            var current = Assert.Single(Plugin.Instance!.Configuration.RemoteServers);
+            Assert.True(service.PeerWitness(current, message).Ok);
+            return (HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(new { ok = true, linked = true, attempt = handler.Attempt }));
+        };
         return (service, handler);
     }
 
@@ -157,6 +183,362 @@ public sealed class LinkedServerServiceTests
         Assert.Contains("https", LinkedServerService.CannotLink(plain)!);
     }
 
+    [Theory]
+    [InlineData("replace")]
+    [InlineData("change")]
+    [InlineData("cancel")]
+    public async Task LinkVerificationDoesNotCommitAcrossAChangedPairingOrCancellation(string change)
+    {
+        using var plugin = new RealPluginInstance();
+        var friend = Friend("B");
+        plugin.Configuration.RemoteServers.Add(friend);
+        var (service, handler) = NewService();
+        Assert.True((await service.StartAsync(friend.Id, default)).Ok);
+        var incoming = new LinkVerifyBody { Attempt = handler.Attempt, Code = Assert.Single(service.Status()).Code, Key = FederationTokenAuth.GenerateToken() };
+        Assert.True(service.PeerVerify(friend, incoming).Ok);
+        var release = handler.HoldReply();
+        var verifying = service.EnterCodeAsync(friend.Id, "654321", default);
+        Assert.False(verifying.IsCompleted);
+        if (change == "replace") plugin.Configuration.RemoteServers[0] = friend.WithEndpoint("https://new.example", FederationTokenAuth.GenerateToken());
+        else if (change == "change") friend.Url = "https://new.example";
+        else service.Cancel(friend.Id);
+        release.TrySetResult();
+        Assert.False((await verifying).Ok);
+        Assert.False(friend.Linked);
+        Assert.False(Assert.Single(plugin.Configuration.RemoteServers).Linked);
+        Assert.False(service.PeerVerify(plugin.Configuration.RemoteServers[0], incoming).Ok);
+    }
+
+    [Theory]
+    [InlineData("rotate")]
+    [InlineData("restart")]
+    [InlineData("expire")]
+    public async Task LinkVerificationResultCannotConsumeANewerOrInvalidAttempt(string change)
+    {
+        using var plugin = new RealPluginInstance();
+        var friend = Friend("B");
+        plugin.Configuration.RemoteServers.Add(friend);
+        var (service, handler) = NewService();
+        Assert.True((await service.StartAsync(friend.Id, default)).Ok);
+        var incoming = new LinkVerifyBody { Attempt = handler.Attempt, Code = Assert.Single(service.Status()).Code, Key = FederationTokenAuth.GenerateToken() };
+        Assert.True(service.PeerVerify(friend, incoming).Ok);
+        var release = handler.HoldReply();
+        var stale = service.EnterCodeAsync(friend.Id, "654321", default);
+        Assert.False(stale.IsCompleted);
+        Task<(bool Ok, string Message)>? newer = null;
+        if (change == "rotate") friend.IssuedApiKey = FederationTokenAuth.GenerateToken();
+        else if (change == "expire") service.UtcNow = () => Now.AddDays(1);
+        else newer = service.StartAsync(friend.Id, default);
+        release.TrySetResult();
+        Assert.False((await stale).Ok);
+        Assert.False(friend.Linked);
+        if (newer != null)
+        {
+            Assert.True((await newer).Ok);
+            Assert.NotNull(Assert.Single(service.Status()).Code);
+        }
+        else Assert.Empty(service.Status());
+    }
+
+    [Fact]
+    public async Task PendingLinkDoesNotCarryTheOtherSidesApprovalToTheNewEndpoint()
+    {
+        using var plugin = new RealPluginInstance();
+        var friend = Friend("B");
+        plugin.Configuration.RemoteServers.Add(friend);
+        var (service, handler) = NewService();
+        Assert.True((await service.StartAsync(friend.Id, default)).Ok);
+        var approved = new LinkVerifyBody { Attempt = handler.Attempt, Code = Assert.Single(service.Status()).Code, Key = FederationTokenAuth.GenerateToken() };
+        Assert.True(service.PeerVerify(friend, approved).Ok);
+        plugin.Configuration.RemoteServers[0] = friend.WithEndpoint("https://new.example", FederationTokenAuth.GenerateToken());
+        Assert.False((await service.EnterCodeAsync(friend.Id, "654321", default)).Ok);
+        Assert.Single(handler.Calls);
+        Assert.Empty(service.Status());
+        Assert.False(plugin.Configuration.RemoteServers[0].Linked);
+    }
+
+    private sealed class LinkWire
+    {
+        public bool DropRequest { get; set; }
+        public bool DropConfirm { get; set; }
+        public bool LoseAcknowledgement { get; set; }
+        public bool DropWitness { get; set; }
+
+        public LinkWire(LinkedServerService a, LinkedServerService b, Handler outboundA, Handler outboundB,
+            RemoteServer bOnA, RemoteServer aOnB)
+        {
+            outboundA.Answer = (path, body) => Answer(b, aOnB, path, body);
+            outboundB.Answer = (path, body) => Answer(a, bOnA, path, body);
+        }
+
+        private (HttpStatusCode, string) Answer(LinkedServerService remote, RemoteServer caller, string path, string? body)
+        {
+            if (path.EndsWith("/Request", StringComparison.Ordinal))
+            {
+                if (DropRequest) return (HttpStatusCode.ServiceUnavailable, "{}");
+                remote.PeerRequested(caller);
+                return (HttpStatusCode.OK, "{\"ok\":true}");
+            }
+            if (path.EndsWith("/Confirm", StringComparison.Ordinal) || path.EndsWith("/Witness", StringComparison.Ordinal))
+            {
+                bool confirming = path.EndsWith("/Confirm", StringComparison.Ordinal);
+                if (confirming ? DropConfirm : DropWitness) return (HttpStatusCode.ServiceUnavailable, "{}");
+                var proposal = System.Text.Json.JsonSerializer.Deserialize<LinkFinal>(body!, System.Text.Json.JsonSerializerOptions.Web);
+                var result = confirming ? remote.PeerConfirmAsync(caller, proposal, default).GetAwaiter().GetResult()
+                    : remote.PeerWitness(caller, proposal);
+                if (confirming && LoseAcknowledgement) return (HttpStatusCode.ServiceUnavailable, "{}");
+                return (HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(result));
+            }
+            if (!path.EndsWith("/Verify", StringComparison.Ordinal)) return (HttpStatusCode.OK, "[]");
+            var incoming = System.Text.Json.JsonSerializer.Deserialize<LinkVerifyBody>(body!, System.Text.Json.JsonSerializerOptions.Web);
+            var reply = remote.PeerVerify(caller, incoming);
+            return (HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(reply));
+        }
+    }
+
+    [Theory]
+    [InlineData("request")]
+    [InlineData("witness")]
+    [InlineData("ack")]
+    public async Task InterruptedFinalApprovalCanRetryOnlyTheOriginalPair(string failure)
+    {
+        using var plugin = new RealPluginInstance();
+        var bOnA = Friend("B", "https://b.example");
+        var aOnB = Friend("A", "https://a.example");
+        plugin.Configuration.RemoteServers.AddRange([bOnA, aOnB]);
+        var (a, outboundA) = NewService();
+        var (b, outboundB) = NewService();
+        var wire = new LinkWire(a, b, outboundA, outboundB, bOnA, aOnB);
+        Assert.True((await a.StartAsync(bOnA.Id, default)).Ok);
+        Assert.True((await b.StartAsync(aOnB.Id, default)).Ok);
+        Assert.True((await a.EnterCodeAsync(bOnA.Id, Assert.Single(b.Status()).Code, default)).Ok);
+        wire.DropConfirm = failure == "request";
+        wire.DropWitness = failure == "witness";
+        wire.LoseAcknowledgement = failure == "ack";
+        var code = Assert.Single(a.Status()).Code;
+        Assert.False((await b.EnterCodeAsync(aOnB.Id, code, default)).Ok);
+        Assert.False(aOnB.Linked);
+        if (failure != "ack") Assert.False(bOnA.Linked);
+        Assert.False(LinkedServerService.IsLinkedCaller(aOnB, bOnA.LinkKey));
+        if (failure == "ack")
+        {
+            Assert.False(b.Cancel(aOnB.Id));
+            Assert.False((await b.StartAsync(aOnB.Id, default)).Ok);
+        }
+        wire.DropConfirm = wire.DropWitness = wire.LoseAcknowledgement = false;
+        Assert.True((await b.EnterCodeAsync(aOnB.Id, null, default)).Ok);
+        Assert.True(aOnB.Linked && bOnA.Linked);
+        Assert.True(bOnA.LinkKey == aOnB.IssuedLinkKey && aOnB.LinkKey == bOnA.IssuedLinkKey);
+    }
+
+    [Theory]
+    [InlineData("lost-ack", false)]
+    [InlineData("lost-confirm", false)]
+    [InlineData("incoming-only", false)]
+    [InlineData("incoming-only", true)]
+    [InlineData("outgoing-only", false)]
+    public async Task DelayedVerifySuccessCannotDisplaceRestartedPeer(string stage, bool priorApproval)
+    {
+        using var plugin = new RealPluginInstance();
+        var bOnA = Friend("B", "https://b.example");
+        var aOnB = Friend("A", "https://a.example");
+        plugin.Configuration.RemoteServers.AddRange([bOnA, aOnB]);
+        var (a, outboundA) = NewService();
+        var (b, outboundB) = NewService();
+        var wire = new LinkWire(a, b, outboundA, outboundB, bOnA, aOnB);
+        Assert.True((await a.StartAsync(bOnA.Id, default)).Ok);
+        Assert.True((await b.StartAsync(aOnB.Id, default)).Ok);
+        var codeA = Assert.Single(a.Status()).Code;
+        // Also exercise a received approval changing from B1 to B2 in flight,
+        // without a newer outbound Verify to invalidate the old reply.
+        if (priorApproval) Assert.True((await b.EnterCodeAsync(aOnB.Id, codeA, default)).Ok);
+
+        // B1 processed Verify successfully; only the return trip is delayed.
+        var release = outboundA.HoldReply();
+        var stale = a.EnterCodeAsync(bOnA.Id, Assert.Single(b.Status()).Code, default);
+        Assert.True(Assert.Single(b.Status()).IAcceptedTheirEntry);
+        Assert.False(stale.IsCompleted);
+        outboundA.AllowNewReplies();
+        Assert.True(b.Cancel(aOnB.Id));
+        wire.DropRequest = true;
+        Assert.True((await b.StartAsync(aOnB.Id, default)).Ok);
+        var codeB2 = Assert.Single(b.Status()).Code;
+        if (stage != "outgoing-only") Assert.True((await b.EnterCodeAsync(aOnB.Id, codeA, default)).Ok);
+        wire.LoseAcknowledgement = stage == "lost-ack";
+        wire.DropConfirm = stage == "lost-confirm";
+        if (stage != "incoming-only")
+        {
+            var current = await a.EnterCodeAsync(bOnA.Id, codeB2, default);
+            Assert.Equal(stage == "outgoing-only", current.Ok);
+        }
+        Assert.Equal(stage == "lost-ack", aOnB.Linked);
+        Assert.False(bOnA.Linked);
+
+        release.SetResult();
+        var late = await stale.WaitAsync(TimeSpan.FromSeconds(5));
+        var pending = Assert.Single(a.Status(), s => s.FriendId == bOnA.Id);
+        Assert.Equal(stage != "outgoing-only", pending.IAcceptedTheirEntry);
+        Assert.Equal(stage != "incoming-only", pending.TheyAcceptedMyEntry);
+        Assert.False(late.Ok);
+        if (stage == "lost-ack") Assert.False(a.Cancel(bOnA.Id));
+
+        wire.LoseAcknowledgement = wire.DropConfirm = false;
+        var result = stage == "outgoing-only"
+            ? await b.EnterCodeAsync(aOnB.Id, codeA, default)
+            : await a.EnterCodeAsync(bOnA.Id, stage == "incoming-only" ? codeB2 : null, default);
+        Assert.True(result.Ok);
+        Assert.True(bOnA.Linked && aOnB.Linked);
+        Assert.True(bOnA.LinkKey == aOnB.IssuedLinkKey && aOnB.LinkKey == bOnA.IssuedLinkKey);
+    }
+
+    [Fact]
+    public async Task DelayedFinalRequestCannotActivateACancelledSender()
+    {
+        using var plugin = new RealPluginInstance();
+        var bOnA = Friend("B", "https://b.example");
+        var aOnB = Friend("A", "https://a.example");
+        plugin.Configuration.RemoteServers.AddRange([bOnA, aOnB]);
+        var (a, outboundA) = NewService();
+        var (b, outboundB) = NewService();
+        var wire = new LinkWire(a, b, outboundA, outboundB, bOnA, aOnB);
+        Assert.True((await a.StartAsync(bOnA.Id, default)).Ok);
+        Assert.True((await b.StartAsync(aOnB.Id, default)).Ok);
+        Assert.True((await a.EnterCodeAsync(bOnA.Id, Assert.Single(b.Status()).Code, default)).Ok);
+        var delivery = outboundB.Answer;
+        outboundB.Answer = (path, body) =>
+        {
+            if (path.EndsWith("/Confirm", StringComparison.Ordinal)) Assert.True(b.Cancel(aOnB.Id));
+            return delivery(path, body);
+        };
+        Assert.False((await b.EnterCodeAsync(aOnB.Id, Assert.Single(a.Status()).Code, default)).Ok);
+        Assert.True(outboundA.Calls.Any(c => c.Path.EndsWith("/Witness", StringComparison.Ordinal)));
+        Assert.False(aOnB.Linked || bOnA.Linked);
+        Assert.Empty(bOnA.IssuedLinkKey);
+        Assert.Empty(aOnB.IssuedLinkKey);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancellingEitherEndRequiresTwoApprovalsForTheSamePairOfAttempts(bool loseRestartNotice)
+    {
+        using var plugin = new RealPluginInstance();
+        var bOnA = Friend("B", "https://b.example");
+        var aOnB = Friend("A", "https://a.example");
+        plugin.Configuration.RemoteServers.AddRange([bOnA, aOnB]);
+        var (a, outboundA) = NewService();
+        var (b, outboundB) = NewService();
+        var wire = new LinkWire(a, b, outboundA, outboundB, bOnA, aOnB);
+        Assert.True((await a.StartAsync(bOnA.Id, default)).Ok);
+        Assert.True((await b.StartAsync(aOnB.Id, default)).Ok);
+        Assert.True((await a.EnterCodeAsync(bOnA.Id, Assert.Single(b.Status()).Code, default)).Ok);
+        Assert.False(bOnA.Linked || aOnB.Linked);
+        b.Cancel(aOnB.Id);
+        wire.DropRequest = loseRestartNotice;
+        Assert.True((await b.StartAsync(aOnB.Id, default)).Ok);
+        var entered = await b.EnterCodeAsync(aOnB.Id, Assert.Single(a.Status()).Code, default);
+        Assert.False(bOnA.Linked || aOnB.Linked);
+        Assert.True(entered.Ok);
+        Assert.False(Assert.Single(a.Status()).TheyAcceptedMyEntry);
+        Assert.True((await a.EnterCodeAsync(bOnA.Id, Assert.Single(b.Status()).Code, default)).Ok);
+        Assert.True(bOnA.Linked && aOnB.Linked);
+        Assert.True(bOnA.LinkKey == aOnB.IssuedLinkKey && aOnB.LinkKey == bOnA.IssuedLinkKey);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReviewDelayedReciprocalApprovalAfterPeerRestart(bool dropNotice)
+    {
+        using var plugin = new RealPluginInstance();
+        var bOnA = Friend("B", "https://b.example");
+        var aOnB = Friend("A", "https://a.example");
+        plugin.Configuration.RemoteServers.AddRange([bOnA, aOnB]);
+        var (a, outboundA) = NewService();
+        var (b, outboundB) = NewService();
+        var wire = new LinkWire(a, b, outboundA, outboundB, bOnA, aOnB);
+        Assert.True((await a.StartAsync(bOnA.Id, default)).Ok);
+        Assert.True((await b.StartAsync(aOnB.Id, default)).Ok);
+        Assert.True((await a.EnterCodeAsync(bOnA.Id, Assert.Single(b.Status()).Code, default)).Ok);
+        Assert.False(bOnA.Linked || aOnB.Linked);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        outboundB.VerificationSent = sent;
+        outboundB.DeliverVerification = release.Task;
+        var reciprocal = b.EnterCodeAsync(aOnB.Id, Assert.Single(a.Status()).Code, default);
+        await sent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(reciprocal.IsCompleted);
+        b.Cancel(aOnB.Id);
+        wire.DropRequest = dropNotice;
+        Assert.True((await b.StartAsync(aOnB.Id, default)).Ok);
+        release.SetResult();
+        Assert.False((await reciprocal.WaitAsync(TimeSpan.FromSeconds(5))).Ok);
+        Assert.False(aOnB.Linked);
+        Assert.False(bOnA.Linked, "The non-restarted peer committed a cancelled attempt");
+        Assert.Empty(bOnA.IssuedLinkKey);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReviewRestartOnTheSideThatEnteredFirst(bool dropNotice)
+    {
+        using var plugin = new RealPluginInstance();
+        var bOnA = Friend("B", "https://b.example");
+        var aOnB = Friend("A", "https://a.example");
+        plugin.Configuration.RemoteServers.AddRange([bOnA, aOnB]);
+        var (a, outboundA) = NewService();
+        var (b, outboundB) = NewService();
+        var wire = new LinkWire(a, b, outboundA, outboundB, bOnA, aOnB);
+        Assert.True((await a.StartAsync(bOnA.Id, default)).Ok);
+        Assert.True((await b.StartAsync(aOnB.Id, default)).Ok);
+        Assert.True((await a.EnterCodeAsync(bOnA.Id, Assert.Single(b.Status()).Code, default)).Ok);
+        Assert.False(bOnA.Linked || aOnB.Linked);
+        a.Cancel(bOnA.Id);
+        wire.DropRequest = dropNotice;
+        Assert.True((await a.StartAsync(bOnA.Id, default)).Ok);
+        var first = await b.EnterCodeAsync(aOnB.Id, Assert.Single(a.Status()).Code, default);
+        Assert.False(bOnA.Linked || aOnB.Linked);
+        var second = await a.EnterCodeAsync(bOnA.Id, Assert.Single(b.Status()).Code, default);
+        Assert.True(bOnA.Linked == aOnB.Linked,
+            $"Attempt diverged: first acknowledged={first.Ok}; second acknowledged={second.Ok}; A linked={bOnA.Linked}; B linked={aOnB.Linked}");
+        Assert.True(bOnA.Linked && aOnB.Linked);
+        Assert.True(bOnA.LinkKey == aOnB.IssuedLinkKey && aOnB.LinkKey == bOnA.IssuedLinkKey);
+    }
+
+    [Fact]
+    public async Task LinkApprovalNeedsAnAttemptFromBothServers()
+    {
+        using var plugin = new RealPluginInstance();
+        var friend = Friend("B");
+        plugin.Configuration.RemoteServers.Add(friend);
+        var (service, handler) = NewService();
+        Assert.True((await service.StartAsync(friend.Id, default)).Ok);
+        handler.Answer = (_, _) => (HttpStatusCode.OK, "{\"ok\":true}");
+        Assert.False((await service.EnterCodeAsync(friend.Id, "654321", default)).Ok);
+        var unbound = new LinkVerifyBody { Code = Assert.Single(service.Status()).Code, Key = FederationTokenAuth.GenerateToken() };
+        Assert.False(service.PeerVerify(friend, unbound).Ok);
+        Assert.False(friend.Linked);
+    }
+
+    [Fact]
+    public async Task RestartNoticeDuringVerificationDiscardsTheLateAnswer()
+    {
+        using var plugin = new RealPluginInstance();
+        var friend = Friend("B");
+        plugin.Configuration.RemoteServers.Add(friend);
+        var (service, handler) = NewService();
+        Assert.True((await service.StartAsync(friend.Id, default)).Ok);
+        var release = handler.HoldReply();
+        var verifying = service.EnterCodeAsync(friend.Id, "654321", default);
+        Assert.False(verifying.IsCompleted);
+        service.PeerRequested(friend);
+        release.SetResult();
+        Assert.False((await verifying).Ok);
+        Assert.False(Assert.Single(service.Status()).TheyAcceptedMyEntry);
+        Assert.False(friend.Linked);
+    }
+
     [Fact]
     public async Task BothCodesMustBeAccepted_ThenTheLinkIsMadeWithTwoFreshKeys()
     {
@@ -164,7 +546,7 @@ public sealed class LinkedServerServiceTests
         var friend = Friend("B");
         Plugin.Instance!.Configuration.RemoteServers.Add(friend);
         var (service, handler) = NewService();
-        handler.Answer = (path, _) => path.EndsWith("/Friends", StringComparison.Ordinal) ? (HttpStatusCode.OK, "[]") : (HttpStatusCode.OK, "{\"ok\":true}");
+
 
         // Without clicking Link here first, neither a peer's entry nor ours counts.
         Assert.Equal("not-started", service.PeerVerify(friend, new LinkVerifyBody { Code = "123456", Key = FederationTokenAuth.GenerateToken() }).Error);
@@ -185,9 +567,12 @@ public sealed class LinkedServerServiceTests
 
         // The friend's admin types our code.
         var theirKey = FederationTokenAuth.GenerateToken();
-        var answer = service.PeerVerify(friend, new LinkVerifyBody { Code = status.Code, Key = theirKey });
+        var answer = service.PeerVerify(friend, new LinkVerifyBody { Attempt = handler.Attempt, Code = status.Code, Key = theirKey });
         Assert.True(answer.Ok);
-        Assert.True(answer.Linked);
+        Assert.False(answer.Linked);
+        Assert.False(friend.Linked);
+        Assert.Empty(friend.IssuedLinkKey);
+        Assert.True((await service.EnterCodeAsync(friend.Id, "654321", default)).Ok);
         Assert.True(friend.Linked);
         Assert.Equal(theirKey, friend.LinkKey);
         Assert.Equal(64, friend.IssuedLinkKey.Length);
@@ -289,6 +674,36 @@ public sealed class LinkedServerServiceTests
     }
 
     [Fact]
+    public async Task ChangingBorrowedEndpointPublishesANewRowAndPreservesLocalChoices()
+    {
+        using var plugin = new RealPluginInstance();
+        var config = Plugin.Instance!.Configuration;
+        config.LocalFederationId = "self";
+        var linked = Friend("Linked"); linked.Linked = true;
+        config.RemoteServers.Add(linked);
+        var (service, _) = NewService();
+        var c = new LinkedFriend { FederationId = "fed-c", Name = "C", Url = "https://initial.example", Key = FederationTokenAuth.GenerateToken() };
+        Assert.Equal(1, await service.ApplyAsync(linked, [c], CancellationToken.None));
+        var prior = Assert.Single(config.RemoteServers, s => s.IsThroughLink);
+        var first = prior.Url;
+        var firstKey = prior.ApiKey;
+        prior.Enabled = false;
+        prior.Priority = 17;
+        c.Url = "https://changed.example";
+        c.Key = FederationTokenAuth.GenerateToken();
+        Assert.Equal(1, await service.ApplyAsync(linked, [c], CancellationToken.None));
+        var current = Assert.Single(config.RemoteServers, s => s.IsThroughLink);
+        Assert.Equal(prior.Id, current.Id);
+        Assert.Equal(c.Url, current.Url);
+        Assert.Equal(first, prior.Url);
+        Assert.True(firstKey == prior.ApiKey && current.ApiKey == c.Key);
+        Assert.False(current.Enabled);
+        Assert.Equal(17, current.Priority);
+        Assert.Equal(prior.SharingRevision, current.SharingRevision);
+        Assert.Equal(0, await service.ApplyAsync(linked, [c], CancellationToken.None));
+    }
+
+    [Fact]
     public async Task Import_AddsUpdatesAndRemovesFriendsThroughTheLink_DirectFriendsWin()
     {
         using var plugin = new RealPluginInstance();
@@ -314,7 +729,7 @@ public sealed class LinkedServerServiceTests
         Assert.Contains(mapping.RemoteLibrarySources, s => s.ServerId == row.Id && s.RemoteLibraryId == "m1");
         Assert.Equal(direct.ApiKey, config.RemoteServers.Single(s => s.Id == direct.Id).ApiKey);
 
-        // Same list again: nothing changes. A new key: updated in place.
+        // Same list again: nothing changes. A new key retains the server ID.
         Assert.Equal(0, await service.ApplyAsync(linked, new[] { c }, CancellationToken.None));
         c.Key = new string('d', 64);
         Assert.Equal(1, await service.ApplyAsync(linked, new[] { c }, CancellationToken.None));
@@ -324,6 +739,71 @@ public sealed class LinkedServerServiceTests
         Assert.Equal(1, await service.ApplyAsync(linked, Array.Empty<LinkedFriend>(), CancellationToken.None));
         Assert.DoesNotContain(config.RemoteServers, s => s.IsThroughLink);
         Assert.DoesNotContain(mapping.RemoteLibrarySources, s => s.ServerId == row.Id);
+    }
+
+    [Fact]
+    public async Task LinkApprovalsCanFinishOnAnIdenticalPairingAfterSettingsSave()
+    {
+        using var plugin = new RealPluginInstance();
+        var friend = Friend("B");
+        plugin.Configuration.RemoteServers.Add(friend);
+        var (service, handler) = NewService();
+        Assert.True((await service.StartAsync(friend.Id, default)).Ok);
+        var incoming = new LinkVerifyBody { Attempt = handler.Attempt, Code = Assert.Single(service.Status()).Code, Key = FederationTokenAuth.GenerateToken() };
+        Assert.True(service.PeerVerify(friend, incoming).Ok);
+        var release = handler.HoldReply();
+        var verifying = service.EnterCodeAsync(friend.Id, "654321", default);
+        Assert.False(verifying.IsCompleted);
+        var current = friend.WithEndpoint(friend.Url, friend.ApiKey);
+        plugin.Configuration.RemoteServers[0] = current;
+        release.TrySetResult();
+        Assert.True((await verifying).Ok);
+        Assert.True(current.Linked);
+        Assert.False(friend.Linked);
+        Assert.True(current.LinkKey == incoming.Key);
+        Assert.False(string.IsNullOrEmpty(current.IssuedLinkKey));
+    }
+
+    [Fact]
+    public async Task OldDirectionConfirmationCannotClaimAgreementForTheReplacement()
+    {
+        using var plugin = new RealPluginInstance();
+        var linked = LinkedPeer(plugin.Configuration);
+        var (service, handler) = NewService();
+        var release = handler.HoldReply();
+        var change = service.SetDirectionAsync(linked.Id, (int)LinkCatalogDirection.OnlyMineGoes, default);
+        Assert.Single(handler.Calls);
+        var current = linked.WithEndpoint("https://changed.example", FederationTokenAuth.GenerateToken());
+        plugin.Configuration.RemoteServers[0] = current;
+        release.TrySetResult();
+        Assert.False((await change).Ok);
+        Assert.Null(current.LinkCatalogPeer);
+        Assert.Equal(LinkCatalogDirection.OnlyMineGoes, current.LinkCatalog);
+    }
+
+    [Fact]
+    public async Task RetiredEndpointCannotApplyDirectionOrPruneBorrowedFriends()
+    {
+        using var plugin = new RealPluginInstance();
+        var linked = LinkedPeer(plugin.Configuration);
+        var (service, handler) = NewService();
+        var peer = Friend("C", "https://c.example");
+        peer.ViaLinkedServerId = linked.Id;
+        plugin.Configuration.RemoteServers.Add(peer);
+        var release = handler.HoldReply();
+        handler.Answer = (path, _) => (HttpStatusCode.OK, path.EndsWith("/Status", StringComparison.Ordinal) ? "{\"direction\":2}" : "[]");
+        var status = service.RefreshStatusAsync(linked, default);
+        var import = service.ImportFromAsync(linked, default);
+        Assert.Equal(2, handler.Calls.Count);
+        var current = linked.WithEndpoint("https://changed.example", FederationTokenAuth.GenerateToken());
+        plugin.Configuration.RemoteServers[0] = current;
+        release.TrySetResult();
+        await Task.WhenAll(status, import);
+        Assert.Null(await status);
+        Assert.Equal(-1, await import);
+        Assert.Contains(peer, plugin.Configuration.RemoteServers);
+        Assert.Null(current.LinkCatalogPeer);
+        Assert.False((await service.PeerSetDirectionAsync(linked, new LinkDirectionBody { Direction = 1 })).Ok);
     }
 
     [Fact]

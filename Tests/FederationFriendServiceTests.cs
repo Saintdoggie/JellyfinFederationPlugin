@@ -180,6 +180,126 @@ public class FederationFriendServiceTests : IDisposable
         Assert.True(_plugin.Configuration.RemoteServers.Single(s => s.Url == "http://dan.example").ShareAllLibraries);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConfirmationCannotRenewAReplacedOrEditedFriend(bool replace)
+    {
+        var peer = new RemoteServer { Url = "https://old.example", ApiKey = FederationTokenAuth.GenerateToken(),
+            IssuedApiKey = FederationTokenAuth.GenerateToken(), FederationId = Guid.NewGuid().ToString("N") };
+        var config = _plugin.Configuration;
+        config.RemoteServers.Add(peer);
+        var offered = FederationTokenAuth.GenerateToken();
+        var request = new FriendRequest { Id = "incoming-reconnect", ReplacesServerId = peer.Id,
+            RemoteServerUrl = peer.Url, RemoteServerId = peer.FederationId, ApiKey = offered };
+        config.IncomingFriendRequests.Add(request);
+        var callbacks = 0;
+        UseFakeHttp(_ =>
+        {
+            callbacks++;
+            if (replace) config.RemoteServers[0] = peer.WithEndpoint("https://other.example", FederationTokenAuth.GenerateToken());
+            else peer.Url = "https://other.example";
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+        Assert.False((await _service.AcceptFriendRequestAsync(request.Id, default)).Success);
+        Assert.Equal(1, callbacks);
+        Assert.Same(request, Assert.Single(config.IncomingFriendRequests));
+        Assert.False(config.RemoteServers[0].ApiKey == offered);
+        // A retry must not send the old pending approval to the new address.
+        Assert.False((await _service.AcceptFriendRequestAsync(request.Id, default)).Success);
+        Assert.Equal(1, callbacks);
+    }
+
+    [Theory]
+    [InlineData("path")]
+    [InlineData("credentials")]
+    [InlineData("removed")]
+    public async Task OutgoingReconnectRequiresTheSameFriendAtConfirmation(string change)
+    {
+        var friend = new RemoteServer { Url = "https://friend.example/Media", ApiKey = FederationTokenAuth.GenerateToken(),
+            IssuedApiKey = FederationTokenAuth.GenerateToken(), FederationId = Guid.NewGuid().ToString("N") };
+        var config = _plugin.Configuration;
+        config.RemoteServers.Add(friend);
+        UseFakeHttp(_ => Json(HttpStatusCode.OK, new { success = true }));
+        Assert.True((await _service.ReconnectFriendAsync(friend.Id, default)).Success);
+        var pending = Assert.Single(config.OutgoingFriendRequests);
+        if (change == "removed") config.RemoteServers.Clear();
+        else config.RemoteServers[0] = change == "path"
+            ? friend.WithEndpoint("https://friend.example/media", friend.ApiKey)
+            : friend.WithEndpoint(friend.Url, FederationTokenAuth.GenerateToken());
+        Assert.False(AcceptCallback(new FriendRequestPayload { RequestId = pending.Id, FromServerId = friend.FederationId,
+            ApiKeyForYou = FederationTokenAuth.GenerateToken(), SupportsFederationToken = true }));
+        Assert.Same(pending, Assert.Single(config.OutgoingFriendRequests));
+        if (change == "removed") Assert.Empty(config.RemoteServers);
+        else Assert.True(Assert.Single(config.RemoteServers).IssuedApiKey == friend.IssuedApiKey);
+    }
+
+    [Fact]
+    public async Task IncomingReconnectCannotTransferApprovalToNewCredentialsAtTheSameAddress()
+    {
+        var friend = new RemoteServer { Url = "https://friend.example/Media", ApiKey = FederationTokenAuth.GenerateToken(),
+            IssuedApiKey = FederationTokenAuth.GenerateToken(), FederationId = Guid.NewGuid().ToString("N") };
+        var config = _plugin.Configuration;
+        config.RemoteServers.Add(friend);
+        UseFakeHttp(_ => new HttpResponseMessage(HttpStatusCode.OK));
+        var received = await _service.ReceiveFriendRequestAsync(new FriendRequestPayload { RequestId = "renew",
+            FromServerUrl = friend.Url, FromServerId = friend.FederationId,
+            ApiKeyForYou = FederationTokenAuth.GenerateToken(), SupportsFederationToken = true }, default);
+        Assert.True(received.Success);
+        var request = Assert.Single(config.IncomingFriendRequests);
+        Assert.Equal(friend.Id, request.ReplacesServerId);
+        config.RemoteServers[0] = friend.WithEndpoint(friend.Url, FederationTokenAuth.GenerateToken());
+        var callbacks = 0;
+        UseFakeHttp(_ => { callbacks++; return new HttpResponseMessage(HttpStatusCode.OK); });
+        Assert.False((await _service.AcceptFriendRequestAsync(request.Id, default)).Success);
+        Assert.Equal(0, callbacks);
+        Assert.Same(request, Assert.Single(config.IncomingFriendRequests));
+        Assert.True(Assert.Single(config.RemoteServers).IssuedApiKey == friend.IssuedApiKey);
+    }
+
+    [Fact]
+    public async Task ReconnectCannotOverrideARequestRejectedDuringConfirmation()
+    {
+        var config = _plugin.Configuration;
+        var peer = new RemoteServer { Url = "https://friend.example", ApiKey = FederationTokenAuth.GenerateToken(),
+            IssuedApiKey = FederationTokenAuth.GenerateToken(), FederationId = Guid.NewGuid().ToString("N") };
+        config.RemoteServers.Add(peer);
+        var request = new FriendRequest { Id = "rejected-in-flight", ReplacesServerId = peer.Id,
+            RemoteServerUrl = peer.Url, RemoteServerId = peer.FederationId, ApiKey = FederationTokenAuth.GenerateToken() };
+        config.IncomingFriendRequests.Add(request);
+        UseFakeHttp(_ => { config.IncomingFriendRequests.Remove(request); return new HttpResponseMessage(HttpStatusCode.OK); });
+        Assert.False((await _service.AcceptFriendRequestAsync(request.Id, default)).Success);
+        Assert.Same(peer, Assert.Single(config.RemoteServers));
+        Assert.True(peer.ApiKey != request.ApiKey);
+    }
+
+    [Fact]
+    public async Task UserRuleRevocationAndServerPublicationUseTheSameLock()
+    {
+        var config = _plugin.Configuration;
+        var peer = new RemoteServer { Url = "https://before.example", ApiKey = FederationTokenAuth.GenerateToken(),
+            IssuedApiKey = FederationTokenAuth.GenerateToken(), FederationId = Guid.NewGuid().ToString("N") };
+        config.RemoteServers.Add(peer);
+        var rule = new RemoteUserAccessRule { RemoteUserId = "viewer", Mode = RemoteUserAccessMode.Blocked };
+        using var started = new ManualResetEventSlim();
+        using var posted = new ManualResetEventSlim();
+        UseFakeHttp(_ => { posted.Set(); return new HttpResponseMessage(HttpStatusCode.OK); });
+        Task<(bool Success, string Message)> saving;
+        lock (Plugin.Instance!.SharingLock)
+        {
+            saving = Task.Run(() => { started.Set(); return _service.SetRemoteUserAccessRuleAsync(peer.Id, rule, default); });
+            Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+            posted.Wait(TimeSpan.FromMilliseconds(150));
+            config.RemoteServers[0] = peer.WithEndpoint("https://changed.example", FederationTokenAuth.GenerateToken());
+        }
+        Assert.True((await saving.WaitAsync(TimeSpan.FromSeconds(5))).Success);
+        Assert.Empty(peer.RemoteUserAccessRules);
+        Assert.Same(rule, Assert.Single(config.RemoteServers[0].RemoteUserAccessRules));
+        var incoming = new RemoteUserAccessRulesPayload { FromFederationId = peer.FederationId, Rules = [rule] };
+        Assert.Equal(RemoteUserRulesUpdateResult.Invalid, _service.ReceiveRemoteUserAccessRules(peer, incoming));
+        Assert.Empty(peer.FriendUserAccessRules);
+    }
+
     [Fact]
     public async Task ReinstalledFriend_RequestFromKnownAddress_RenewsKeysOfTheExistingEntry()
     {

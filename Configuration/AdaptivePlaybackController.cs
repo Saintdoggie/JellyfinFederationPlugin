@@ -23,12 +23,14 @@ public sealed class AdaptivePlaybackController : ControllerBase
     private readonly RemoteAccessControlService _access;
     private readonly AdaptiveSourceRanking _ranking;
     private readonly AdaptivePreparationGate _preparations;
+    private readonly MediaBrowser.Controller.SyncPlay.ISyncPlayManager? _sync;
 
     public AdaptivePlaybackController(IAuthorizationContext authorization, IUserManager users, ILibraryManager library,
-        FederationLibraryManager manager, RemoteAccessControlService access, AdaptiveSourceRanking ranking, AdaptivePreparationGate preparations)
+        FederationLibraryManager manager, RemoteAccessControlService access, AdaptiveSourceRanking ranking, AdaptivePreparationGate preparations,
+        MediaBrowser.Controller.SyncPlay.ISyncPlayManager? sync = null)
     {
         _authorization = authorization; _users = users; _library = library; _manager = manager;
-        _access = access; _ranking = ranking; _preparations = preparations;
+        _access = access; _ranking = ranking; _preparations = preparations; _sync = sync;
     }
 
     private async Task<Jellyfin.Database.Implementations.Entities.User?> UserAsync()
@@ -59,25 +61,30 @@ public sealed class AdaptivePlaybackController : ControllerBase
         var key = FederationLibraryManager.GetFederationKey(item);
         var entry = key == null ? null : _manager.Cache.GetEntryByKey(key);
         if (entry == null || entry.ItemType is not ("Movie" or "Episode")) return NotFound();
+        var grouped = _sync?.IsUserActive(user.Id) == true;
         var sources = entry.GetSourcesSnapshot()
             .Select(source => (Source: source, Server: _manager.GetServer(source.ServerId)))
             .Where(p => p.Server is { Enabled: true }
+                && !LinkCatalog.IsHiddenLinkedSource(p.Server)
                 && FederationItemPersistenceService.AvailabilityOverride?.IsOffline(p.Source.ServerId) != true
                 && _access.IsAllowed(p.Server, user.Id, entry.MappingName, p.Source.RemoteItemId))
+            .Select(p => (p.Source, p.Server, Bitrate: p.Source.Bitrate is > 0 ? p.Source.Bitrate.Value
+                : p.Source.MediaStreams?.Where(s => s.BitRate is > 0).Sum(s => (long)s.BitRate!.Value) ?? 0))
             .Select(p => new
             {
                 Id = FederationMediaSourceProvider.BuildSourceId(p.Source),
                 StaticIdentity = p.Source.ServerId + ":" + p.Source.RemoteItemId.ToString("N"),
                 Name = p.Server!.Name,
+                TimelineId = !grouped && p.Server is { Kind: ServerKind.Jellyfin, IsThroughLink: false }
+                    ? PlaybackRecoveryIdentity.AdaptiveTag(p.Source) : string.Empty,
                 TimelineName = p.Source.TimelineName,
                 RunTimeTicks = p.Source.RunTimeTicks,
-                Score = _ranking.Score(p.Server, p.Source.Bitrate is > 0
-                        ? p.Source.Bitrate.Value
-                        : p.Source.MediaStreams?.Where(s => s.BitRate is > 0).Sum(s => (long)s.BitRate!.Value) ?? 0,
+                p.Bitrate,
+                Score = _ranking.Score(p.Server, p.Bitrate,
                     p.Source.MediaStreams?.Where(s => s.Type == MediaStreamType.Video).Select(s => s.Height.GetValueOrDefault()).DefaultIfEmpty(0).Max() ?? 0,
                     _manager.GetEffectiveWanCapMbps(p.Server)),
                 Streams = p.Source.MediaStreams?.Where(s => s.Type is MediaStreamType.Audio or MediaStreamType.Subtitle)
-                    .Select(s => new { s.Index, Type = s.Type.ToString(), s.Language, s.Title, s.IsDefault, s.IsForced, s.Channels })
+                    .Select(s => new { s.Index, Type = s.Type.ToString(), s.Language, s.Title, s.IsDefault, s.IsForced, s.IsHearingImpaired, s.Channels })
             }).OrderByDescending(p => p.Score).ToArray();
         return Ok(new { Sources = sources });
     }
@@ -88,6 +95,7 @@ public sealed class AdaptivePlaybackController : ControllerBase
         var user = await UserAsync().ConfigureAwait(false);
         if (user == null) return Unauthorized();
         if (Plugin.Instance?.Configuration.EnableAdaptivePlayback != true) return NotFound();
+        if (_sync?.IsUserActive(user.Id) == true) return Conflict();
         var lease = _preparations.Acquire(user.Id);
         return lease.HasValue ? Ok(new { Lease = lease.Value }) : StatusCode(429);
     }

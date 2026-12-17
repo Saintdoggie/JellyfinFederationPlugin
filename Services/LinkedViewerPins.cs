@@ -23,8 +23,11 @@ internal sealed class LinkedViewerPins : IDisposable
         }
     }
 
-    internal bool Accept(string caller, PeerViewerReport report, string scope)
+    internal bool Accept(string caller, PeerViewerReport report, string scope) => Accept(caller, report, scope, out _);
+
+    internal bool Accept(string caller, PeerViewerReport report, string scope, out Guid viewer)
     {
+        viewer = Guid.Empty;
         lock (_gate)
         {
             var key = (caller, report.Key, report.ItemId);
@@ -36,7 +39,20 @@ internal sealed class LinkedViewerPins : IDisposable
                 return true;
             }
 
-            if (!Guid.TryParse(report.ViewerId, out var viewer) || viewer == Guid.Empty) return false;
+            if (report.AnonymousProof != null)
+            {
+                if (!AnonymousViewer.Valid(report)) return false;
+                if (play != null) return AnonymousViewer.Matches(report, viewer = play.Viewer) && play.Scope == scope;
+                // Bound by the pin cache, only on the first anonymous pulse. No
+                // viewer id is transmitted or added to the outgoing report.
+                foreach (var pin in _pins.Keys)
+                {
+                    if (pin is ValueTuple<string, Guid, Guid> open && open.Item1 == caller && open.Item3 == report.ItemId
+                        && AnonymousViewer.Matches(report, open.Item2)) { viewer = open.Item2; break; }
+                }
+            }
+            else if (!Guid.TryParse(report.ViewerId, out viewer)) return false;
+            if (viewer == Guid.Empty) return false;
             if (play != null) return play.Scope == scope && play.Viewer == viewer;
             if (!_pins.TryGetValue((caller, viewer, report.ItemId), out string? opened) || opened != scope) return false;
             _pins.Set(key, new Play(viewer, scope), new MemoryCacheEntryOptions { Size = 1, SlidingExpiration = TimeSpan.FromHours(12) });

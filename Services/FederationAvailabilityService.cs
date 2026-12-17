@@ -41,6 +41,8 @@ namespace Jellyfin.Plugin.Federation.Services
         public DateTime? LastOnlineUtc { get; set; }
 
         public string? LastError { get; set; }
+
+        internal FederationHealthProbe? Health { get; set; }
     }
 
     /// <summary>
@@ -309,6 +311,8 @@ namespace Jellyfin.Plugin.Federation.Services
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
 
             string? error = null;
+            string? pluginVersion = null;
+            var pairing = server.Kind == ServerKind.Jellyfin && !server.IsThroughLink ? FederationHealthProbe.Stamp(server) : null;
             bool online;
             if (server.Kind != ServerKind.Jellyfin)
             {
@@ -348,7 +352,12 @@ namespace Jellyfin.Plugin.Federation.Services
                         },
                         linkedCts.Token).ConfigureAwait(false);
                     online = response.IsSuccessStatusCode;
-                    if (!online)
+                    if (online)
+                    {
+                        probeTime.Stop();
+                        if (pairing != null) pluginVersion = await FederationHealthProbe.VersionAsync(response.Content, linkedCts.Token).ConfigureAwait(false);
+                    }
+                    else
                     {
                         error = $"HTTP {(int)response.StatusCode}";
                         var redirectHost = Uri.TryCreate(probeUrl, UriKind.Absolute, out var probed)
@@ -379,10 +388,10 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
             }
 
-            RecordResult(server, online, error, online ? probeTime.Elapsed.TotalMilliseconds : null);
+            RecordResult(server, online, error, online ? probeTime.Elapsed.TotalMilliseconds : null, pluginVersion, pairing);
         }
 
-        internal void RecordResult(RemoteServer server, bool online, string? error, double? latencyMs = null)
+        internal void RecordResult(RemoteServer server, bool online, string? error, double? latencyMs = null, string? pluginVersion = null, string? pairing = null)
         {
             _ranking.ObserveProbe(server.Id, online, latencyMs);
             var state = _states.GetOrAdd(server.Id, _ => new ServerAvailability());
@@ -410,6 +419,11 @@ namespace Jellyfin.Plugin.Federation.Services
                     // rebooting) must not hide anything yet.
                     state.Reachability = ServerReachability.Unknown;
                 }
+            }
+
+            if (server.Kind == ServerKind.Jellyfin && !server.IsThroughLink)
+            {
+                state.Health = FederationHealthProbe.Record(state, pairing ?? FederationHealthProbe.Stamp(server), online, latencyMs, pluginVersion);
             }
 
             _schedule.RecordObservation(server.Id, online, DateTime.UtcNow);

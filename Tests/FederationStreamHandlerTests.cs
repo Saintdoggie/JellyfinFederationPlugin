@@ -64,7 +64,7 @@ public class FederationStreamHandlerTests : IDisposable
         // stands in for that, separate from HttpClientOverride (which fakes the
         // actual byte-relay fetch to the token-gated DirectStream URL below).
         var tokenClient = new RemoteServerClient(
-            new RemoteServer { Id = "serverA", Url = "http://friend.example:8096", ApiKey = "federation-token" },
+            _plugin.Configuration.RemoteServers.Single(),
             NullLogger.Instance,
             new HttpClient(new FakeHandler(_ => Json("{\"token\":\"fake-playback-token\"}"))) { BaseAddress = new Uri("http://friend.example:8096") });
         var clientFactory = new Moq.Mock<IRemoteServerClientFactory>();
@@ -82,6 +82,27 @@ public class FederationStreamHandlerTests : IDisposable
     {
         FederationStreamHandler.HttpClientOverride = null;
         _plugin.Dispose();
+    }
+
+    [Fact]
+    public async Task ProxyCannotUseAPreviousClientAfterSameIdReplacement()
+    {
+        var old = _plugin.Configuration.RemoteServers.Single();
+        _plugin.Configuration.RemoteServers[0] = new RemoteServer
+        {
+            Id = old.Id, Url = old.Url, Enabled = true, ApiKey = FederationTokenAuth.GenerateToken()
+        };
+        var requests = 0;
+        FederationStreamHandler.HttpClientOverride = new HttpClient(new FakeHandler(_ =>
+        {
+            requests++;
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }));
+        var (request, response, body) = MakeContext("bytes=0-15");
+        await _handler.HandleProxyAsync(old.Id, Guid.NewGuid().ToString("N"), request, response, default);
+        Assert.Equal(StatusCodes.Status403Forbidden, response.StatusCode);
+        Assert.Equal(0, requests);
+        Assert.Equal(0, body.Length);
     }
 
     [Fact]
@@ -1361,7 +1382,7 @@ public class FederationStreamHandlerTests : IDisposable
 
         var mintCount = 0;
         var tokenClient = new RemoteServerClient(
-            new RemoteServer { Id = "serverA", Url = "http://friend.example:8096", ApiKey = "federation-token" },
+            _plugin.Configuration.RemoteServers.Single(),
             NullLogger.Instance,
             new HttpClient(new FakeHandler(_ => Json("{\"token\":\"tok-stale-" + (++mintCount == 1 ? "1" : "2") + "\"}"))) { BaseAddress = new Uri("http://friend.example:8096") });
         var clientFactory = new Moq.Mock<IRemoteServerClientFactory>();

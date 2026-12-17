@@ -231,9 +231,10 @@ namespace Jellyfin.Plugin.Federation.Services
             // Cached titles, their stored hashes and any held removal go first, so
             // the sync afterwards downloads everything again; reconciling against
             // the empty cache then deletes every item the plugin created here.
+            await _persistence.CheckpointMappingAsync(name, cancellationToken).ConfigureAwait(false);
             _cache.ClearMapping(name);
             await _cache.SaveAsync(cancellationToken).ConfigureAwait(false);
-            await _persistence.ReconcileMappingAsync(mapping, cancellationToken).ConfigureAwait(false);
+            await _persistence.ReconcileBeforeRemovalAsync(mapping, cancellationToken).ConfigureAwait(false);
             try
             {
                 await rebuildLibrary(cancellationToken).ConfigureAwait(false);
@@ -920,8 +921,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 // in the database but were undiscoverable from the show page. Runs
                 // across every mapping in this sync, then the flag is saved so it
                 // never runs again. Note this deletes and recreates affected items
-                // with the same deterministic id - any local watch progress on them
-                // is not preserved.
+                // with the same deterministic id. Reconciliation checkpoints eligible
+                // playback timelines before deleting the old rows.
                 var needsNestedMigration = !config.MigratedTieredCreationV4;
 
                 // V5 rebuilds items so they pick up IsVirtualItem = false and
@@ -1678,7 +1679,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 var external = await RefreshExternalSourceAsync(mapping, server, source, config, externalProvider, cancellationToken).ConfigureAwait(false);
                 if (external.Failed)
                 {
-                    Status.Fail(statusKey, $"{server.Name} didn't return this library. Titles already here were kept; the Log tab has details.");
+                    Status.Fail(statusKey, externalProvider.Kind == ServerKind.JellyfinAccount
+                        ? "Flex couldn't import a complete catalog. Cached titles were kept. Check account access and retry after the source finishes scanning."
+                        : $"{server.Name} didn't return this library. Titles already here were kept; the Log tab has details.");
                 }
                 else
                 {
@@ -1761,8 +1764,15 @@ namespace Jellyfin.Plugin.Federation.Services
             CancellationToken cancellationToken)
         {
             IReadOnlyList<ExternalItem>? items;
+            var flex = provider.Kind == ServerKind.JellyfinAccount;
+            var flexKey = flex ? StatusKey(mapping, source) : null;
+            bool CurrentFlexSource() => server.Enabled && server.Kind == ServerKind.JellyfinAccount && !FlexDenied(server, source)
+                && Plugin.Instance?.Configuration is { } current && current.RemoteServers?.Contains(server) == true
+                && current.LibraryMappings?.Contains(mapping) == true && mapping.Enabled
+                && mapping.RemoteLibrarySources?.Contains(source) == true && flexKey == StatusKey(mapping, source);
             try
             {
+                if (flex && !CurrentFlexSource()) return SourceSyncResult.Failure();
                 items = await provider.GetItemsAsync(server, source.RemoteLibraryId, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
@@ -1771,11 +1781,12 @@ namespace Jellyfin.Plugin.Federation.Services
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "[Federation] Failed to fetch items from {Kind} server {Server}", server.Kind, server.Name);
+                if (flex) _logger.LogWarning("[Federation] Flex catalog fetch failed");
+                else _logger.LogWarning(ex, "[Federation] Failed to fetch items from {Kind} server {Server}", server.Kind, server.Name);
                 return SourceSyncResult.Failure();
             }
 
-            if (items == null)
+            if (items == null || (flex && !CurrentFlexSource()))
             {
                 // Distinct from an empty library: a failed fetch preserves the
                 // cache instead of pruning this server's whole catalog.
@@ -1784,6 +1795,8 @@ namespace Jellyfin.Plugin.Federation.Services
 
             var seen = new HashSet<Guid>();
             var total = 0;
+            var flexParents = flex ? new Dictionary<Guid, string>() : null;
+            var flexCollisions = flex ? FlexCatalogSnapshot.CollidingChildIds(items, cancellationToken) : null;
 
             foreach (var item in items)
             {
@@ -1796,9 +1809,32 @@ namespace Jellyfin.Plugin.Federation.Services
                         continue;
                     }
 
-                    var entry = UpsertRemoteItem(mapping, item.Dto, server, config, seen);
+                    // Flex returns a validated, parent-first tree. Never resurrect a
+                    // filtered parent from the cache or synthesize over a real season.
+                    string? flexParentKey = null;
+                    if (flexParents != null && item.Dto.Type is Jellyfin.Data.Enums.BaseItemKind.Season or Jellyfin.Data.Enums.BaseItemKind.Episode)
+                    {
+                        if (item.Dto.ParentId is not Guid parent) return SourceSyncResult.Failure();
+                        if (!flexParents.TryGetValue(parent, out flexParentKey)) continue;
+                    }
+
+                    FederatedCacheEntry? entry;
+                    if (flexParentKey != null && flexCollisions!.Contains(item.Dto.Id))
+                        entry = _cache.UpsertDistinctChild(mapping.LocalLibraryName, server.Id, item.Dto, server.Priority, flexParentKey);
+                    else if (flexParentKey != null && item.Dto.Type == Jellyfin.Data.Enums.BaseItemKind.Season)
+                    {
+                        // Use the same parent-scoped key as a friend's inferred season,
+                        // but retain the real Flex season DTO (including poster and overview).
+                        entry = item.Dto.IndexNumber is >= 0
+                            ? _cache.UpsertByProviderId(mapping.LocalLibraryName, "federation-season",
+                                $"{HashKey(flexParentKey)}:{item.Dto.IndexNumber.Value}", item.Dto, server.Id, item.Dto.Id,
+                                server.Priority, "Season", flexParentKey)
+                            : _cache.UpsertRaw(mapping.LocalLibraryName, server.Id, item.Dto.Id, item.Dto, server.Priority, "Season", flexParentKey);
+                    }
+                    else entry = UpsertRemoteItem(mapping, item.Dto, server, config, seen, flexParentKey);
                     if (entry == null)
                     {
+                        if (flexParents != null) return SourceSyncResult.Failure();
                         // Orphaned episode (its series wasn't synced this cycle) -
                         // deliberately not marked seen, same as the Jellyfin path.
                         continue;
@@ -1806,6 +1842,8 @@ namespace Jellyfin.Plugin.Federation.Services
 
                     // The provider's own id for this item, which the stream path
                     // needs because the Guid above is derived from it one-way.
+                    if (flexParents != null && item.Dto.Type is Jellyfin.Data.Enums.BaseItemKind.Series or Jellyfin.Data.Enums.BaseItemKind.Season)
+                        flexParents.Add(item.Dto.Id, entry.Key);
                     entry.SetNativeId(server.Id, item.Dto.Id, item.NativeId);
                     seen.Add(item.Dto.Id);
                     total++;
@@ -1816,7 +1854,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "[Federation] Failed to upsert {Kind} item {Name}", server.Kind, item.Dto.Name);
+                    if (flex) _logger.LogWarning("[Federation] Flex catalog import failed");
+                    else _logger.LogWarning(ex, "[Federation] Failed to upsert {Kind} item {Name}", server.Kind, item.Dto.Name);
                     return SourceSyncResult.Failure();
                 }
             }
@@ -2535,11 +2574,12 @@ namespace Jellyfin.Plugin.Federation.Services
             MediaBrowser.Model.Dto.BaseItemDto remoteItem,
             RemoteServer server,
             PluginConfiguration config,
-            HashSet<Guid> seen)
+            HashSet<Guid> seen,
+            string? flexParentKey = null)
         {
             var itemType = remoteItem.Type.ToString();
             var isEpisode = string.Equals(itemType, "Episode", StringComparison.OrdinalIgnoreCase);
-            var parentKey = isEpisode ? UpsertEpisodeSeason(mapping, remoteItem, server, seen) : null;
+            var parentKey = flexParentKey ?? (isEpisode ? UpsertEpisodeSeason(mapping, remoteItem, server, seen) : null);
 
             // A song sits inside its album when the album was synced (the album pass
             // runs first); a song without one (a single) stays a loose song.
@@ -2581,7 +2621,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 // "superseded". Without a number to key on, each source's copy
                 // stays its own raw-keyed entry instead - occasionally still
                 // duplicated across servers, but never destructive.
-                if (remoteItem.IndexNumber.HasValue)
+                if (remoteItem.IndexNumber is > 0 && remoteItem.ParentIndexNumber is >= 0)
                 {
                     return _cache.UpsertByProviderId(
                         mappingName: mapping.LocalLibraryName,
@@ -2607,6 +2647,9 @@ namespace Jellyfin.Plugin.Federation.Services
 
             var providerIds = remoteItem.ProviderIds;
             var dedupKeys = config.EnableDedup ? (config.DedupProviderIds ?? new List<string>()) : new List<string>();
+
+            if (itemType is "Series" or "Movie" && dedupKeys.Count > 0)
+                return _cache.UpsertIdentified(mapping.LocalLibraryName, itemType, remoteItem, server.Id, server.Priority, dedupKeys);
 
             string? matchedProvider = null;
             string? matchedId = null;
@@ -2664,10 +2707,21 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var seriesKey = _cache.TryGetLocalKeyForRemoteItem(server.Id, remoteItem.SeriesId.Value);
-            if (seriesKey == null)
+            if (seriesKey == null || !seen.Contains(remoteItem.SeriesId.Value)
+                || !_cache.HoldsRemoteItem(mapping.LocalLibraryName, server.Id, remoteItem.SeriesId.Value)
+                || _cache.GetEntryByKey(seriesKey)?.ItemType != "Series"
+                || remoteItem.SeasonId == Guid.Empty || remoteItem.SeasonId == remoteItem.SeriesId
+                || remoteItem.Id == remoteItem.SeriesId || remoteItem.Id == remoteItem.SeasonId)
             {
                 return null;
             }
+
+            // A season id already used by this friend for another show is
+            // conflicting evidence, not permission to move the entire season.
+            var seasonKey = _cache.TryGetLocalKeyForRemoteItem(server.Id, remoteItem.SeasonId.Value);
+            if (seasonKey != null && _cache.GetEntryByKey(seasonKey) is { } known
+                && (known.ItemType != "Season" || known.ParentKey != seriesKey
+                    || known.Metadata.IndexNumber != remoteItem.ParentIndexNumber)) return null;
 
             var seasonDto = new MediaBrowser.Model.Dto.BaseItemDto
             {

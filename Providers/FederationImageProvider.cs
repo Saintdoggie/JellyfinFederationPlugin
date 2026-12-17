@@ -18,7 +18,7 @@ using Microsoft.Extensions.Logging;
 namespace Jellyfin.Plugin.Federation.Providers
 {
     /// <summary>
-    /// Provides peer image URLs and local references to external artwork.
+    /// Publishes opaque, short-lived artwork references. Fetches stay server-side.
     /// </summary>
     public class FederationImageProvider : IRemoteImageProvider, IHasOrder
     {
@@ -32,7 +32,8 @@ namespace Jellyfin.Plugin.Federation.Providers
         private static readonly MemoryCache Artwork = new(new MemoryCacheOptions { SizeLimit = ArtworkCapacity });
         private static readonly Lock ArtworkWriteLock = new();
         private sealed record ArtworkReference(string Key, string ServerId, string ServerUrl,
-            Configuration.ServerKind Kind, Guid RemoteItemId, string NativeId, ImageType Type);
+            Configuration.ServerKind Kind, Guid RemoteItemId, string? NativeId, ImageType Type,
+            string? Revision, string Account, string FederationId, Guid? Viewer, int? Index = null);
 
         internal HttpClient ImageClient { get; init; } = SharedHttpClient;
 
@@ -95,8 +96,9 @@ namespace Jellyfin.Plugin.Federation.Providers
         /// <inheritdoc />
         public bool Supports(BaseItem item)
             => Services.FederationLibraryManager.GetFederationKey(item) is { } key
+                && !Services.FederationArtworkService.PersonalArt(item)
                 && _federationManager.Cache.GetEntryByKey(key) is { } entry
-                && entry.GetSourcesSnapshot().Any(IsRemoteImageSource);
+                && entry.GetSourcesSnapshot().Any(s => IsRemoteImageSource(s) && Services.FederationArtworkService.Permitted(_federationManager, entry, s));
 
         // Flex artwork is mirrored locally; a Jellyfin scan (or image chooser)
         // must not probe the account or expose its upstream image URLs.
@@ -125,7 +127,7 @@ namespace Jellyfin.Plugin.Federation.Providers
         /// <inheritdoc />
         public async Task<IEnumerable<RemoteImageInfo>> GetImages(BaseItem item, CancellationToken cancellationToken)
         {
-            if (!_federationManager.IsFederatedItem(item))
+            if (!_federationManager.IsFederatedItem(item) || Services.FederationArtworkService.PersonalArt(item))
             {
                 return Enumerable.Empty<RemoteImageInfo>();
             }
@@ -146,7 +148,9 @@ namespace Jellyfin.Plugin.Federation.Providers
                 var preferred = _federationManager.GetPlaybackSource(entry);
                 var usable = entry.GetSourcesSnapshot()
                     .Where(IsRemoteImageSource)
-                    .OrderBy(source => ReferenceEquals(source, preferred) ? 0 : 1)
+                    .Where(source => Services.FederationArtworkService.Permitted(_federationManager, entry, source))
+                    .OrderBy(source => Services.FederationArtworkService.Rank(entry, source))
+                    .ThenBy(source => ReferenceEquals(source, preferred) ? 0 : 1)
                     .ThenBy(source => source.Priority)
                     .ToList();
 
@@ -155,212 +159,120 @@ namespace Jellyfin.Plugin.Federation.Providers
                 {
                     try
                     {
-                        all.AddRange(await GetImagesForSourceAsync(item, entry, source, cancellationToken).ConfigureAwait(false));
+                        all.AddRange(await GetImagesForSourceAsync(entry, source, cancellationToken).ConfigureAwait(false));
                     }
                     catch (OperationCanceledException)
                     {
                         throw;
                     }
-                    catch (Exception ex)
+                    catch (Exception)
                     {
-                        _logger.LogWarning(ex, "[Federation] Images from server {ServerId} unavailable for {Name}", source.ServerId, item.Name);
+                        _logger.LogWarning("[Federation] Source artwork unavailable for {ItemId}", item.Id);
                     }
                 }
 
-                return all;
+                return Services.FederationArtworkService.PersonalArt(item) ? [] : all;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _logger.LogError(ex, "[Federation] Error getting images for {Name}", item.Name);
+                _logger.LogError("[Federation] Error getting images for {ItemId}", item.Id);
                 return Enumerable.Empty<RemoteImageInfo>();
             }
         }
 
         private async Task<IEnumerable<RemoteImageInfo>> GetImagesForSourceAsync(
-            BaseItem item,
             Services.FederatedCacheEntry entry,
             Services.FederatedSource source,
             CancellationToken cancellationToken)
         {
+            var viewer = await ResolveLocalUserId().ConfigureAwait(false);
+            var server = ImageServer(source.ServerId);
+            if (server == null || !Services.FederationArtworkService.Permitted(_federationManager, entry, source)) return [];
+
+            var nativeId = server.Kind == Configuration.ServerKind.Jellyfin ? null : entry.GetNativeId(source);
+            var identity = new ArtworkReference(entry.Key, server.Id, server.Url, server.Kind, source.RemoteItemId,
+                nativeId, ImageType.Primary, source.LinkedRevision, server.UserId, server.FederationId, viewer);
+            var choices = new List<(ImageType Type, int? Index)>();
+            if (server.Kind == Configuration.ServerKind.Jellyfin)
             {
-                var server = ImageServer(source.ServerId);
-                if (server == null)
-                {
-                    return Enumerable.Empty<RemoteImageInfo>();
-                }
-
-                // A non-Jellyfin source (Plex today) has no "Peer" gateway of its
-                // own to hotlink through - it's a different product entirely -
-                // so its images are resolved directly against its own native API
-                // via the external-provider abstraction instead.
-                var externalProvider = _externalCatalogs.For(server);
-
-                if (externalProvider != null)
-                {
-                    var nativeId = entry.GetNativeId(source);
-                    if (string.IsNullOrWhiteSpace(nativeId))
-                    {
-                        return Enumerable.Empty<RemoteImageInfo>();
-                    }
-
-                    var externalImages = await externalProvider.GetImagesAsync(server, nativeId, cancellationToken).ConfigureAwait(false);
-                    if (externalImages == null)
-                    {
-                        return Enumerable.Empty<RemoteImageInfo>();
-                    }
-
-                    var externalResult = new List<RemoteImageInfo>();
-                    lock (ArtworkWriteLock)
-                    {
-                        // MemoryCache rejects new entries at capacity rather than evicting
-                        // synchronously. Make room for both images before publishing either.
-                        if (Artwork.Count > ArtworkCapacity - 2) Artwork.Compact(0.05);
-                        AddArtwork(externalImages.PrimaryUrl, ImageType.Primary);
-                        AddArtwork(externalImages.BackdropUrl, ImageType.Backdrop);
-                    }
-                    return externalResult;
-
-                    void AddArtwork(string? upstream, ImageType type)
-                    {
-                        if (string.IsNullOrWhiteSpace(upstream)) return;
-
-                        var url = ArtworkScheme + Guid.NewGuid().ToString("N");
-                        var reference = new ArtworkReference(entry.Key, server.Id, server.Url, server.Kind,
-                            source.RemoteItemId, nativeId, type);
-                        Artwork.Set(url, reference, new MemoryCacheEntryOptions()
-                            .SetSize(1).SetAbsoluteExpiration(TimeSpan.FromMinutes(15)));
-                        if (Artwork.TryGetValue(url, out var stored) && ReferenceEquals(stored, reference))
-                        {
-                            externalResult.Add(new RemoteImageInfo { Url = url, Type = type, ProviderName = Name });
-                        }
-                    }
-                }
-
-                if (server.Kind != Configuration.ServerKind.Jellyfin)
-                {
-                    return Enumerable.Empty<RemoteImageInfo>();
-                }
-
-                var client = _federationManager.GetClient(source.ServerId);
-                if (client == null)
-                {
-                    return Enumerable.Empty<RemoteImageInfo>();
-                }
-
-                var actingUserId = await ResolveLocalUserId().ConfigureAwait(false);
-                var actingUser = actingUserId?.ToString("N");
-                var remoteItem = await client.GetItemAsync(
-                    source.RemoteItemId.ToString(),
-                    cancellationToken: cancellationToken,
-                    localActingUserId: actingUser).ConfigureAwait(false);
-                if (remoteItem == null)
-                {
-                    return Enumerable.Empty<RemoteImageInfo>();
-                }
-
-                // Images used to hotlink straight to the remote's native
-                // /Items/{id}/Images/{type} endpoint, optionally with server.ApiKey
-                // appended as a raw api_key (RemoteServer.RequireApiKeyForImages).
-                // Under the federation-token model that key is no longer a real
-                // Jellyfin credential - it would just 401 for anyone with that
-                // option on, and was an unauthenticated hotlink to the friend's
-                // own native API for anyone without it. Every image now goes
-                // through the token-gated Peer/Images gateway with an
-                // Image-purpose token DirectStream will not honor for video/audio:
-                // mint one short-lived, single-item-scoped token and reuse it
-                // across every image URL for this item, rather than minting one
-                // per image. The acting user is forwarded so per-remote-user
-                // visibility rules apply at mint time.
-                var itemId = source.RemoteItemId.ToString();
-                var (imageToken, _) = await client.GetImageTokenAsync(itemId, cancellationToken, localActingUserId: actingUser).ConfigureAwait(false);
-                if (imageToken == null)
-                {
-                    _logger.LogWarning("[Federation] Could not obtain an image token from {ServerName} for {Name}; no images will be shown", server.Name, item.Name);
-                    return Enumerable.Empty<RemoteImageInfo>();
-                }
-
-                var images = new List<RemoteImageInfo>();
-                var baseUrl = server.Url.TrimEnd('/');
-                var tokenParam = $"token={Uri.EscapeDataString(imageToken)}";
-
-                if (remoteItem.ImageTags?.ContainsKey(ImageType.Primary) == true)
-                {
-                    images.Add(new RemoteImageInfo
-                    {
-                        Url = $"{baseUrl}/Plugins/Federation/Peer/Images/{itemId}/{ImageType.Primary}?{tokenParam}&tag={Uri.EscapeDataString(remoteItem.ImageTags[ImageType.Primary])}",
-                        Type = ImageType.Primary,
-                        ProviderName = Name
-                    });
-                }
-
-                if (remoteItem.BackdropImageTags != null)
-                {
-                    for (int i = 0; i < remoteItem.BackdropImageTags.Length; i++)
-                    {
-                        images.Add(new RemoteImageInfo
-                        {
-                            Url = $"{baseUrl}/Plugins/Federation/Peer/Images/{itemId}/Backdrop/{i}?{tokenParam}&tag={Uri.EscapeDataString(remoteItem.BackdropImageTags[i])}",
-                            Type = ImageType.Backdrop,
-                            ProviderName = Name
-                        });
-                    }
-                }
-
-                foreach (var imageType in new[] { ImageType.Banner, ImageType.Thumb, ImageType.Logo, ImageType.Art })
-                {
-                    if (remoteItem.ImageTags?.ContainsKey(imageType) == true)
-                    {
-                        images.Add(new RemoteImageInfo
-                        {
-                            Url = $"{baseUrl}/Plugins/Federation/Peer/Images/{itemId}/{imageType}?{tokenParam}&tag={Uri.EscapeDataString(remoteItem.ImageTags[imageType])}",
-                            Type = imageType,
-                            ProviderName = Name
-                        });
-                    }
-                }
-
-                return images;
+                if (_federationManager.GetClient(source.ServerId) is not { } client) return [];
+                var remote = await client.GetItemAsync(source.RemoteItemId.ToString(), cancellationToken: cancellationToken,
+                    localActingUserId: viewer?.ToString("N")).ConfigureAwait(false);
+                if (remote == null) return [];
+                if (remote.ImageTags?.ContainsKey(ImageType.Primary) == true) choices.Add((ImageType.Primary, null));
+                for (int i = 0; i < Math.Min(32, remote.BackdropImageTags?.Length ?? 0); i++) choices.Add((ImageType.Backdrop, i));
+                foreach (var type in new[] { ImageType.Banner, ImageType.Thumb, ImageType.Logo, ImageType.Art })
+                    if (remote.ImageTags?.ContainsKey(type) == true) choices.Add((type, null));
             }
-        }
-
-        /// <inheritdoc />
-        public Task<HttpResponseMessage> GetImageResponse(string url, CancellationToken cancellationToken)
-        {
-            if (url.StartsWith(ArtworkScheme, StringComparison.OrdinalIgnoreCase))
+            else
             {
-                return GetExternalImageResponse(url, cancellationToken);
+                if (string.IsNullOrWhiteSpace(nativeId) || _externalCatalogs.For(server) is not { } provider) return [];
+                var external = await provider.GetImagesAsync(server, nativeId, cancellationToken).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(external?.PrimaryUrl)) choices.Add((ImageType.Primary, null));
+                if (!string.IsNullOrWhiteSpace(external?.BackdropUrl)) choices.Add((ImageType.Backdrop, null));
             }
 
-            // Do not buffer an unbounded friend-controlled image before Jellyfin
-            // sees the response. The caller consumes and disposes the stream.
-            return ImageClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            if (ResolveArtworkServer(identity) != server) return [];
+            var images = new List<RemoteImageInfo>();
+            lock (ArtworkWriteLock)
+            {
+                // MemoryCache rejects inserts at capacity. Publish only resolvable references.
+                if (Artwork.Count > ArtworkCapacity - choices.Count) Artwork.Compact(0.05);
+                foreach (var (type, index) in choices)
+                {
+                    var reference = identity with { Type = type, Index = index };
+                    var url = ArtworkScheme + Guid.NewGuid().ToString("N");
+                    Artwork.Set(url, reference, new MemoryCacheEntryOptions()
+                        .SetSize(1).SetAbsoluteExpiration(TimeSpan.FromMinutes(15)));
+                    if (Artwork.TryGetValue(url, out var stored) && ReferenceEquals(stored, reference))
+                        images.Add(new RemoteImageInfo { Url = url, Type = type, ProviderName = Name });
+                }
+            }
+            return images;
         }
 
         private Configuration.RemoteServer? ResolveArtworkServer(ArtworkReference reference)
         {
             var server = ImageServer(reference.ServerId);
             if (server == null || server.Kind != reference.Kind || server.Url != reference.ServerUrl
+                || server.UserId != reference.Account || server.FederationId != reference.FederationId
                 || _federationManager.Cache.GetEntryByKey(reference.Key) is not { } entry)
             {
                 return null;
             }
 
             return entry.GetSourcesSnapshot().Any(s => s.ServerId == reference.ServerId
-                && s.RemoteItemId == reference.RemoteItemId && entry.GetNativeId(s) == reference.NativeId)
+                && s.RemoteItemId == reference.RemoteItemId && s.LinkedRevision == reference.Revision
+                && (server.Kind == Configuration.ServerKind.Jellyfin || entry.GetNativeId(s) == reference.NativeId)
+                && Services.FederationArtworkService.Permitted(_federationManager, entry, s))
                 ? server : null;
         }
 
-        private async Task<HttpResponseMessage> GetExternalImageResponse(string url, CancellationToken cancellationToken)
+        public async Task<HttpResponseMessage> GetImageResponse(string url, CancellationToken cancellationToken)
         {
             if (!Artwork.TryGetValue<ArtworkReference>(url, out var reference) || reference == null
-                || ResolveArtworkServer(reference) is not { } server
-                || _externalCatalogs.For(server) is not { } provider)
-            {
-                return new HttpResponseMessage(HttpStatusCode.NotFound);
-            }
+                || ResolveArtworkServer(reference) is not { } server) return new(HttpStatusCode.NotFound);
 
-            var images = await provider.GetImagesAsync(server, reference.NativeId, cancellationToken).ConfigureAwait(false);
-            var upstream = reference.Type == ImageType.Primary ? images?.PrimaryUrl : images?.BackdropUrl;
+            var viewer = await ResolveLocalUserId().ConfigureAwait(false);
+            if (viewer != reference.Viewer || ResolveArtworkServer(reference) != server) return new(HttpStatusCode.NotFound);
+            string? upstream;
+            if (server.Kind == Configuration.ServerKind.Jellyfin)
+            {
+                // Bind the image-purpose token to the acting viewer at use, not
+                // to the last person who happened to open an image chooser.
+                if (_federationManager.GetClient(server.Id) is not { } client) return new(HttpStatusCode.NotFound);
+                var id = reference.RemoteItemId.ToString("N");
+                var (token, _) = await client.GetImageTokenAsync(id, cancellationToken, localActingUserId: viewer?.ToString("N")).ConfigureAwait(false);
+                if (string.IsNullOrEmpty(token)) return new(HttpStatusCode.NotFound);
+                var suffix = reference.Index.HasValue ? "/" + reference.Index.Value : string.Empty;
+                upstream = $"{reference.ServerUrl.TrimEnd('/')}/Plugins/Federation/Peer/Images/{id}/{reference.Type}{suffix}?token={Uri.EscapeDataString(token)}";
+            }
+            else
+            {
+                if (_externalCatalogs.For(server) is not { } provider || reference.NativeId == null) return new(HttpStatusCode.NotFound);
+                var images = await provider.GetImagesAsync(server, reference.NativeId, cancellationToken).ConfigureAwait(false);
+                upstream = reference.Type == ImageType.Primary ? images?.PrimaryUrl : images?.BackdropUrl;
+            }
             // The source may have changed during lookup. Only use the current
             // catalog's URL under the original configured server and base path.
             if (ResolveArtworkServer(reference) != server
@@ -372,7 +284,7 @@ namespace Jellyfin.Plugin.Federation.Providers
             }
 
             var response = await ImageClient.GetAsync(target, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
+            if (!response.IsSuccessStatusCode || ResolveArtworkServer(reference) != server)
             {
                 response.Dispose();
                 return new HttpResponseMessage(HttpStatusCode.NotFound);

@@ -55,7 +55,7 @@ namespace Jellyfin.Plugin.Federation.Services
         // play. Cached for less than the remote's own 6-hour token lifetime so a
         // cached-but-about-to-expire entry is never handed out only to fail moments
         // later.
-        private static readonly ConcurrentDictionary<string, (DateTime Expires, string Token)> UserSessionTokenCache = new();
+        private static readonly ConcurrentDictionary<string, (DateTime Expires, string Token, string Pairing)> UserSessionTokenCache = new();
         private static readonly TimeSpan UserSessionTokenCacheTtl = TimeSpan.FromHours(5);
 
         // A 404 from RegisterUserSession means the remote runs an older plugin
@@ -65,7 +65,7 @@ namespace Jellyfin.Plugin.Federation.Services
         // version-skewed friend cost one wasted round trip per play, serially in
         // front of the fallback token mint. Short TTL so a remote that upgrades
         // picks the faster path again within the hour.
-        private static readonly ConcurrentDictionary<string, DateTime> SessionEndpointUnsupportedCache = new();
+        private static readonly ConcurrentDictionary<string, (DateTime Until, string Pairing)> SessionEndpointUnsupportedCache = new();
         private static readonly TimeSpan SessionEndpointUnsupportedTtl = TimeSpan.FromHours(1);
 
         // Item-scoped playback tokens (see FederationPlaybackTokenService on the
@@ -83,7 +83,7 @@ namespace Jellyfin.Plugin.Federation.Services
         // including the acting user id because the remote applies its
         // per-remote-user access rules at MINT time: a token minted under user
         // A's rule check must not silently authorize user B.
-        private static readonly ConcurrentDictionary<string, (DateTime Expires, string Token, bool LinkedOriginal, string? Revision)> ItemPlaybackTokenCache = new();
+        private static readonly ConcurrentDictionary<string, (DateTime Expires, string Token, bool LinkedOriginal, string? Revision, string Pairing)> ItemPlaybackTokenCache = new();
 
         // An original relayed from a sibling is not evidence about the host's
         // own encoders. Keep that restriction with this viewer's exact grant.
@@ -103,6 +103,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
         private readonly BoundedHttpClient _httpClient;
         private readonly ILogger _logger;
+        private readonly RemoteServerBinding _binding;
         private readonly RemoteServer _server;
         private bool _ownsHttpClient;
 
@@ -113,7 +114,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <param name="server">The remote server configuration.</param>
         /// <param name="logger">Logger instance.</param>
         public RemoteServerClient(RemoteServer server, ILogger logger)
-            : this(server, logger, CreateDefaultHttpClient(server))
+            : this(server, logger, new RemoteServerBinding(server), null)
         {
             _ownsHttpClient = true;
         }
@@ -125,15 +126,57 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <param name="logger">Logger instance.</param>
         /// <param name="httpClient">A shared HttpClient configured with the remote server's base address and auth header.</param>
         public RemoteServerClient(RemoteServer server, ILogger logger, HttpClient httpClient)
+            : this(server, logger, new RemoteServerBinding(server), httpClient ?? throw new ArgumentNullException(nameof(httpClient)))
         {
-            _server = server ?? throw new ArgumentNullException(nameof(server));
+        }
+
+        internal RemoteServerClient(RemoteServer server, ILogger logger, RemoteServerBinding binding, HttpClient? httpClient)
+        {
+            _server = server;
+            _binding = binding;
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
-            _httpClient = new BoundedHttpClient(httpClient ?? throw new ArgumentNullException(nameof(httpClient)));
+            _httpClient = new BoundedHttpClient(httpClient ?? CreateDefaultHttpClient(binding));
         }
 
         /// <summary>
-        /// Gets the server configuration.
+        /// Uncached, viewer-bound check for a direct native item. For request
+        /// approvals, cache reads and replica checkpoints, not a media grant.
+        /// Never send a probe to a borrowed, Flex or replaced destination.
         /// </summary>
+        internal async Task<bool> RecheckNativeAccessAsync(Guid viewer, Guid itemId, FriendAccessPurpose purpose,
+            Guid? mediaSourceId, CancellationToken cancellationToken)
+        {
+            if (viewer == Guid.Empty || itemId == Guid.Empty || mediaSourceId == Guid.Empty || !Enum.IsDefined(purpose)
+                || IsThroughLink || _server.Kind != ServerKind.Jellyfin || string.IsNullOrWhiteSpace(_server.ApiKey)
+                || string.IsNullOrWhiteSpace(_server.IssuedApiKey) || !CurrentPairing) return false;
+            var current = Plugin.Instance?.Configuration.RemoteServers.FirstOrDefault(s => s.Id == _binding.ServerId);
+            if (current is not { IsThroughLink: false, Kind: ServerKind.Jellyfin } || !FriendPrivacyPolicy.Active(current)
+                || !_binding.Matches(current)) return false;
+            var lease = new FriendPrivacyLease(current);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            try
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Post, "/Plugins/Federation/Peer/NativeAccess")
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new NativeAccessCheck(itemId, mediaSourceId, purpose.ToString()), PartyJson),
+                        System.Text.Encoding.UTF8, "application/json")
+                };
+                request.Headers.TryAddWithoutValidation(RemoteUserIdHeader, viewer.ToString("N"));
+                using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+                return response.StatusCode == System.Net.HttpStatusCode.NoContent && !timeout.IsCancellationRequested && lease.Current() && CurrentPairing;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception) { return false; }
+        }
+
+        // Editing a row in place cannot turn a borrowed header into a direct one.
+        private bool IsThroughLink => _binding.Borrowed || _server.IsThroughLink;
+
+        private bool MaySendName(string? localUserId)
+            => CurrentPairing && FriendPrivacyPolicy.MaySendName(_server, localUserId);
+
+        /// <summary>Gets the server configuration.</summary>
         public RemoteServer ServerConfig => _server;
 
         private long _catalogBytesReceived;
@@ -344,7 +387,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public async Task<bool> NotifyCatalogChangedAsync(CancellationToken cancellationToken = default, bool sharingChanged = false)
         {
-            if (_server.IsThroughLink)
+            if (IsThroughLink)
             {
                 // The friend never shares anything with us through a link; nothing to tell it.
                 return false;
@@ -525,7 +568,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         internal async Task<(int Status, byte[]? Body)> SendLinkSoundAsync(string relativePath, byte[] body, string? ownerKey, CancellationToken cancellationToken = default)
         {
-            if (_server.IsThroughLink)
+            if (IsThroughLink)
             {
                 return (0, null);
             }
@@ -569,7 +612,7 @@ namespace Jellyfin.Plugin.Federation.Services
         internal async Task<(int Status, T? Body)> SendLinkAsync<T>(HttpMethod method, string relativePath, object? body, string? ownerKey, CancellationToken cancellationToken = default)
             where T : class
         {
-            if (_server.IsThroughLink)
+            if (IsThroughLink)
             {
                 return (0, null);
             }
@@ -622,7 +665,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             try
             {
-                if (_server.IsThroughLink && !AllowedThroughLink(relativePath))
+                if (IsThroughLink && !AllowedThroughLink(relativePath))
                 {
                     return 0;
                 }
@@ -653,7 +696,7 @@ namespace Jellyfin.Plugin.Federation.Services
         public async Task<(int Status, T? Body)> PostPeerForJsonAsync<T>(string relativePath, object body, CancellationToken cancellationToken = default)
             where T : class
         {
-            if (_server.IsThroughLink && !AllowedThroughLink(relativePath))
+            if (IsThroughLink && !AllowedThroughLink(relativePath))
             {
                 return (0, null);
             }
@@ -703,7 +746,7 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, "/Plugins/Federation/Peer/Favorites");
                 request.Headers.TryAddWithoutValidation(RemoteUserIdHeader, localUserId);
-                if (!string.IsNullOrEmpty(localUserName))
+                if (!string.IsNullOrEmpty(localUserName) && MaySendName(localUserId))
                 {
                     request.Headers.TryAddWithoutValidation(RemoteUserNameHeader, localUserName);
                 }
@@ -752,7 +795,7 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, "/Plugins/Federation/Peer/Popular");
                 request.Headers.TryAddWithoutValidation(RemoteUserIdHeader, localUserId);
-                if (!string.IsNullOrEmpty(localUserName))
+                if (!string.IsNullOrEmpty(localUserName) && MaySendName(localUserId))
                 {
                     request.Headers.TryAddWithoutValidation(RemoteUserNameHeader, localUserName);
                 }
@@ -933,10 +976,14 @@ namespace Jellyfin.Plugin.Federation.Services
                 // the identity too so reconfiguration cannot reuse an old response.
                 // Hash structured values; never put a raw credential in a cache key.
                 var identity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-                    JsonSerializer.Serialize(new[] { _server.Url, _server.ApiKey, localActingUserId ?? string.Empty }))));
-                var cacheKey = $"{_server.Id}:{identity}:{itemId}";
+                    JsonSerializer.Serialize(new[] { _binding.Fingerprint, localActingUserId ?? string.Empty }))));
+                var cacheKey = $"{_binding.ServerId}:{identity}:{itemId}";
                 using var lease = await PlaybackInfoRequests.EnterAsync(cacheKey, cancellationToken).ConfigureAwait(false);
-                if (PlaybackInfoCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTime.UtcNow)
+                // A standalone client can still probe the peer without a plugin
+                // configuration, but it must not reuse a detached grant's metadata.
+                var current = CurrentPairing;
+                if (!current && Plugin.Instance != null) return null;
+                if (current && PlaybackInfoCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTime.UtcNow)
                 {
                     _logger.LogDebug("[Federation] Using cached playback info for item {ItemId} from {ServerName}", itemId, _server.Name);
                     return cached.Response;
@@ -958,6 +1005,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     _server.Name,
                     playbackInfo?.MediaSources?.Count ?? 0);
 
+                if (!CurrentPairing) return null;
                 if (playbackInfo != null && (playbackInfo.MediaSources?.Count ?? 0) > 0)
                 {
                     PlaybackInfoCache[cacheKey] = (DateTime.UtcNow + PlaybackInfoCacheTtl, playbackInfo);
@@ -1254,18 +1302,33 @@ namespace Jellyfin.Plugin.Federation.Services
             string? localActingUserName = null, FederationTokenPurpose purpose = FederationTokenPurpose.Playback,
             string? expectedRevision = null)
         {
+            if (!CurrentPairing) return default;
+            var result = await GetItemGrantCoreAsync(remoteItemId, cancellationToken, localActingUserId, localActingUserName,
+                purpose, expectedRevision).ConfigureAwait(false);
+            return CurrentPairing ? result : default;
+        }
+
+        internal bool CurrentPairing => _binding.Current(_server);
+
+        private async Task<(string? Token, DateTime? ExpiresUtc, bool Linked, string? Revision)> GetItemGrantCoreAsync(
+            string remoteItemId, CancellationToken cancellationToken, string? localActingUserId,
+            string? localActingUserName, FederationTokenPurpose purpose, string? expectedRevision)
+        {
             try
             {
                 // Cache check first - see ItemPlaybackTokenCache's doc comment for
                 // why this is the single biggest playback-start/throughput win for
                 // proxied federated streams (one mint per item per ~half hour
                 // instead of one per relay request, i.e. per player seek).
+                // The owner retires outstanding grants when its link changes.
+                // A stable server/item id is not enough to reuse the old grant.
                 var cacheKey = purpose == FederationTokenPurpose.Playback
-                    ? $"{_server.Id}:{remoteItemId}:{localActingUserId ?? string.Empty}"
-                    : $"{_server.Id}:{remoteItemId}:{localActingUserId ?? string.Empty}:{purpose}";
+                    ? $"{_binding.ServerId}:{remoteItemId}:{localActingUserId ?? string.Empty}"
+                    : $"{_binding.ServerId}:{remoteItemId}:{localActingUserId ?? string.Empty}:{purpose}";
                 if (ItemPlaybackTokenCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTime.UtcNow
+                    && cached.Pairing == _binding.Fingerprint
                     && (expectedRevision == null || cached.Revision == expectedRevision)
-                    && (purpose != FederationTokenPurpose.Playback || cached.LinkedOriginal || !PeerTranscodeCapability.NeedsRefresh(_server.Id)))
+                    && (purpose != FederationTokenPurpose.Playback || cached.LinkedOriginal || !PeerTranscodeCapability.NeedsRefresh(_binding.ServerId)))
                 {
                     return (cached.Token, null, cached.LinkedOriginal, cached.Revision);
                 }
@@ -1285,7 +1348,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 if (!string.IsNullOrEmpty(localActingUserId))
                 {
                     request.Headers.TryAddWithoutValidation(RemoteUserIdHeader, localActingUserId);
-                    if (!string.IsNullOrEmpty(localActingUserName))
+                    if (!string.IsNullOrEmpty(localActingUserName) && MaySendName(localActingUserId))
                     {
                         request.Headers.TryAddWithoutValidation(RemoteUserNameHeader, localActingUserName);
                     }
@@ -1305,19 +1368,19 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 var body = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
                 var result = JsonSerializer.Deserialize<PlaybackTokenResponse>(body, JsonOpts);
-                if (string.IsNullOrEmpty(result?.Token))
+                if (string.IsNullOrEmpty(result?.Token) || !CurrentPairing)
                 {
                     return default;
                 }
 
                 if (purpose == FederationTokenPurpose.Playback && !result.LinkedOriginal)
                 {
-                    PeerTranscodeCapability.RecordPlaybackToken(_server.Id, result.RemoteTranscode);
-                    PeerTranscodeCapability.RecordSharedSegments(_server.Id, result.SharedSegments == true);
-                    PeerTranscodeCapability.RecordQualityLadder(_server.Id, result.QualityLadder == true);
-                    PeerTranscodeCapability.RecordSubtitles(_server.Id, result.Subtitles == true);
-                    PeerTranscodeCapability.RecordCopyPlay(_server.Id, result.CopyPlay == true);
-                    PeerTranscodeCapability.RecordSoundOnly(_server.Id, result.SoundOnly == true);
+                    PeerTranscodeCapability.RecordPlaybackToken(_binding.ServerId, result.RemoteTranscode);
+                    PeerTranscodeCapability.RecordSharedSegments(_binding.ServerId, result.SharedSegments == true);
+                    PeerTranscodeCapability.RecordQualityLadder(_binding.ServerId, result.QualityLadder == true);
+                    PeerTranscodeCapability.RecordSubtitles(_binding.ServerId, result.Subtitles == true);
+                    PeerTranscodeCapability.RecordCopyPlay(_binding.ServerId, result.CopyPlay == true);
+                    PeerTranscodeCapability.RecordSoundOnly(_binding.ServerId, result.SoundOnly == true);
                 }
 
                 if (purpose != FederationTokenPurpose.Playback
@@ -1346,9 +1409,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 {
                     cachedUntil = DateTime.UtcNow.AddMinutes(1);
                 }
-                if (cachedUntil > DateTime.UtcNow)
+                if (cachedUntil > DateTime.UtcNow && CurrentPairing)
                 {
-                    ItemPlaybackTokenCache[cacheKey] = (cachedUntil, result.Token, result.LinkedOriginal, result.LinkedRevision);
+                    ItemPlaybackTokenCache[cacheKey] = (cachedUntil, result.Token, result.LinkedOriginal, result.LinkedRevision, _binding.Fingerprint);
                 }
                 return (result.Token, result.ExpiresUtc, result.LinkedOriginal, result.LinkedRevision);
             }
@@ -1374,6 +1437,17 @@ namespace Jellyfin.Plugin.Federation.Services
             string? localActingUserId = null,
             string? localActingUserName = null)
         {
+            if (!CurrentPairing) return new(StringComparer.OrdinalIgnoreCase);
+            // Check after the response has been disposed, even for a failed
+            // request: a partial hit can still contain the previous link's grants.
+            var result = await GetImageTokensCoreAsync(remoteItemIds, cancellationToken, localActingUserId, localActingUserName).ConfigureAwait(false);
+            if (!CurrentPairing) result.Clear();
+            return result;
+        }
+
+        private async Task<Dictionary<string, string?>> GetImageTokensCoreAsync(IReadOnlyList<string> remoteItemIds,
+            CancellationToken cancellationToken, string? localActingUserId, string? localActingUserName)
+        {
             var result = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
             if (remoteItemIds == null || remoteItemIds.Count == 0)
             {
@@ -1388,8 +1462,8 @@ namespace Jellyfin.Plugin.Federation.Services
             var uncached = new List<string>(distinct.Count);
             foreach (var id in distinct)
             {
-                var cacheKey = $"{_server.Id}:{id}:{localActingUserId ?? string.Empty}:{FederationTokenPurpose.Image}";
-                if (ItemPlaybackTokenCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTime.UtcNow)
+                var cacheKey = $"{_binding.ServerId}:{id}:{localActingUserId ?? string.Empty}:{FederationTokenPurpose.Image}";
+                if (ItemPlaybackTokenCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTime.UtcNow && cached.Pairing == _binding.Fingerprint)
                 {
                     result[id] = cached.Token;
                 }
@@ -1417,7 +1491,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 if (!string.IsNullOrEmpty(localActingUserId))
                 {
                     request.Headers.TryAddWithoutValidation(RemoteUserIdHeader, localActingUserId);
-                    if (!string.IsNullOrEmpty(localActingUserName))
+                    if (!string.IsNullOrEmpty(localActingUserName) && MaySendName(localActingUserId))
                     {
                         request.Headers.TryAddWithoutValidation(RemoteUserNameHeader, localActingUserName);
                     }
@@ -1436,7 +1510,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 var body = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
                 var batch = JsonSerializer.Deserialize<PlaybackTokenBatchResponse>(body, JsonOpts);
-                if (batch?.Tokens == null)
+                if (batch?.Tokens == null || !CurrentPairing)
                 {
                     foreach (var id in uncached)
                     {
@@ -1465,8 +1539,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     result[id!] = entry.Token;
                     if (!string.IsNullOrEmpty(entry.Token))
                     {
-                        var cacheKey = $"{_server.Id}:{id}:{localActingUserId ?? string.Empty}:{FederationTokenPurpose.Image}";
-                        ItemPlaybackTokenCache[cacheKey] = (cachedUntil, entry.Token!, false, null);
+                        var cacheKey = $"{_binding.ServerId}:{id}:{localActingUserId ?? string.Empty}:{FederationTokenPurpose.Image}";
+                        ItemPlaybackTokenCache[cacheKey] = (cachedUntil, entry.Token!, false, null, _binding.Fingerprint);
                     }
                 }
 
@@ -1522,12 +1596,23 @@ namespace Jellyfin.Plugin.Federation.Services
             CancellationToken cancellationToken = default)
             => RequestDownloadTokenAsync(remoteItemId, bulk, cancellationToken, forTransfer: false);
 
-        private async Task<(string? Token, string? Error)> RequestDownloadTokenAsync(
-            string remoteItemId, bool bulk, CancellationToken cancellationToken, bool forTransfer)
+        internal async Task<(string? Token, string? Error)> RequestDownloadTokenAsync(
+            string remoteItemId, bool bulk, CancellationToken cancellationToken, bool forTransfer, Guid? backupAdmin = null)
+        {
+            const string changed = "The source pairing changed. Please retry the download.";
+            if (!CurrentPairing) return (null, changed);
+            var result = await RequestDownloadTokenCoreAsync(remoteItemId, bulk, cancellationToken, forTransfer, backupAdmin).ConfigureAwait(false);
+            return CurrentPairing ? result : (null, changed);
+        }
+
+        private async Task<(string? Token, string? Error)> RequestDownloadTokenCoreAsync(
+            string remoteItemId, bool bulk, CancellationToken cancellationToken, bool forTransfer, Guid? backupAdmin)
         {
             try
             {
-                using var request = new HttpRequestMessage(HttpMethod.Post, "/Plugins/Federation/PlaybackToken")
+                // Backup uses a dedicated client whose BaseAddress includes the Jellyfin base path.
+                const string route = "Plugins/Federation/PlaybackToken";
+                using var request = new HttpRequestMessage(HttpMethod.Post, backupAdmin.HasValue ? route : "/" + route)
                 {
                     Content = new StringContent(
                         JsonSerializer.Serialize(new
@@ -1539,6 +1624,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         "application/json")
                 };
 
+                if (backupAdmin.HasValue) request.Headers.Add(RemoteUserIdHeader, backupAdmin.Value.ToString("N"));
                 using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
@@ -1572,7 +1658,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     return (null, error ?? fallback);
                 }
 
-                var body = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
+                var body = await HttpContentReader.ReadTextAsync(response.Content, backupAdmin.HasValue ? HttpContentReader.ControlJsonLimit : HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
                 var result = JsonSerializer.Deserialize<PlaybackTokenResponse>(body, JsonOpts);
                 var expectedPurpose = bulk ? "BulkDownload" : "Download";
                 if (string.IsNullOrEmpty(result?.Token)
@@ -1610,6 +1696,18 @@ namespace Jellyfin.Plugin.Federation.Services
             string? localUserName,
             CancellationToken cancellationToken = default)
         {
+            if (CurrentPairing)
+            {
+                var result = await GetDeviceDownloadTokenCoreAsync(remoteItemId, localUserId, localUserName, cancellationToken).ConfigureAwait(false);
+                if (CurrentPairing) return result;
+            }
+
+            return DeviceDownloadToken.Refused(403, "The source pairing changed. Please retry the download.", null);
+        }
+
+        private async Task<DeviceDownloadToken> GetDeviceDownloadTokenCoreAsync(
+            string remoteItemId, string localUserId, string? localUserName, CancellationToken cancellationToken)
+        {
             try
             {
                 using var request = new HttpRequestMessage(HttpMethod.Post, "/Plugins/Federation/PlaybackToken")
@@ -1620,7 +1718,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         "application/json")
                 };
                 request.Headers.TryAddWithoutValidation(RemoteUserIdHeader, localUserId);
-                if (!string.IsNullOrEmpty(localUserName))
+                if (!string.IsNullOrEmpty(localUserName) && MaySendName(localUserId))
                 {
                     request.Headers.TryAddWithoutValidation(RemoteUserNameHeader, localUserName);
                 }
@@ -1695,20 +1793,28 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public async Task<string?> GetOrRegisterUserSessionTokenAsync(string localUserId, string? localUserName, CancellationToken cancellationToken = default)
         {
+            if (!CurrentPairing) return null;
+            var result = await GetSessionCoreAsync(localUserId, localUserName, cancellationToken).ConfigureAwait(false);
+            return CurrentPairing ? result : null;
+        }
+
+        private async Task<string?> GetSessionCoreAsync(string localUserId, string? localUserName, CancellationToken cancellationToken)
+        {
             if (string.IsNullOrEmpty(localUserId))
             {
                 return null;
             }
 
-            var cacheKey = $"{_server.Id}:{localUserId}";
-            if (UserSessionTokenCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTime.UtcNow)
+            var cacheKey = $"{_binding.ServerId}:{localUserId}";
+            if (UserSessionTokenCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTime.UtcNow && cached.Pairing == _binding.Fingerprint)
             {
                 return cached.Token;
             }
 
             // Known-old-version remote (a previous 404): skip straight to the
             // caller's item-scoped fallback instead of paying a doomed round trip.
-            if (SessionEndpointUnsupportedCache.TryGetValue(_server.Id, out var unsupportedUntil) && unsupportedUntil > DateTime.UtcNow)
+            if (SessionEndpointUnsupportedCache.TryGetValue(_binding.ServerId, out var unsupported)
+                && unsupported.Until > DateTime.UtcNow && unsupported.Pairing == _binding.Fingerprint)
             {
                 return null;
             }
@@ -1716,7 +1822,7 @@ namespace Jellyfin.Plugin.Federation.Services
             try
             {
                 using var content = new StringContent(
-                    JsonSerializer.Serialize(new { RemoteUserId = localUserId, RemoteUserName = localUserName }),
+                    JsonSerializer.Serialize(new { RemoteUserId = localUserId, RemoteUserName = MaySendName(localUserId) ? localUserName : null }),
                     System.Text.Encoding.UTF8,
                     "application/json");
 
@@ -1725,7 +1831,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 {
                     if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
                     {
-                        SessionEndpointUnsupportedCache[_server.Id] = DateTime.UtcNow + SessionEndpointUnsupportedTtl;
+                        SessionEndpointUnsupportedCache[_binding.ServerId] = (DateTime.UtcNow + SessionEndpointUnsupportedTtl, _binding.Fingerprint);
                     }
 
                     _logger.LogDebug(
@@ -1743,7 +1849,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     return null;
                 }
 
-                UserSessionTokenCache[cacheKey] = (DateTime.UtcNow + UserSessionTokenCacheTtl, result.Token);
+                if (!CurrentPairing) return null;
+                UserSessionTokenCache[cacheKey] = (DateTime.UtcNow + UserSessionTokenCacheTtl, result.Token, _binding.Fingerprint);
                 return result.Token;
             }
             catch (Exception ex)
@@ -1928,13 +2035,13 @@ namespace Jellyfin.Plugin.Federation.Services
                 throw new InvalidOperationException(error ?? $"Could not obtain download authorization from {_server.Name}.");
             }
 
-            var url = $"{RemoteServerClientFactory.EffectiveUrl(_server)}/Plugins/Federation/DirectStream/{itemId}?token={Uri.EscapeDataString(token)}&download=true";
+            var url = $"{_binding.BaseUrl}/Plugins/Federation/DirectStream/{itemId}?token={Uri.EscapeDataString(token)}&download=true";
 
             // Over the direct link when it's up: a friend behind a slow tunnel
             // sends the file at its home speed. A resumed download may switch
             // between the two; both serve the same bytes.
             HttpClient? link = null;
-            var viaLink = DirectLink.DirectLinkManager.Current is { } links && links.TryGetClient(_server.Id, out link);
+            var viaLink = DirectLink.DirectLinkManager.Current is { } links && links.TryGetClient(_binding.ServerId, out link);
             await DownloadTransfer.CopyUrlToFileAsync(
                 viaLink ? link! : DownloadHttpClient,
                 viaLink ? DirectLink.DirectLinkRelay.ToLinkUri(url).ToString() : url,
@@ -1953,7 +2060,7 @@ namespace Jellyfin.Plugin.Federation.Services
             try
             {
                 // A paired friend's link carries only Federation's own friend routes.
-                var path = _server.Paired ? "/Plugins/Federation/Peer/SystemInfo" : "/System/Info/Public";
+                var path = _binding.Paired ? "/Plugins/Federation/Peer/SystemInfo" : "/System/Info/Public";
                 var response = await _httpClient.GetAsync(path, cancellationToken).ConfigureAwait(false);
                 response.EnsureSuccessStatusCode();
                 return true;
@@ -1987,7 +2094,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public async Task<FederationPeerStatus> GetFederationPeerStatusAsync(CancellationToken cancellationToken = default)
         {
-            var cacheKey = _server.Id ?? _server.Url;
+            var cacheKey = _binding.ServerId ?? _server.Url;
             if (PeerStatusCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTime.UtcNow)
             {
                 return cached.Status;
@@ -2006,7 +2113,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             // Pairing only works between two Federation servers, and the link carries
             // only Federation's friend routes (not the admin page this probe uses).
-            if (_server.Paired)
+            if (_binding.Paired)
             {
                 return FederationPeerStatus.Installed;
             }
@@ -2170,7 +2277,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 using var request = new HttpRequestMessage(
                     HttpMethod.Get,
-                    $"{RemoteServerClientFactory.EffectiveUrl(_server)}/Plugins/Federation/DirectStream/{itemId:N}?token={Uri.EscapeDataString(token)}");
+                    $"{_binding.BaseUrl}/Plugins/Federation/DirectStream/{itemId:N}?token={Uri.EscapeDataString(token)}");
                 request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, sampleBytes - 1);
                 using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
                 if (response.StatusCode != System.Net.HttpStatusCode.PartialContent
@@ -2319,6 +2426,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 item.Overview = overviewProp.GetString();
             }
 
+            if (itemElement.TryGetProperty("PrimaryImageAspectRatio", out var aspect) && aspect.ValueKind == JsonValueKind.Number
+                && aspect.TryGetDouble(out var ratio) && ratio is > 0 and < 100) item.PrimaryImageAspectRatio = ratio;
+
             if (itemElement.TryGetProperty("CommunityRating", out var ratingProp) && ratingProp.ValueKind == JsonValueKind.Number)
             {
                 item.CommunityRating = (float?)ratingProp.GetDouble();
@@ -2380,6 +2490,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     // headers and playback URLs can contain a friend's credentials.
                     item.MediaSources = parsed?.Select(source => new MediaSourceInfo
                     {
+                        Name = EditionIdentity.SourceLabel(source.Name),
                         Container = source.Container,
                         Size = source.Size,
                         Bitrate = source.Bitrate,
@@ -2472,6 +2583,9 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 item.ParentIndexNumber = parentIndex;
             }
+
+            if (itemElement.TryGetProperty("IndexNumberEnd", out var end) && end.ValueKind == JsonValueKind.Number
+                && end.TryGetInt32(out var endIndex)) item.IndexNumberEnd = endIndex;
 
             if (itemElement.TryGetProperty("IndexNumber", out var indexProp) && indexProp.TryGetInt32(out var indexNum))
             {
@@ -2625,7 +2739,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var request = new HttpRequestMessage(HttpMethod.Get, url);
-            if (_server.IsThroughLink)
+            if (IsThroughLink)
             {
                 request.Headers.TryAddWithoutValidation("X-Federation-Native-Only", "1");
             }
@@ -2643,7 +2757,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 request.Headers.TryAddWithoutValidation(RemoteUserIdHeader, localActingUserId);
             }
 
-            if (!string.IsNullOrEmpty(localActingUserName))
+            if (!string.IsNullOrEmpty(localActingUserName) && MaySendName(localActingUserId))
             {
                 request.Headers.TryAddWithoutValidation(RemoteUserNameHeader, localActingUserName);
             }
@@ -2651,14 +2765,14 @@ namespace Jellyfin.Plugin.Federation.Services
             return _httpClient.SendAsync(request, cancellationToken);
         }
 
-        private static HttpClient CreateDefaultHttpClient(RemoteServer server)
+        internal static HttpClient CreateDefaultHttpClient(RemoteServerBinding binding, Action<Uri, Uri>? onBlocked = null)
         {
             // The token rides as a default header, so stock redirect following would
             // resend it to whatever host an answer names. TokenRedirect.FollowHandler
             // follows only same-site hops.
-            var client = new HttpClient(new TokenRedirect.FollowHandler())
+            var client = new HttpClient(new TokenRedirect.FollowHandler(onBlocked))
             {
-                BaseAddress = new Uri(RemoteServerClientFactory.EffectiveUrl(server)),
+                BaseAddress = new Uri(binding.BaseUrl),
                 Timeout = TimeSpan.FromMinutes(5)
             };
 
@@ -2668,7 +2782,7 @@ namespace Jellyfin.Plugin.Federation.Services
             // It deliberately does not satisfy Jellyfin's native X-Emby-Token
             // auth at all - see FederationTokenAuth's own doc comment for why
             // that is the entire point.
-            client.DefaultRequestHeaders.Add(FederationTokenAuth.Header, server.ApiKey);
+            client.DefaultRequestHeaders.Add(FederationTokenAuth.Header, binding.ApiKey);
             return client;
         }
 

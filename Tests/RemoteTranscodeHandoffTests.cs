@@ -16,8 +16,16 @@ namespace Jellyfin.Plugin.Federation.Tests;
 /// paths, the credentials stripped from every forwarded query and playlist URI,
 /// the friend's limits, and the receiver's memory of grants and capability.
 /// </summary>
+[Collection("PluginInstance")]
 public class RemoteTranscodeHandoffTests
 {
+    private static PeerPlaybackGrants.Issuer RegisterOwner(RealPluginInstance plugin)
+    {
+        var owner = new Configuration.RemoteServer { Id = "owner", Url = "https://owner.example" };
+        plugin.Configuration.RemoteServers.Add(owner);
+        return PeerPlaybackGrants.Issuer.Capture(owner);
+    }
+
     private static readonly Guid Item = Guid.Parse("0123456789abcdef0123456789abcdef");
     private static readonly Guid Source = Guid.Parse("fedcba9876543210fedcba9876543210");
 
@@ -96,7 +104,8 @@ public class RemoteTranscodeHandoffTests
         // grant must never make a conversion go to that friend.
         var user = Guid.NewGuid();
         var item = Guid.NewGuid();
-        PeerPlaybackGrants.RecordDirect(user, item, item.ToString("N"), "owner", item, "token", "remote-source");
+        using var plugin = new RealPluginInstance();
+        PeerPlaybackGrants.RecordDirect(user, item, item.ToString("N"), RegisterOwner(plugin), item, "token", "remote-source");
 
         Assert.Null(PeerPlaybackGrants.Find(user, item, null));
         var grant = PeerPlaybackGrants.FindDirect(user, item, null);
@@ -143,7 +152,8 @@ public class RemoteTranscodeHandoffTests
         {
             var user = Guid.NewGuid();
             var remoteMediaSource = Guid.NewGuid().ToString("N");
-            PeerPlaybackGrants.Record(user, Item, Source.ToString("N"), "owner", Item, "token", remoteMediaSource);
+            using var plugin = new RealPluginInstance();
+            PeerPlaybackGrants.Record(user, Item, Source.ToString("N"), RegisterOwner(plugin), Item, "token", remoteMediaSource);
             var grant = PeerPlaybackGrants.Find(user, Item, Source.ToString("N"));
             Assert.NotNull(grant);
             Assert.Equal(remoteMediaSource, grant!.RemoteMediaSourceId);
@@ -401,7 +411,8 @@ public class RemoteTranscodeHandoffTests
         Assert.Equal("ABC123", token);
         Assert.Null(PeerPlaybackGrants.TokenFromDirectPath("http://127.0.0.1:8096/Plugins/Federation/Stream?serverId=x"));
 
-        PeerPlaybackGrants.Record(viewer, item, item.ToString("N"), "owner", remote, token!);
+        using var plugin = new RealPluginInstance();
+        PeerPlaybackGrants.Record(viewer, item, item.ToString("N"), RegisterOwner(plugin), remote, token!);
 
         Assert.Equal("ABC123", PeerPlaybackGrants.Find(viewer, item, null)!.Token);
         Assert.Equal("ABC123", PeerPlaybackGrants.Find(viewer, item, item.ToString("D"))!.Token);
@@ -448,10 +459,11 @@ public class RemoteTranscodeHandoffTests
                 return Task.FromResult(response);
             }
         };
+        using var plugin = new RealPluginInstance();
         var handoff = new FederationRemoteTranscodeFilter.Handoff(
             "https://owner.example/Plugins/Federation/Peer/Play/token/videos/0123456789abcdef0123456789abcdef/main.m3u8",
             "owner", "Owner", Guid.NewGuid(), Source.ToString("N"), "https://owner.example",
-            RemoteMediaKind.HlsVariant, "https://receiver.example", false);
+            RemoteMediaKind.HlsVariant, "https://receiver.example", false) { Origin = RegisterOwner(plugin) };
 
         var (result, status) = await filter.FetchAsync(handoff, true, "/relay", CancellationToken.None);
 
@@ -482,10 +494,11 @@ public class RemoteTranscodeHandoffTests
                 });
             }
         };
+        using var plugin = new RealPluginInstance();
         var handoff = new FederationRemoteTranscodeFilter.Handoff(
             "https://owner.example/Plugins/Federation/Peer/Play/token/videos/0123456789abcdef0123456789abcdef/main.m3u8",
             "owner", "Owner", Guid.NewGuid(), Source.ToString("N"), "https://owner.example",
-            RemoteMediaKind.HlsVariant, "https://receiver.example", false);
+            RemoteMediaKind.HlsVariant, "https://receiver.example", false) { Origin = RegisterOwner(plugin) };
 
         var (result, status) = await filter.FetchAsync(handoff, true, "/relay", CancellationToken.None);
 
@@ -509,10 +522,11 @@ public class RemoteTranscodeHandoffTests
                 throw new System.Net.Http.HttpRequestException("connection reset");
             }
         };
+        using var plugin = new RealPluginInstance();
         var handoff = new FederationRemoteTranscodeFilter.Handoff(
             "https://owner.example/Plugins/Federation/Peer/Play/token/videos/0123456789abcdef0123456789abcdef/main.m3u8",
             "owner", "Owner", Guid.NewGuid(), Source.ToString("N"), "https://owner.example",
-            RemoteMediaKind.HlsVariant, "https://receiver.example", false);
+            RemoteMediaKind.HlsVariant, "https://receiver.example", false) { Origin = RegisterOwner(plugin) };
 
         var (result, status) = await filter.FetchAsync(handoff, true, "/relay", CancellationToken.None);
 
@@ -535,10 +549,11 @@ public class RemoteTranscodeHandoffTests
                 return Task.FromResult(new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.BadGateway));
             }
         };
+        using var plugin = new RealPluginInstance();
         var handoff = new FederationRemoteTranscodeFilter.Handoff(
             "https://owner.example/Plugins/Federation/Peer/Play/token/videos/0123456789abcdef0123456789abcdef/main.m3u8",
             "owner", "Owner", Guid.NewGuid(), Source.ToString("N"), "https://owner.example",
-            RemoteMediaKind.HlsVariant, "https://receiver.example", false);
+            RemoteMediaKind.HlsVariant, "https://receiver.example", false) { Origin = RegisterOwner(plugin) };
 
         var (result, status) = await filter.FetchAsync(handoff, true, "/relay", CancellationToken.None);
 

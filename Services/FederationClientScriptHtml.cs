@@ -16,6 +16,6 @@ internal static class FederationClientScriptHtml
         // The window plugin definition must exist before jellyfin-web loads its
         // config.json. Blocking only in the opt-in player preview avoids that race.
         var firstScript = cleaned.IndexOf("<script", StringComparison.OrdinalIgnoreCase);
-        return cleaned.Insert(adaptive && firstScript >= 0 ? firstScript : body, adaptive ? Early : Deferred);
+        return cleaned.Insert(firstScript >= 0 ? firstScript : body, adaptive ? Early : Deferred);
     }
 }

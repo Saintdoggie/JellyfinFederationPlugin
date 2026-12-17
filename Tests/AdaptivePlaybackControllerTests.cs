@@ -83,6 +83,7 @@ public sealed class AdaptivePlaybackControllerTests : IDisposable
 
         var result = Assert.IsType<OkObjectResult>(await _controller.Sources(_itemId));
         using var json = JsonDocument.Parse(JsonSerializer.Serialize(result.Value));
+        Assert.Equal(8_000_000, json.RootElement.GetProperty("Sources")[0].GetProperty("Bitrate").GetInt64());
         Assert.Equal(74.35, json.RootElement.GetProperty("Sources")[0].GetProperty("Score").GetDouble());
     }
 

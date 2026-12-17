@@ -231,6 +231,7 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 ep.SeriesName = entry.Metadata.SeriesName;
                 ep.IndexNumber = entry.Metadata.IndexNumber;
+                ep.IndexNumberEnd = entry.Metadata.IndexNumberEnd;
                 ep.ParentIndexNumber = entry.Metadata.ParentIndexNumber;
 
                 // ParentId (set by the caller) is the raw hierarchy link; clients

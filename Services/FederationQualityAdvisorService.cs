@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.Federation.Configuration;
 using MediaBrowser.Controller.Entities;
@@ -47,15 +49,21 @@ namespace Jellyfin.Plugin.Federation.Services
         private readonly ILibraryManager _libraryManager;
         private readonly FederationItemCache _cache;
         private readonly ILogger<FederationQualityAdvisorService> _logger;
+        private readonly WatchProgressService _progress;
+        private readonly FederationItemPersistenceService _persistence;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="FederationQualityAdvisorService"/> class.
         /// </summary>
-        public FederationQualityAdvisorService(ILibraryManager libraryManager, FederationLibraryManager federationManager, ILogger<FederationQualityAdvisorService> logger)
+        public FederationQualityAdvisorService(ILibraryManager libraryManager, FederationLibraryManager federationManager,
+            ILogger<FederationQualityAdvisorService> logger, WatchProgressService progress,
+            FederationItemPersistenceService persistence)
         {
             _libraryManager = libraryManager;
             _cache = federationManager.Cache;
             _logger = logger;
+            _progress = progress;
+            _persistence = persistence;
         }
 
         /// <summary>
@@ -161,22 +169,23 @@ namespace Jellyfin.Plugin.Federation.Services
                     continue;
                 }
 
+                if (WatchProgressIdentity.From(item, _libraryManager.GetItemById) is not { } identity
+                    || !identity.MatchesEntry(match, _cache)) continue;
                 var (localHeight, localBitrate) = BestVideoStream(item.GetMediaStreams());
-                var (remoteHeight, remoteBitrate) = BestVideoStream(match.Metadata.MediaStreams);
+                // A merged row can retain a departed primary's streams even
+                // after pruning leaves only one source. Never infer ownership
+                // of that summary from the current source count.
+                var streams = source.MediaStreams;
+                var (remoteHeight, remoteBitrate) = BestVideoStream(streams);
 
-                if (!IsUpgrade(localHeight, localBitrate, remoteHeight, remoteBitrate))
+                if (localHeight <= 0 || !IsUpgrade(localHeight, localBitrate, remoteHeight, remoteBitrate)
+                    || !HasQualityEvidence(match, source, identity))
                 {
                     continue;
                 }
 
-                // The Jellyfin-peer remote id is the cached source's own RemoteItemId
-                // directly; a non-Jellyfin (Plex) source's real id has to come from
-                // RemoteNativeId instead - see FederationStreamHandler.ResolveExternalNativeId's
-                // doc comment for why the two can't be interchanged.
-                var nativeItemId = server.Kind == ServerKind.Jellyfin
-                    ? source.RemoteItemId.ToString()
-                    : match.Metadata.RemoteNativeId;
-                if (string.IsNullOrEmpty(nativeItemId))
+                var nativeItemId = ExactNativeId(server, source);
+                if (string.IsNullOrWhiteSpace(nativeItemId))
                 {
                     continue;
                 }
@@ -184,6 +193,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 var candidate = new QualityUpgradeCandidate
                 {
                     LocalItemId = item.Id.ToString(),
+                    CacheKey = match.Key,
+                    RemoteId = source.RemoteItemId,
+                    LinkedRevision = source.LinkedRevision,
+                    RemoteStreams = streams,
+                    LocalPath = item.Path,
                     Name = item.Name,
                     Year = item.ProductionYear,
                     LocalHeight = localHeight,
@@ -230,16 +244,19 @@ namespace Jellyfin.Plugin.Federation.Services
         /// based media and missing paths fail closed; this endpoint is intentionally
         /// a cleanup operation and never downloads the remote replacement.
         /// </summary>
-        public QualityCleanupBatchResult RemoveLocalCopies(IEnumerable<string> approvedItemIds)
+        public async Task<QualityCleanupBatchResult> RemoveLocalCopiesAsync(IEnumerable<string> approvedItemIds, CancellationToken token)
         {
             var approved = new HashSet<string>(approvedItemIds ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+            _persistence.ResetLocalMatchCache();
             var current = FindUpgrades()
                 .Where(c => approved.Contains(c.LocalItemId))
                 .ToDictionary(c => c.LocalItemId, StringComparer.OrdinalIgnoreCase);
             var result = new QualityCleanupBatchResult();
+            var replacements = new List<FederatedCacheEntry>();
 
             foreach (var itemId in approved)
             {
+                if (token.IsCancellationRequested) break;
                 if (!current.TryGetValue(itemId, out var candidate) || !Guid.TryParse(itemId, out var guid))
                 {
                     result.Items.Add(new QualityCleanupItemResult(itemId, false, 0, "This item is no longer an exact better-copy candidate."));
@@ -255,8 +272,26 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 try
                 {
-                    var size = GetLocalFileSize(item!.Path);
+                    if (!_progress.Checkpoint([item!], token))
+                    {
+                        result.Items.Add(new QualityCleanupItemResult(itemId, false, 0, "Watch progress could not be saved. The local copy was kept."));
+                        continue;
+                    }
+
+                    // The checkpoint can take time. Do not delete a changed local
+                    // file or rely on stale evidence about the selected friend.
+                    item = _libraryManager.GetItemById(guid);
+                    var size = GetLocalFileSize(item?.Path);
+                    if (!IsExactRemovableLocalFile(item, candidate) || item!.Path != candidate.LocalPath
+                        || !StillAvailable(item, candidate, out var replacement))
+                    {
+                        result.Items.Add(new QualityCleanupItemResult(itemId, false, 0, "The matching copy changed or is unavailable. The local copy was kept."));
+                        continue;
+                    }
+
+                    token.ThrowIfCancellationRequested();
                     _libraryManager.DeleteItem(item, new DeleteOptions { DeleteFileLocation = true });
+                    replacements.Add(replacement!);
                     result.Items.Add(new QualityCleanupItemResult(itemId, true, size, "Removed the approved local copy."));
                     _logger.LogInformation("[Federation] Removed approved local cleanup copy {ItemId} ({Name})", itemId, candidate.Name);
                 }
@@ -271,6 +306,8 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 try
                 {
+                    _progress.Schedule();
+                    await _persistence.AddReplacementsAsync(replacements, token).ConfigureAwait(false);
                     _libraryManager.QueueLibraryScan();
                 }
                 catch (Exception ex)
@@ -281,6 +318,44 @@ namespace Jellyfin.Plugin.Federation.Services
 
             return result;
         }
+
+        private bool StillAvailable(BaseItem item, QualityUpgradeCandidate candidate, out FederatedCacheEntry? entry)
+        {
+            var (height, bitrate) = BestVideoStream(item.GetMediaStreams());
+            var config = Plugin.Instance?.Configuration;
+            entry = _cache.GetEntryByKey(candidate.CacheKey);
+            if (config == null || !config.PreferHigherQualityRemotes || !config.EnableDedup || entry == null || _cache.DestructiveReconcileBlocked
+                || config.HiddenFederatedItemIds.Contains(candidate.CacheKey, StringComparer.OrdinalIgnoreCase)
+                || config.QualityUpgradeExcludedItemIds.Contains(candidate.LocalItemId, StringComparer.OrdinalIgnoreCase)
+                || !IsOwnedRemoteCopy(entry.Metadata.ProviderIds)
+                || !_persistence.CanAddReplacement(entry, config)
+                || WatchProgressIdentity.From(item, _libraryManager.GetItemById) is not { } identity || !identity.MatchesEntry(entry, _cache)
+                || entry.GetPrimarySource() is not { } source || source.ServerId != candidate.RemoteServerId
+                || source.RemoteItemId != candidate.RemoteId || (height, bitrate) != (candidate.LocalHeight, candidate.LocalBitrate)) return false;
+            var name = entry.MappingName;
+            if (!config.LibraryMappings.Any(m => m.Enabled && m.LocalLibraryName == name && m.RemoteLibrarySources.Any(l => l.ServerId == source.ServerId))
+                || config.RemoteServers.FirstOrDefault(s => s.Id == source.ServerId) is not { Enabled: true } server
+                || LinkCatalog.IsHiddenLinkedSource(server)
+                || FederationItemPersistenceService.AvailabilityOverride?.IsOffline(source.ServerId) == true) return false;
+
+            // A refresh replaces the stream array. Even the same best height
+            // and bitrate do not prove that a new snapshot is the one reviewed.
+            var remote = BestVideoStream(source.MediaStreams);
+            return HasQualityEvidence(entry, source, identity)
+                && ExactNativeId(server, source) == candidate.RemoteNativeItemId
+                && source.LinkedRevision == candidate.LinkedRevision
+                && ReferenceEquals(source.MediaStreams, candidate.RemoteStreams)
+                && remote == (candidate.RemoteHeight, candidate.RemoteBitrate)
+                && IsUpgrade(height, bitrate, remote.Height, remote.Bitrate);
+        }
+
+        private static string? ExactNativeId(RemoteServer server, FederatedSource source)
+            => server.Kind == ServerKind.Jellyfin ? source.RemoteItemId.ToString() : source.NativeId;
+
+        private bool HasQualityEvidence(FederatedCacheEntry entry, FederatedSource source, WatchProgressIdentity identity)
+            => ReferenceEquals(_cache.GetEntryByKey(entry.Key)?.GetPrimarySource(), source)
+                && source.RemoteItemId != Guid.Empty && source.HasCurrentMediaStreams
+                && IsOwnedRemoteCopy(source.ProviderIds) && identity.Ids.Matches(WatchProviders.From(source.ProviderIds));
 
         internal static long GetLocalFileSize(string? path)
         {
@@ -361,6 +436,11 @@ namespace Jellyfin.Plugin.Federation.Services
     /// </summary>
     public class QualityUpgradeCandidate
     {
+        internal string CacheKey { get; init; } = string.Empty;
+        internal Guid RemoteId { get; init; }
+        internal string? LinkedRevision { get; init; }
+        internal MediaStream[]? RemoteStreams { get; init; }
+        internal string? LocalPath { get; init; }
         public string LocalItemId { get; set; } = string.Empty;
 
         public string Name { get; set; } = string.Empty;

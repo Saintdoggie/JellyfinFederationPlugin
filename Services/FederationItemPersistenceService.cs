@@ -45,6 +45,7 @@ namespace Jellyfin.Plugin.Federation.Services
         private readonly ILogger<FederationItemPersistenceService> _logger;
         private readonly FederationLibraryManager _federationManager;
         private readonly FederationVisibilityService? _visibility;
+        private readonly WatchProgressService? _progress;
         private readonly FederationArtworkService? _artworkService;
         private readonly SemaphoreSlim _reconcileGate = new(1, 1);
 
@@ -57,7 +58,8 @@ namespace Jellyfin.Plugin.Federation.Services
             FederationLibraryManager federationManager,
             IItemPersistenceService itemPersistence,
             FederationArtworkService? artworkService = null,
-            FederationVisibilityService? visibility = null)
+            FederationVisibilityService? visibility = null,
+            WatchProgressService? progress = null)
         {
             _libraryManager = libraryManager;
             _itemPersistence = itemPersistence;
@@ -65,6 +67,32 @@ namespace Jellyfin.Plugin.Federation.Services
             _federationManager = federationManager;
             _artworkService = artworkService;
             _visibility = visibility;
+            _progress = progress;
+        }
+
+        // Unlike normal reconciliation, these callers also drop the cache or
+        // remove the virtual folder. Get a durable snapshot before either step.
+        internal async Task CheckpointMappingAsync(string name, CancellationToken token)
+        {
+            if (_progress == null) return;
+            await _reconcileGate.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                var folder = _libraryManager.GetUserRootFolder().Children.OfType<Folder>()
+                    .FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase));
+                if (folder != null && !_progress.Checkpoint(folder.GetRecursiveChildren()
+                    .Where(i => FederationLibraryManager.GetFederationKey(i) != null), token))
+                    throw new InvalidOperationException("Local watch progress could not be saved.");
+            }
+            finally { _reconcileGate.Release(); }
+        }
+
+        internal async Task ReconcileBeforeRemovalAsync(LibraryMapping mapping, CancellationToken token)
+        {
+            if (!await TryReconcileMappingAsync(mapping, token, false, false, false, checkpointedBeforeClear: true).ConfigureAwait(false)
+                && _progress != null && _libraryManager.GetUserRootFolder().Children.OfType<Folder>()
+                    .Any(f => string.Equals(f.Name, mapping.LocalLibraryName, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidOperationException("Library removal stopped because reconciliation did not finish.");
         }
 
         /// <summary>
@@ -103,6 +131,53 @@ namespace Jellyfin.Plugin.Federation.Services
             bool forceRecreateAll = false)
             => TryReconcileMappingAsync(mapping, cancellationToken, forceRecreateNested, sweepSyntheticSeasons, forceRecreateAll);
 
+        // A better episode is not a replacement if normal reconciliation
+        // would suppress its entire series or season. Use the same policy.
+        internal bool CanAddReplacement(FederatedCacheEntry entry, PluginConfiguration config)
+        {
+            var folder = _libraryManager.GetUserRootFolder().Children.OfType<Folder>()
+                .FirstOrDefault(f => string.Equals(f.Name, entry.MappingName, StringComparison.OrdinalIgnoreCase));
+            if (folder == null || folder is CollectionFolder collection && !collection.GetPhysicalFolders().Any()) return false;
+            if (entry.ParentKey == null) return entry.ItemType == "Movie";
+            var keys = config.DedupProviderIds;
+            var parent = _federationManager.Cache.GetEntryByKey(entry.ParentKey);
+            if (entry.ItemType == "Episode")
+            {
+                // EpisodeUnion can display missing episodes under real parents,
+                // but that alone is not a safe reason to delete a local file.
+                // Require an exact, numbered season before altering the library.
+                if (parent is not { ItemType: "Season", ParentKey: not null }
+                    || parent.Metadata.IndexNumber is not >= 0 || parent.Metadata.IndexNumber != entry.Metadata.ParentIndexNumber
+                    || parent.MappingName != entry.MappingName
+                    || _federationManager.Cache.GetEntryByKey(parent.ParentKey) is not { ItemType: "Series" } show
+                    || show.MappingName != entry.MappingName) return false;
+            }
+            return IsEntryValid(parent, keys, LocalProviderIdsForSync(keys),
+                new HashSet<string>(config.HiddenFederatedItemIds, StringComparer.OrdinalIgnoreCase), ResolveOfflineServerIds(config));
+        }
+
+        // A scan alone does not materialize a shadow item. Offer the approved
+        // replacements now, without running any reconciliation deletions,
+        // unrelated restamps, network artwork requests or new downloads.
+        internal async Task AddReplacementsAsync(IEnumerable<FederatedCacheEntry> entries, CancellationToken token)
+        {
+            ResetLocalMatchCache();
+            foreach (var batch in entries.GroupBy(e => e.MappingName, StringComparer.OrdinalIgnoreCase))
+            {
+                var mapping = Plugin.Instance?.Configuration.LibraryMappings.FirstOrDefault(m => m.Enabled
+                    && string.Equals(m.LocalLibraryName, batch.Key, StringComparison.OrdinalIgnoreCase));
+                if (mapping == null) continue;
+                var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var entry in batch)
+                {
+                    var next = entry;
+                    while (next != null && keys.Add(next.Key))
+                        next = next.ParentKey == null ? null : _federationManager.Cache.GetEntryByKey(next.ParentKey);
+                }
+                await TryReconcileMappingAsync(mapping, token, false, false, false, keys).ConfigureAwait(false);
+            }
+        }
+
         // Best-effort callers keep the Task API; sync needs to distinguish a completed
         // reconciliation from a skipped or failed write before recording success.
         internal async Task<bool> TryReconcileMappingAsync(
@@ -110,7 +185,9 @@ namespace Jellyfin.Plugin.Federation.Services
             CancellationToken cancellationToken,
             bool forceRecreateNested,
             bool sweepSyntheticSeasons,
-            bool forceRecreateAll)
+            bool forceRecreateAll,
+            IReadOnlySet<string>? additionsOnly = null,
+            bool checkpointedBeforeClear = false)
         {
             await _reconcileGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
@@ -166,7 +243,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 {
                     allChildren = libraryFolder.GetRecursiveChildren().ToList();
                 }
-                catch (InvalidOperationException ex) when (ex.Message.Contains("deserialize", StringComparison.OrdinalIgnoreCase))
+                catch (InvalidOperationException ex) when (additionsOnly == null && ex.Message.Contains("deserialize", StringComparison.OrdinalIgnoreCase))
                 {
                     // Self-healing: 0.0.22-0.0.24 persisted items under plugin subclasses
                     // (FederatedMovie, FederatedSeries, ...) that no longer exist as of
@@ -220,8 +297,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 // leftovers unconditionally; this becomes a no-op after the
                 // first run on each upgraded server.
                 var legacy = allChildren
-                    .Where(i => i.Path != null && i.Path.StartsWith("federation://", StringComparison.OrdinalIgnoreCase))
+                    .Where(i => additionsOnly == null && i.Path != null && i.Path.StartsWith("federation://", StringComparison.OrdinalIgnoreCase))
                     .ToList();
+                if (legacy.Count > 0 && _progress?.Checkpoint(legacy, cancellationToken) == false) return false;
                 foreach (var stale in legacy)
                 {
                     _libraryManager.DeleteItem(stale, new DeleteOptions { DeleteFileLocation = false });
@@ -309,6 +387,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     ? (config?.DedupProviderIds ?? new List<string>())
                     : new List<string>();
                 var localProviderIds = LocalProviderIdsForSync(dedupKeys);
+                var episodes = new EpisodeUnion(desired, allChildren, dedupKeys);
 
                 // Offline servers (see FederationAvailabilityService): entries
                 // whose every source server is currently unreachable are never
@@ -358,6 +437,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 var orphanSamples = new List<string>();
                 foreach (var e in desired)
                 {
+                    if (additionsOnly != null && (!additionsOnly.Contains(e.Key)
+                        || !IsEntryValid(e, dedupKeys, localProviderIds, hiddenKeys, offlineServerIds))) continue;
                     if (existingKeys.Contains(e.Key))
                     {
                         skipExisting++;
@@ -376,7 +457,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         continue;
                     }
 
-                    if (HasLocalMatch(e, dedupKeys, localProviderIds))
+                    if (episodes.Covered(e.Key) || HasLocalMatch(e, dedupKeys, localProviderIds))
                     {
                         skipLocalMatch++;
                         if (localMatchSamples.Count < 5)
@@ -423,6 +504,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
 
                     item.ParentId = parentEntry != null ? _federationManager.ComputeItemId(parentEntry) : itemParent.Id;
+                    episodes.Attach(item, e, item.ParentId);
                     toCreate.Add((item, e, depth));
                 }
 
@@ -440,6 +522,9 @@ namespace Jellyfin.Plugin.Federation.Services
                     toCreate.Count,
                     string.Join(", ", toCreate.GroupBy(x => x.Depth).OrderBy(g => g.Key).Select(g => $"{g.Key}:{g.Count()}")));
 
+                // Never delete or mutate pre-existing items on the cleanup path.
+                if (additionsOnly != null) existing.Clear();
+
                 // Retroactively remove federated items that duplicate content the
                 // user already owns locally (added by earlier plugin versions before
                 // this dedup check existed, or left behind by a config change), and
@@ -449,7 +534,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 // above); only items whose servers were disabled are.
                 var toDelete = existing
                     .Where(x => !IsEntryValid(_federationManager.Cache.GetEntryByKey(x.Key!), dedupKeys, localProviderIds, hiddenKeys, removedServerIds)
-                        || forcedRecreateKeys.Contains(x.Key!))
+                        || episodes.Covered(x.Key!) || forcedRecreateKeys.Contains(x.Key!))
                     .Select(x => x.Item)
                     .ToList();
                 var hideExisting = hideOffline
@@ -472,6 +557,9 @@ namespace Jellyfin.Plugin.Federation.Services
                     toDelete.Clear();
                 }
 
+                // Do not reinterpret mixed timelines as safe after ClearMapping
+                // has stripped their evidence. The pre-clear snapshot is authoritative.
+                if (!checkpointedBeforeClear && toDelete.Count > 0 && _progress?.Checkpoint(toDelete, cancellationToken) == false) return false;
                 foreach (var stale in toDelete)
                 {
                     _libraryManager.DeleteItem(stale, new DeleteOptions { DeleteFileLocation = false });
@@ -518,7 +606,13 @@ namespace Jellyfin.Plugin.Federation.Services
                     // for new items above.
                     var parentEntry = entry.ParentKey != null ? _federationManager.Cache.GetEntryByKey(entry.ParentKey) : null;
                     var expectedParent = parentEntry != null ? _federationManager.ComputeItemId(parentEntry) : itemParent.Id;
-                    if (x.Item.ParentId != expectedParent)
+                    if (entry.ItemType is "Episode" or "Season")
+                    {
+                        var series = parentEntry?.ParentKey is { } key ? _federationManager.Cache.GetEntryByKey(key) : null;
+                        sourceMetadataChanged |= episodes.Attach(x.Item, entry, expectedParent,
+                            series == null ? null : _federationManager.ComputeItemId(series));
+                    }
+                    else if (x.Item.ParentId != expectedParent)
                     {
                         x.Item.ParentId = expectedParent;
                         if (x.Item is MediaBrowser.Controller.Entities.Audio.Audio song)
@@ -798,6 +892,9 @@ namespace Jellyfin.Plugin.Federation.Services
                         freshCount);
                 }
 
+                // Includes reachability-only reconciliations with no creations.
+                _progress?.Schedule();
+                if (additionsOnly != null) return true;
                 if (_artworkService != null && artworkCandidates.Count > 0)
                 {
                     var artworkUpdated = new List<BaseItem>();
@@ -1340,7 +1437,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
             foreach (var item in allItems)
             {
-                if (FederationLibraryManager.GetFederationKey(item) != null)
+                if (item.IsVirtualItem || FederationLibraryManager.GetFederationKey(item) != null)
                 {
                     continue;
                 }
@@ -1356,6 +1453,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     if (FederationLibraryManager.TryGetProviderId(item.ProviderIds, key, out var val))
                     {
                         localProviderIds.Add($"{key}:{val}");
+                        if (item is MediaBrowser.Controller.Entities.Movies.Movie film)
+                            localProviderIds.Films.Add($"{key}:{val}", film);
                     }
                 }
             }
@@ -1453,14 +1552,19 @@ namespace Jellyfin.Plugin.Federation.Services
         private sealed class LocalMovieIndex() : HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             internal LocalMovieMatches Movies { get; } = new();
+            internal IdentifiedMovieMatches Films { get; } = new();
         }
 
         internal static bool HasLocalMatch(FederatedCacheEntry? entry, List<string> dedupKeys, IReadOnlySet<string> localProviderIds)
         {
             if (entry == null || dedupKeys.Count == 0) return false;
-            if (localProviderIds is LocalMovieIndex index && MovieIdentity.Untagged(entry))
+            // TV coverage is determined by EpisodeUnion, not a server-wide id set.
+            if (entry.ItemType is "Series" or "Season" or "Episode") return false;
+            if (localProviderIds is LocalMovieIndex index && entry.ItemType == "Movie")
             {
-                return index.Movies.UniqueId(MovieIdentity.From(entry.Metadata)).HasValue;
+                return MovieIdentity.Untagged(entry)
+                    ? index.Movies.UniqueId(MovieIdentity.From(entry.Metadata)).HasValue
+                    : index.Films.Matches(entry, dedupKeys);
             }
 
             if (localProviderIds.Count == 0 || entry.Metadata.ProviderIds == null)

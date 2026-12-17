@@ -177,7 +177,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var server = Config?.RemoteServers?.FirstOrDefault(s => s.Id == grant.ServerId);
-            return FederationMediaSourceProvider.UsesRemoteTranscode(server);
+            return grant.Origin.Matches(server) && FederationMediaSourceProvider.UsesRemoteTranscode(server);
         }
 
         /// <summary>

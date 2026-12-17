@@ -33,6 +33,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 HasApiKey = !string.IsNullOrEmpty(server.ApiKey),
                 server.Paired,
                 HasIssuedApiKey = !string.IsNullOrEmpty(server.IssuedApiKey),
+                SharingRevision = server.SharingRevision.ToString("D"),
                 server.ShareAllLibraries,
                 server.SharedLibraryFolderIds,
                 server.ExcludedItemIds,

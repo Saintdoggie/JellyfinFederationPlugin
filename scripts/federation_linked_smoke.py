@@ -179,10 +179,24 @@ def smoke():
         good = qa.request(b['base'], f'/Plugins/Federation/Link/{a_on_b}/Code', b['admin'], {'Code': code_on(a, b_on_a)['code']})
         qa.check(good['success'], f'The right code was refused: {good}')
         qa.check(not row_for(a, b).get('Linked') and not row_for(b, a).get('Linked'), 'Linked after one code only')
-        if code_on(b, a_on_b)['codeSecondsLeft'] < 3:
-            time.sleep(4)
-        done = qa.request(a['base'], f'/Plugins/Federation/Link/{b_on_a}/Code', a['admin'], {'Code': code_on(b, a_on_b)['code']})
-        qa.check(done['success'], f'The second code was refused: {done}')
+        if os.getenv('FEDERATION_QA_RELINK') == '1':
+            # B entered A's first code. A restarts before entering B's code.
+            # Neither endpoint may combine those two different attempts.
+            qa.request(a['base'], f'/Plugins/Federation/Link/{b_on_a}/Pending', a['admin'], method='DELETE')
+            qa.check(qa.request(a['base'], f'/Plugins/Federation/Link/{b_on_a}/Start', a['admin'], {})['success'],
+                     'Cannot restart pending approval')
+            qa.check(not code_on(b, a_on_b)['theyAcceptedMyEntry'], 'An old approval survived the peer restart')
+            qa.check(qa.request(a['base'], f'/Plugins/Federation/Link/{b_on_a}/Code', a['admin'],
+                                {'Code': code_on(b, a_on_b)['code']})['success'], 'Cannot verify current attempt')
+            qa.check(not row_for(a, b).get('Linked') and not row_for(b, a).get('Linked'), 'Mixed approvals made a link')
+            qa.check(qa.request(b['base'], f'/Plugins/Federation/Link/{a_on_b}/Code', b['admin'],
+                                {'Code': code_on(a, b_on_a)['code']})['success'], 'Fresh reciprocal approval failed')
+            print('LINKED PASS: cancelling one side required two approvals from the new pair of attempts', flush=True)
+        else:
+            if code_on(b, a_on_b)['codeSecondsLeft'] < 3:
+                time.sleep(4)
+            done = qa.request(a['base'], f'/Plugins/Federation/Link/{b_on_a}/Code', a['admin'], {'Code': code_on(b, a_on_b)['code']})
+            qa.check(done['success'], 'The second code was refused')
         qa.wait_for(lambda: row_for(a, b).get('Linked') and row_for(b, a).get('Linked'), 'The link was not made on both servers', 20)
         print('LINKED PASS: early and wrong codes refused and counted; linked only after both codes', flush=True)
 
@@ -277,6 +291,14 @@ def smoke():
         print('LINKED PASS: C can also use Proxy for the exact linked original', flush=True)
 
         if os.getenv('FEDERATION_QA_RELINK') == '1':
+            stage = 'linked credentials stay at the approved endpoint'
+            candidate = dict(row_for(a, b), Url=b['host'] + '/changed')
+            qa.request(a['base'], f'/Plugins/Federation/Servers/{b_on_a}', a['admin'], candidate, method='PUT', expected=409, raw=True)
+            settings = qa.request(a['base'], '/Plugins/Federation/Configuration', a['admin'])
+            settings['RemoteServers'] = [candidate if r['Id'] == b_on_a else r for r in settings['RemoteServers']]
+            qa.request(a['base'], '/Plugins/Federation/Configuration', a['admin'], settings, expected=409, raw=True)
+            qa.check(row_for(a, b)['Linked'], 'Changing endpoints lost the original link')
+            print('LINKED PASS: both endpoint edit routes refused to transfer a live link', flush=True)
             stage = 'old URL after re-link'
             def proxy_path():
                 info = qa.request(c['base'], f'/Items/{linked_id}/PlaybackInfo', c['viewer'])

@@ -9,7 +9,7 @@ function fixture() {
   dom.window.MediaSource = function () {}; dom.window.eval(script); return { dom, core: dom.window.__federationAdaptiveCore };
 }
 function source(id, score = 80) {
-  return { Id: id, Score: score, TimelineName: 'The same movie', RunTimeTicks: 7200e7, Streams: [
+  return { Id: id, Score: score, TimelineId: 'verified', TimelineName: 'The same movie', RunTimeTicks: 7200e7, Streams: [
     { Type: 'Audio', Index: 2, Language: 'eng', Title: 'Main' },
     { Type: 'Subtitle', Index: 3, Language: 'eng', IsForced: true } ] };
 }
@@ -91,12 +91,13 @@ test('plugin factory is idempotent and restricts automatic selection to federate
   assert.equal(Boolean(player.canPlayItem({ Type: 'Movie', MediaSources: [{ Path: '/owned/file.mkv' }] })), false);
   dom.window.close();
 });
-test('startup recovery opens a fresh authorized source before stopping the failed original', async () => {
+test('startup recovery opens a fresh authorized source without a duplicate stop', async () => {
   const { dom } = fixture();
   const Player = await dom.window.FederationAdaptivePlayer(); const player = new Player({});
   player.api = { getUrl: path => 'http://localhost' + path, serverAddress: () => 'http://localhost' };
   player.policy = state();
-  player.playbackInfo = async id => ({ PlaySessionId: 'new-' + id, MediaSources: [{ Id: id, TranscodingUrl: '/videos/' + id + '/main.m3u8' }] });
+  player.sources = async () => [source('a'), source('b')];
+  player.playbackInfo = async id => ({ PlaySessionId: 'new-' + id, MediaSources: [{ Id: id, MediaStreams: source(id).Streams, RunTimeTicks: 7200e7, TranscodingUrl: '/videos/' + id + '/main.m3u8' }] });
   player.openSource = async (source, url, session, offset, at) => ({ source, url, session, offset, at, video: {} });
   const stopped = []; player.stopEncoding = id => stopped.push(id);
   const entry = await player.recoverStartup([source('a'), source('b')], { playerStartPositionTicks: 120000000, playSessionId: 'old-session' });
@@ -104,7 +105,7 @@ test('startup recovery opens a fresh authorized source before stopping the faile
   assert.equal(entry.session, 'new-b');
   assert.equal(entry.at, 12);
   assert.equal(player.policy.currentId, 'b');
-  assert.deepEqual(stopped, ['old-session']);
+  assert.deepEqual(stopped, [], 'openSource disposes the failed original; no duplicate stop');
   dom.window.close();
 });
 test('startup recovery rejects cleanly when no compatible source remains', async () => {

@@ -63,6 +63,7 @@ namespace Jellyfin.Plugin.Federation.Services
             FederatedCacheEntry entry,
             CancellationToken cancellationToken)
         {
+            if (PersonalArt(item)) return false;
             foreach (var source in ArtworkSources(entry))
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -73,16 +74,21 @@ namespace Jellyfin.Plugin.Federation.Services
             // A primary prevents the host from extracting an arbitrary video frame.
             // Never replace existing artwork on a failed fetch. A real poster on a
             // later sync has a different marker and supersedes this fallback.
-            if (entry.ItemType is not ("Movie" or "Series" or "Season") || item.HasImage(ImageType.Primary, 0)) return false;
+            var denied = item.GetProviderId(PrimaryImageTagProviderId) is { } oldTag
+                && oldTag != "placeholder:1" && item.GetProviderId(ImageStamp) != null
+                && !entry.GetSourcesSnapshot().Any(s => oldTag.StartsWith($"{s.ServerId}:{s.RemoteItemId:N}:", StringComparison.Ordinal)
+                    && Permitted(_federationManager, entry, s, requireOnline: false));
+            if (!denied && (entry.ItemType is not ("Movie" or "Series" or "Season") || item.HasImage(ImageType.Primary, 0))) return false;
             try
             {
                 using var resource = typeof(FederationArtworkService).Assembly.GetManifestResourceStream("Federation.CoverUnavailable.png");
                 if (resource == null) return false;
                 using var png = new MemoryStream();
                 await resource.CopyToAsync(png, cancellationToken).ConfigureAwait(false);
+                if (PersonalArt(item)) return false;
                 png.Position = 0;
                 await _providerManager.SaveImage(item, png, "image/png", ImageType.Primary, null, cancellationToken).ConfigureAwait(false);
-                item.SetProviderId(PrimaryImageTagProviderId, "placeholder:1");
+                MarkPoster(item, "placeholder:1");
                 return true;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -90,6 +96,48 @@ namespace Jellyfin.Plugin.Federation.Services
                 _logger.LogWarning("[Federation] Could not save the local cover placeholder for {ItemId}", item.Id);
                 return false;
             }
+        }
+
+        private const string ImageStamp = "FederationPosterStamp";
+
+        // A user can replace a mirrored poster without clearing its provider id.
+        // Remember only a digest of the image Jellyfin actually saved, not its path.
+        private static string? Stamp(BaseItem item) => item.GetImageInfo(ImageType.Primary, 0) is { } image
+            ? Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                System.Text.Encoding.UTF8.GetBytes($"{image.Path}|{image.DateModified.Ticks}"))) : null;
+
+        private static void MarkPoster(BaseItem item, string tag)
+        {
+            item.SetProviderId(PrimaryImageTagProviderId, tag);
+            if (Stamp(item) is { } stamp) item.SetProviderId(ImageStamp, stamp);
+        }
+
+        internal static bool PersonalArt(BaseItem item) => item.HasImage(ImageType.Primary, 0)
+            && (string.IsNullOrWhiteSpace(item.GetProviderId(PrimaryImageTagProviderId))
+                || (item.GetProviderId(ImageStamp) is { Length: > 0 } stamp && stamp != Stamp(item)));
+
+        // A poster imported by Jellyfin is shared, not private to the person
+        // initiating a refresh. Never import viewer-restricted artwork.
+        internal static bool Permitted(FederationLibraryManager manager, FederatedCacheEntry entry, FederatedSource source, bool requireOnline = true)
+            => manager.GetServer(source.ServerId) is { Enabled: true } server && !LinkCatalog.IsHiddenLinkedSource(server)
+                && (!requireOnline || FederationItemPersistenceService.AvailabilityOverride?.IsOffline(server.Id) != true)
+                && !Hidden(entry.Key) && !Hidden(entry.SplitFromKey)
+                && !Hidden(manager.Cache.TryGetLocalKeyForRemoteItem(source.ServerId, source.RemoteItemId))
+                && manager.Cache.GetEntryByKey(entry.Key)?.GetSourcesSnapshot().Contains(source) == true
+                && RemoteAccessControlService.IsAllowedForEveryConfiguredUser(server, entry.MappingName,
+                    source.RemoteItemId, entry.Metadata.OfficialRating, manager.Cache);
+
+        private static bool Hidden(string? key) => key != null &&
+            Plugin.Instance?.Configuration.HiddenFederatedItemIds?.Contains(key, StringComparer.OrdinalIgnoreCase) == true;
+
+        // Prefer actual tagged artwork of the correct shape over an unknown
+        // thumbnail or frame. Keep configured source priority as the tiebreaker.
+        internal static int Rank(FederatedCacheEntry entry, FederatedSource source)
+        {
+            if (string.IsNullOrWhiteSpace(SourceTag(entry, source))) return 3;
+            if (source.PrimaryImageAspectRatio is not > 0) return 1;
+            return entry.ItemType == "Episode" ? (source.PrimaryImageAspectRatio > 1 ? 0 : 2)
+                : entry.ItemType is "Movie" or "Season" or "Series" ? (source.PrimaryImageAspectRatio < 1 ? 0 : 2) : 1;
         }
 
         // null = no usable poster here; false = the current cached poster is correct.
@@ -105,7 +153,12 @@ namespace Jellyfin.Plugin.Federation.Services
                 return null;
             }
 
+            var original = (server.Url, server.UserId, server.FederationId, server.Kind, server.ApiKey, source.LinkedRevision);
             var sourceTag = SourceTag(entry, source);
+            bool Current() => Permitted(_federationManager, entry, source)
+                && _federationManager.GetServer(source.ServerId) is { } current
+                && original == (current.Url, current.UserId, current.FederationId, current.Kind, current.ApiKey, source.LinkedRevision)
+                && entry.GetNativeId(source) == nativeId && SourceTag(entry, source) == sourceTag;
             var tag = $"{source.ServerId}:{source.RemoteItemId:N}:{sourceTag ?? $"native:{nativeId}"}";
             var savedTag = item.GetProviderId(PrimaryImageTagProviderId);
             if (item.HasImage(ImageType.Primary, 0)
@@ -134,11 +187,12 @@ namespace Jellyfin.Plugin.Federation.Services
                     budget.CancelAfter(PosterBudget);
                     using var response = provider != null
                         ? await provider.GetPrimaryImageResponseAsync(server, nativeId!, budget.Token).ConfigureAwait(false)
-                        : await GetJellyfinPosterAsync(source, server.Url, MaxWidthFor(entry.ItemType), budget.Token).ConfigureAwait(false);
+                        : await GetJellyfinPosterAsync(source, server.Url, MaxWidthFor(entry.ItemType), Current, budget.Token).ConfigureAwait(false);
                     mimeType = await ReadPosterAsync(response, stream, budget.Token).ConfigureAwait(false);
                 }
 
-                if (mimeType == null) return null;
+                if (mimeType == null || !Current()) return null;
+                if (PersonalArt(item)) return false;
                 stream.Position = 0;
                 // The Flex gate is already released. Only image bytes, not
                 // upstream credentials or URLs, enter Jellyfin's local cache.
@@ -150,7 +204,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     null,
                     budget.Token).ConfigureAwait(false);
 
-                item.SetProviderId(PrimaryImageTagProviderId, tag);
+                MarkPoster(item, tag);
                 return true;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -200,7 +254,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     || _federationManager.Cache.GetEntryByKey(poster.Key) is not { } entry
                     || entry.ItemType == "Episode" || string.IsNullOrWhiteSpace(poster.ImageTag)
                     || !entry.GetSourcesSnapshot().Any(s => s.ServerId == poster.ServerId && s.RemoteItemId == poster.RemoteItemId
-                        && entry.GetNativeId(s) == poster.NativeId && SourceTag(entry, s) == poster.ImageTag))
+                        && entry.GetNativeId(s) == poster.NativeId && SourceTag(entry, s) == poster.ImageTag && Permitted(_federationManager, entry, s)))
                 {
                     return null;
                 }
@@ -304,12 +358,12 @@ namespace Jellyfin.Plugin.Federation.Services
                 + (maxWidth.HasValue ? $"&maxWidth={maxWidth.Value}" : string.Empty);
 
         private async Task<HttpResponseMessage?> GetJellyfinPosterAsync(
-            FederatedSource source, string serverUrl, int? maxWidth, CancellationToken cancellationToken)
+            FederatedSource source, string serverUrl, int? maxWidth, Func<bool> current, CancellationToken cancellationToken)
         {
             var client = _federationManager.GetClient(source.ServerId);
             if (client == null) return null;
             var (token, _) = await client.GetImageTokenAsync(source.RemoteItemId.ToString("N"), cancellationToken).ConfigureAwait(false);
-            if (token == null) return null;
+            if (token == null || !current()) return null;
             var url = BuildPosterUrl(serverUrl, source.RemoteItemId, token, maxWidth);
             var response = await ImageHttpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
             if (response.IsSuccessStatusCode) return response;
@@ -319,11 +373,10 @@ namespace Jellyfin.Plugin.Federation.Services
 
         private IEnumerable<FederatedSource> ArtworkSources(FederatedCacheEntry entry)
         {
-            foreach (var source in entry.GetSourcesSnapshot())
+            foreach (var source in entry.GetSourcesSnapshot().OrderBy(s => Rank(entry, s)).ThenBy(s => s.Priority))
             {
                 var server = _federationManager.GetServer(source.ServerId);
-                if (server == null || !server.Enabled
-                    || FederationItemPersistenceService.AvailabilityOverride?.IsOffline(source.ServerId) == true) continue;
+                if (server == null || !Permitted(_federationManager, entry, source)) continue;
                 if (FlexPrivacy.IsFlex(server) && entry.ItemType == "Episode") continue;
                 var tagged = !string.IsNullOrWhiteSpace(source.PrimaryImageTag)
                     || (ReferenceEquals(source, entry.GetPrimarySource()) && !string.IsNullOrWhiteSpace(entry.Metadata.PrimaryImageTag));

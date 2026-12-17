@@ -16,7 +16,7 @@ namespace Jellyfin.Plugin.Federation.Services
     /// <summary>
     /// In-memory + persisted cache of resolved federated items.
     /// </summary>
-    public class FederationItemCache
+    public partial class FederationItemCache
     {
         private readonly ILogger<FederationItemCache> _logger;
         private readonly ConcurrentDictionary<string, FederatedCacheEntry> _entries = new();
@@ -90,6 +90,21 @@ namespace Jellyfin.Plugin.Federation.Services
             return _entries.TryGetValue(key, out var entry) ? WithMovieCopies(entry, includeRaw) : null;
         }
 
+        // Resolve aliases only for catalogue lookups. Playback and authorization
+        // still require the exact owning key, never an alias.
+        internal FederatedCacheEntry? FindMovie(string providerKey, string? title, long? ticks, Func<FederatedCacheEntry, bool> includeRaw)
+        {
+            var cutKey = EditionIdentity.ProviderKey(providerKey, title);
+            var entry = GetEntryByKey(cutKey, includeRaw)
+                ?? (_aliases.TryGetValue(cutKey, out var alias) ? GetEntryByKey(alias, includeRaw) : null)
+                ?? (cutKey != providerKey ? GetEntryByKey(providerKey, includeRaw) : null);
+            if (entry is { ItemType: "Movie" } && EditionIdentity.SameTimeline(title, ticks, entry.Metadata.Name, entry.Metadata.RunTimeTicks))
+                return entry;
+            var alternate = DurationMatch(cutKey, ticks, e => e.ItemType == "Movie"
+                && EditionIdentity.SameTimeline(title, ticks, e.Metadata.Name, e.Metadata.RunTimeTicks));
+            return alternate == null ? null : WithMovieCopies(alternate, includeRaw);
+        }
+
         internal IEnumerable<FederatedCacheEntry> GetEntriesForAvailability() => _entries.Values.Select(e => WithMovieCopies(e, null));
 
         private FederatedCacheEntry WithMovieCopies(FederatedCacheEntry entry, Func<FederatedCacheEntry, bool>? includeRaw)
@@ -117,10 +132,12 @@ namespace Jellyfin.Plugin.Federation.Services
 
         internal void GroupMovieCopies(string mapping, List<FederatedCacheEntry> entries, HashSet<string> hidden, bool enabled)
         {
+            foreach (var e in entries)
+                if (e.SplitFromKey != null && hidden.Contains(e.SplitFromKey)) hidden.Add(e.Key);
             var groups = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             if (enabled)
             {
-                var identified = entries.Where(e => e.ItemType == "Movie" && !IsRawKey(e.Key)).ToLookup(e => MovieIdentity.From(e.Metadata).Title);
+                var identified = entries.Where(e => e.ItemType == "Movie" && !MovieIdentity.Untagged(e)).ToLookup(e => MovieIdentity.From(e.Metadata).Title);
                 foreach (var raw in entries.Where(MovieIdentity.Untagged))
                 {
                     if (hidden.Contains(raw.Key)) continue;
@@ -293,7 +310,7 @@ namespace Jellyfin.Plugin.Federation.Services
             string itemType,
             string? parentKey = null)
         {
-            var key = StickyKey(mappingName, serverId, remoteItemId, BuildProviderKey(mappingName, providerName, providerId), itemType);
+            var key = StickyKey(mappingName, serverId, remoteItemId, BuildProviderKey(mappingName, providerName, providerId), itemType, remoteItem, parentKey);
             var entry = _entries.AddOrUpdate(
                 key,
                 _ => CreateEntry(key, mappingName, itemType, remoteItem, serverId, remoteItemId, serverPriority),
@@ -319,36 +336,77 @@ namespace Jellyfin.Plugin.Federation.Services
         /// watch state. A friend's metadata refresh adds TVDB/TMDB ids to a large
         /// library over hours, so this happened to whole libraries.
         /// </summary>
-        private string StickyKey(string mappingName, string serverId, Guid remoteItemId, string desiredKey, string itemType)
+        private string StickyKey(string mappingName, string serverId, Guid remoteItemId, string desiredKey, string itemType,
+            BaseItemDto dto, string? parentKey)
         {
-            if (_remoteIndex.TryGetValue((serverId, remoteItemId), out var existingKey)
-                && !string.Equals(existingKey, desiredKey, StringComparison.OrdinalIgnoreCase)
+            var title = itemType is "Movie" or "Episode" ? EditionIdentity.Title(dto) : dto.Name;
+            var ticks = EditionIdentity.Duration(dto);
+            bool Fits(FederatedCacheEntry e) => MatchesEntry(e, mappingName, itemType, dto, serverId, remoteItemId, parentKey, title, ticks);
+
+            var plainKey = desiredKey;
+            if (itemType is "Movie" or "Episode" && !IsRawKey(desiredKey))
+                desiredKey = EditionIdentity.ProviderKey(desiredKey, title);
+
+            string? incompatible = null;
+            if (TryGetLocalKeyForRemoteItem(serverId, remoteItemId) is { } existingKey
                 && _entries.TryGetValue(existingKey, out var existing)
-                && existing.MappingName.Equals(mappingName, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(existing.ItemType, itemType, StringComparison.OrdinalIgnoreCase)
-                && existing.GetSourcesSnapshot().Any(s => s.ServerId == serverId && s.RemoteItemId == remoteItemId))
+                && existing.MappingName.Equals(mappingName, StringComparison.OrdinalIgnoreCase) && existing.ItemType == itemType)
             {
-                // Other friends' copies of the same title can still merge into a
-                // provider-keyed entry through its new provider key. Raw entries are
-                // pruned by their one server, so nothing else may join them.
-                if (!IsRawKey(existingKey) && !IsRawKey(desiredKey) && !_entries.ContainsKey(desiredKey))
+                if (Fits(existing))
                 {
-                    _aliases[desiredKey] = existingKey;
+                    // A previously raw movie just gained the id of a known movie.
+                    // Keep the established poster and move the complete file record.
+                    if (itemType == "Movie" && IsRawKey(existingKey) && !IsRawKey(desiredKey)
+                        && existing.GetSourcesSnapshot() is [var copy]
+                        && (_entries.TryGetValue(desiredKey, out var known)
+                            || (_aliases.TryGetValue(desiredKey, out var home) && _entries.TryGetValue(home, out known)))
+                        && known != existing && Fits(known)
+                        && Plugin.Instance?.Configuration.HiddenFederatedItemIds?.Contains(existingKey, StringComparer.OrdinalIgnoreCase) != true)
+                    {
+                        known.MergeExactSources([copy], true);
+                        _entries.TryRemove(existingKey, out _);
+                        return known.Key;
+                    }
+                    if (existingKey != desiredKey && !IsRawKey(desiredKey) && !_entries.ContainsKey(desiredKey))
+                        _aliases[desiredKey] = existingKey;
+                    return existingKey;
                 }
 
-                return existingKey;
+                // A corrected cut must not redirect its siblings to a different timeline.
+                incompatible = existingKey;
+                // A refresh can be the first evidence that a shared card held
+                // different timelines. Quarantine it before it looks unambiguous.
+                if (itemType is "Movie" or "Episode" && existing.GetSourcesSnapshot().Length > 1)
+                    MarkProgressSplit(existing, serverId, remoteItemId);
+                existing.RemoveSources(serverId, new[] { remoteItemId });
+                if (existing.GetSourcesSnapshot().Length == 0) _entries.TryRemove(existingKey, out _);
             }
 
-            if (!IsRawKey(desiredKey)
-                && !_entries.ContainsKey(desiredKey)
-                && _aliases.TryGetValue(desiredKey, out var aliased)
-                && _entries.TryGetValue(aliased, out var target)
-                && target.MappingName.Equals(mappingName, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(target.ItemType, itemType, StringComparison.OrdinalIgnoreCase))
+            _entries.TryGetValue(desiredKey, out var exact);
+            if (exact == null && _aliases.TryGetValue(desiredKey, out var alias)) _entries.TryGetValue(alias, out exact);
+            if (exact != null && Fits(exact)) return exact.Key;
+            if (itemType is "Movie" or "Episode" && !IsRawKey(desiredKey) && ticks is > 0)
             {
-                return aliased;
+                if (DurationMatch(desiredKey, ticks, Fits) is { } other) return other.Key;
+                if (exact != null || incompatible == desiredKey)
+                {
+                    var longer = DurationKey(desiredKey, ticks.Value);
+                    if (!_entries.ContainsKey(longer) && longer != incompatible) return longer;
+                }
             }
-
+            if (exact != null || incompatible == desiredKey)
+            {
+                var raw = BuildRawKey(mappingName, serverId, remoteItemId);
+                if (raw != incompatible && !_entries.ContainsKey(raw)) return raw;
+                // This raw key is itself the stable home of a different cut.
+                // Keep the exact remote id parseable, but never reuse its local id.
+                var evidence = FormattableString.Invariant($"{itemType}|{parentKey}|{dto.ParentIndexNumber}|{dto.IndexNumber}|{dto.IndexNumberEnd}|{EditionIdentity.Key(title)}|{ticks}");
+                var digest = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(evidence));
+                return raw + ":split:" + Convert.ToHexString(digest.AsSpan(0, 16));
+            }
+            // Before editions, a named cut could own the unsuffixed provider key.
+            if (plainKey != desiredKey && _entries.TryGetValue(plainKey, out var legacy) && Fits(legacy))
+                return plainKey;
             return desiredKey;
         }
 
@@ -364,7 +422,7 @@ namespace Jellyfin.Plugin.Federation.Services
             string itemType,
             string? parentKey = null)
         {
-            var key = StickyKey(mappingName, serverId, remoteItemId, BuildRawKey(mappingName, serverId, remoteItemId), itemType);
+            var key = StickyKey(mappingName, serverId, remoteItemId, BuildRawKey(mappingName, serverId, remoteItemId), itemType, remoteItem, parentKey);
             var entry = _entries.AddOrUpdate(
                 key,
                 _ => CreateEntry(key, mappingName, itemType, remoteItem, serverId, remoteItemId, serverPriority),
@@ -398,65 +456,12 @@ namespace Jellyfin.Plugin.Federation.Services
                     continue;
                 }
 
-                if (IsRawKey(entry.Key))
-                {
-                    // Raw entries are keyed by server + remote item id.
-                    if (TryParsePath("federation://" + entry.Key, out _, out _, out _, out var rawServerId, out var rawRemoteItemId)
-                        && rawServerId == serverId
-                        && rawRemoteItemId.HasValue)
-                    {
-                        // Gone from the remote entirely.
-                        var vanished = !seenRemoteItemIds.Contains(rawRemoteItemId.Value);
-
-                        // Or still present, but now held under a provider-id key
-                        // instead. An item first seen without provider ids lands under
-                        // a raw key; once the remote reports its ids (a metadata
-                        // refresh there, or dedup being switched on here) the very same
-                        // item is upserted under "Movies/imdb:tt…" and the raw entry is
-                        // orphaned. It could never be pruned before, because its remote
-                        // id *is* still seen every sync - so the library ended up
-                        // showing every affected title twice, once per key. The remote
-                        // index records which key currently owns a given remote item,
-                        // so anything else claiming it is by definition the stale copy.
-                        var superseded = !vanished
-                            && _remoteIndex.TryGetValue((serverId, rawRemoteItemId.Value), out var owningKey)
-                            && !string.Equals(owningKey, entry.Key, StringComparison.OrdinalIgnoreCase);
-
-                        if ((vanished || superseded) && _entries.TryRemove(kvp.Key, out _))
-                        {
-                            removed++;
-                        }
-                    }
-
-                    continue;
-                }
-
-                entry.RemoveSourcesNotIn(serverId, seenRemoteItemIds);
-
-                // A source can also be stale the other way round: the remote item
-                // is still seen, but a *different* key now owns it in the remote
-                // index (e.g. dedup was turned off, or the provider id this entry
-                // was keyed on disappeared from the remote's metadata, so the item
-                // re-lands under a raw key or a different provider key on the next
-                // sync). RemoveSourcesNotIn can't catch that - the remote id is
-                // still "seen" - so without this check the old provider-keyed entry
-                // never lets go of its source and the title stays duplicated
-                // forever, which is exactly what production was showing.
-                var supersededIds = new HashSet<Guid>();
-                foreach (var source in entry.GetSourcesSnapshot())
-                {
-                    if (source.ServerId == serverId
-                        && _remoteIndex.TryGetValue((serverId, source.RemoteItemId), out var owningKey)
-                        && !string.Equals(owningKey, entry.Key, StringComparison.OrdinalIgnoreCase))
-                    {
-                        supersededIds.Add(source.RemoteItemId);
-                    }
-                }
-
-                if (supersededIds.Count > 0)
-                {
-                    entry.RemoveSources(serverId, supersededIds);
-                }
+                // A raw key can become the stable home of a provider match after
+                // a re-scrape. Prune exact sources, never an entire shared row.
+                // Even a seen copy is stale if a different key now owns it.
+                entry.PruneSources(serverId, id => !seenRemoteItemIds.Contains(id)
+                    || _remoteIndex.TryGetValue((serverId, id), out var owner)
+                        && !string.Equals(owner, entry.Key, StringComparison.OrdinalIgnoreCase));
 
                 if (entry.GetSourcesSnapshot().Length == 0 && _entries.TryRemove(kvp.Key, out _))
                 {
@@ -525,6 +530,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 entry.Key = newKey;
                 entry.MappingName = newName;
                 entry.ParentKey = newParent;
+                entry.SplitFromKey = RewriteMappingPrefix(entry.SplitFromKey, oldName, newName);
 
                 var survivor = _entries.AddOrUpdate(
                     newKey,
@@ -546,6 +552,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     });
 
                 IndexSources(survivor);
+                SeparateEditions(survivor);
                 remapped++;
             }
 
@@ -554,6 +561,12 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 RemoveSyncIndexes(oldName);
                 RemoveSyncIndexes(newName);
+                foreach (var pair in _aliases.ToArray())
+                {
+                    var renamed = RewriteMappingPrefix(pair.Key, oldName, newName)!;
+                    if (renamed != pair.Key && _aliases.TryRemove(pair.Key, out var previous))
+                        _aliases.TryAdd(renamed, RewriteMappingPrefix(previous, oldName, newName)!);
+                }
             }
 
             foreach (var entry in _entries.Values)
@@ -594,22 +607,10 @@ namespace Jellyfin.Plugin.Federation.Services
                 || key.Equals(mappingName, StringComparison.OrdinalIgnoreCase)
                 || key.StartsWith(mappingName + "/", StringComparison.OrdinalIgnoreCase);
 
+        // A revision, timeline, media details and native id describe one file.
+        // Never coalesce fields from different observations of that file.
         private static void MergeSources(FederatedCacheEntry target, FederatedCacheEntry source)
-        {
-            foreach (var src in source.GetSourcesSnapshot())
-            {
-                target.AddSource(src.ServerId, src.RemoteItemId, src.Priority);
-                var merged = target.GetSourcesSnapshot()
-                    .First(s => s.ServerId == src.ServerId && s.RemoteItemId == src.RemoteItemId);
-                merged.NativeId = src.NativeId ?? merged.NativeId;
-                merged.PrimaryImageTag = src.PrimaryImageTag ?? merged.PrimaryImageTag;
-                merged.Container = src.Container ?? merged.Container;
-                merged.Size = src.Size ?? merged.Size;
-                merged.Bitrate = src.Bitrate ?? merged.Bitrate;
-                merged.RunTimeTicks = src.RunTimeTicks ?? merged.RunTimeTicks;
-                merged.MediaStreams = src.MediaStreams ?? merged.MediaStreams;
-            }
-        }
+            => target.MergeExactSources(source.GetSourcesSnapshot(), source.LastRefreshedUtc > target.LastRefreshedUtc);
 
         private void IndexSources(FederatedCacheEntry entry)
         {
@@ -741,6 +742,11 @@ namespace Jellyfin.Plugin.Federation.Services
 
         private Task SaveCoreAsync(bool recovered)
         {
+            lock (_saveGate) return WriteSnapshot(recovered);
+        }
+
+        private Task WriteSnapshot(bool recovered)
+        {
             if (string.IsNullOrEmpty(_cacheFilePath))
             {
                 return Task.CompletedTask;
@@ -760,6 +766,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     RecoveryPending = _recoveryPending && !recovered,
                     LastRefreshUtc = _lastRefreshUtc,
                     Entries = _entries.Values.Select(e => e.Snapshot()).OrderBy(e => e.Key, StringComparer.Ordinal).ToList(),
+                    // A prune or mapping rebuild can outpace the journal checkpoint.
+                    ProgressSplits = _progressSplits.IsEmpty ? null : _progressSplits.OrderBy(p => p.Key, StringComparer.Ordinal).ToDictionary(),
                     SyncIndexes = _syncIndexes.Count == 0 ? null : _syncIndexes.OrderBy(pair => pair.Key, StringComparer.Ordinal).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase),
                     Aliases = _aliases.Count == 0 ? null : _aliases.Where(pair => _entries.ContainsKey(pair.Value)).OrderBy(pair => pair.Key, StringComparer.Ordinal).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase),
                     PendingRemovals = _pendingRemovals.Count == 0 ? null : _pendingRemovals.OrderBy(pair => pair.Key, StringComparer.Ordinal).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase)
@@ -784,6 +792,12 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 _logger.LogDebug("[Federation] Cache saved to {Path} ({Count} entries)", _cacheFilePath, _entries.Count);
+                // Only the superseded cache fingerprint can use these receipts.
+                try { File.Delete(ReplayPath); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _logger.LogWarning("[Federation] Could not retire obsolete watch repair receipts");
+                }
             }
             catch (Exception ex)
             {
@@ -864,7 +878,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 rawServerId = rawParts[0];
-                if (!Guid.TryParse(rawParts[1], out var rawId))
+                var identity = rawParts[1].Split(":split:", 2, StringSplitOptions.None);
+                if ((identity.Length == 2 && !Guid.TryParseExact(identity[1], "N", out _)) || !Guid.TryParse(identity[0], out var rawId))
                 {
                     return false;
                 }
@@ -952,6 +967,14 @@ namespace Jellyfin.Plugin.Federation.Services
                     IndexSources(entry);
                 }
 
+                if (payload.ProgressSplits != null)
+                {
+                    foreach (var pair in payload.ProgressSplits) _progressSplits[pair.Key] = pair.Value;
+                    Interlocked.Increment(ref _splitRevision);
+                }
+                RestoreReceipts();
+                foreach (var entry in payload.Entries) SeparateEditions(entry);
+
                 _pendingRemovals.Clear();
                 foreach (var pair in payload.PendingRemovals ?? new Dictionary<string, PendingRemoval>())
                 {
@@ -1012,6 +1035,8 @@ namespace Jellyfin.Plugin.Federation.Services
             public DateTime LastRefreshUtc { get; set; }
 
             public required List<FederatedCacheEntry> Entries { get; set; }
+
+            public Dictionary<string, ProgressSplit>? ProgressSplits { get; set; }
 
             public Dictionary<string, SyncIndexSnapshot>? SyncIndexes { get; set; }
 
@@ -1075,6 +1100,31 @@ namespace Jellyfin.Plugin.Federation.Services
         /// under Season). Null for top-level entries (Movie, Series).
         /// </summary>
         public string? ParentKey { get; set; }
+
+        // Legacy hidden cards remain hidden when a different cut splits out.
+        public string? SplitFromKey { get; set; }
+
+        // The surviving card, not its new sibling, owns the old mixed user data.
+        public DateTime? ProgressSplitUtc { get; set; }
+
+        // A prune alone is not a split. Keep one aggregate only on the living
+        // card so a journal ahead of this cache can verify a replay by removal.
+        [JsonInclude]
+        internal FederationItemCache.ProgressSplit? ProgressPrunes { get; private set; }
+
+        internal bool ConfirmPruneReplay(FederatedCacheEntry snapshot, FederationItemCache.ProgressSplit? ordinary,
+            Func<bool> publish)
+        {
+            lock (_sync)
+            {
+                if (ProgressPrunes != snapshot.ProgressPrunes || !Sources.SequenceEqual(snapshot.Sources)
+                    || !publish()) return false;
+                // The proven split now owns its departures. Keep only unrelated
+                // prunes, so a subsequent repair cannot count those copies twice.
+                ProgressPrunes = ordinary;
+                return true;
+            }
+        }
 
         /// <summary>
         /// Gets a thread-safe snapshot of the sources list.
@@ -1167,19 +1217,27 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <paramref name="keepRemoteItemIds"/>. Returns the number removed.
         /// </summary>
         public int RemoveSourcesNotIn(string serverId, IReadOnlyCollection<Guid> keepRemoteItemIds)
+            => PruneSources(serverId, id => !keepRemoteItemIds.Contains(id));
+
+        internal int PruneSources(string serverId, Func<Guid, bool> remove)
         {
             lock (_sync)
             {
-                var before = Sources.Count;
-                Sources = Sources
-                    .Where(s => !(s.ServerId == serverId && !keepRemoteItemIds.Contains(s.RemoteItemId)))
-                    .ToList();
+                var removed = Sources.Where(s => s.ServerId == serverId && remove(s.RemoteItemId)).ToHashSet();
+                if (removed.Count == 0) return 0;
+                Sources = Sources.Where(s => !removed.Contains(s)).ToList();
+                if (Sources.Count != 0 && ItemType is ("Movie" or "Episode"))
+                {
+                    var prunes = ProgressPrunes ?? new FederationItemCache.ProgressSplit(ItemType, default);
+                    foreach (var source in removed) prunes = prunes.Depart(serverId, source.RemoteItemId);
+                    ProgressPrunes = prunes;
+                }
                 if (PrimarySourceIndex >= Sources.Count)
                 {
                     PrimarySourceIndex = 0;
                 }
 
-                return before - Sources.Count;
+                return removed.Count;
             }
         }
 
@@ -1226,7 +1284,12 @@ namespace Jellyfin.Plugin.Federation.Services
                     var mediaSource = remoteItem.MediaSources?.FirstOrDefault();
                     source.LinkedRevision = remoteItem.Etag is { Length: 71 } etag && etag.StartsWith("linked:", StringComparison.Ordinal)
                         && etag.AsSpan(7).IndexOfAnyExcept("0123456789ABCDEF") < 0 ? etag[7..] : null;
-                    source.TimelineName = remoteItem.Name ?? remoteItem.OriginalTitle;
+                    source.PrimaryImageAspectRatio = remoteItem.PrimaryImageAspectRatio;
+                    // Empty is an observed unrated file; null is a pre-edition cache row.
+                    source.OfficialRating = remoteItem.OfficialRating ?? string.Empty;
+                    source.ProviderIds = remoteItem.ProviderIds;
+                    source.TimelineName = ItemType is "Movie" or "Episode" ? EditionIdentity.Title(remoteItem) : remoteItem.Name ?? remoteItem.OriginalTitle;
+                    source.RecoveryIdentity = PlaybackRecoveryIdentity.From(remoteItem, ItemType);
                     source.Container = mediaSource?.Container ?? remoteItem.Container ?? source.Container;
                     if (mediaSource?.Size is > 0) source.Size = mediaSource.Size;
                     source.Bitrate = mediaSource?.Bitrate ?? remoteItem.MediaStreams?
@@ -1234,11 +1297,16 @@ namespace Jellyfin.Plugin.Federation.Services
                         .Sum(stream => stream.BitRate!.Value) ?? source.Bitrate;
                     // Zero means the peer could not determine a duration. Keep the
                     // last known duration for the client's playback timeline.
-                    if (remoteItem.RunTimeTicks is > 0)
+                    if (EditionIdentity.Duration(remoteItem) is > 0 and var duration)
                     {
-                        source.RunTimeTicks = remoteItem.RunTimeTicks;
+                        source.RunTimeTicks = duration;
                     }
+                    // Sparse refreshes may keep playback hints, but those old
+                    // tracks must not authorize destructive quality cleanup.
                     source.MediaStreams = remoteItem.MediaStreams?.ToArray() ?? source.MediaStreams;
+                    source.HasCurrentMediaStreams = ItemType is "Movie" or "Episode"
+                        && (remoteItem.Id == Guid.Empty || remoteItem.Id == remoteItemId)
+                        && remoteItem.MediaStreams is { Length: > 0 } && remoteItem.MediaSources is not { Length: > 1 };
                 }
 
                 var isPrimary = Sources.Count <= 1
@@ -1251,20 +1319,21 @@ namespace Jellyfin.Plugin.Federation.Services
                     return;
                 }
 
-                Metadata.Name = remoteItem.Name ?? Metadata.Name;
+                Metadata.Name = source?.TimelineName ?? remoteItem.Name ?? Metadata.Name;
                 Metadata.Overview = remoteItem.Overview ?? Metadata.Overview;
                 Metadata.ProductionYear = remoteItem.ProductionYear ?? Metadata.ProductionYear;
                 Metadata.PremiereDate = remoteItem.PremiereDate ?? Metadata.PremiereDate;
                 Metadata.CommunityRating = remoteItem.CommunityRating ?? Metadata.CommunityRating;
                 Metadata.OfficialRating = remoteItem.OfficialRating ?? Metadata.OfficialRating;
-                if (remoteItem.RunTimeTicks is > 0)
+                if (EditionIdentity.Duration(remoteItem) is > 0 and var runtime)
                 {
-                    Metadata.RunTimeTicks = remoteItem.RunTimeTicks;
+                    Metadata.RunTimeTicks = runtime;
                 }
                 Metadata.Container = remoteItem.Container ?? Metadata.Container;
                 Metadata.MediaStreams = remoteItem.MediaStreams ?? Metadata.MediaStreams;
                 Metadata.SeriesName = remoteItem.SeriesName ?? Metadata.SeriesName;
                 Metadata.IndexNumber = remoteItem.IndexNumber ?? Metadata.IndexNumber;
+                Metadata.IndexNumberEnd = remoteItem.IndexNumberEnd;
                 Metadata.ParentIndexNumber = remoteItem.ParentIndexNumber ?? Metadata.ParentIndexNumber;
                 Metadata.Album = remoteItem.Album ?? Metadata.Album;
                 Metadata.AlbumArtist = remoteItem.AlbumArtist ?? Metadata.AlbumArtist;
@@ -1306,8 +1375,25 @@ namespace Jellyfin.Plugin.Federation.Services
                     PrimarySourceIndex = PrimarySourceIndex,
                     Metadata = Metadata,
                     LastRefreshedUtc = LastRefreshedUtc,
+                    SplitFromKey = SplitFromKey,
+                    ProgressSplitUtc = ProgressSplitUtc,
+                    ProgressPrunes = ProgressPrunes,
                     ParentKey = ParentKey
                 };
+            }
+        }
+
+        internal void MergeExactSources(IEnumerable<FederatedSource> sources, bool replace)
+        {
+            lock (_sync)
+            {
+                foreach (var source in sources)
+                {
+                    int i = Sources.FindIndex(s => s.ServerId == source.ServerId && s.RemoteItemId == source.RemoteItemId);
+                    if (i < 0) Sources.Add(source);
+                    else if (replace) Sources[i] = source;
+                }
+                ReSortSources();
             }
         }
 
@@ -1323,11 +1409,19 @@ namespace Jellyfin.Plugin.Federation.Services
     /// </summary>
     public class FederatedSource
     {
+        public PlaybackRecoveryIdentity? RecoveryIdentity { get; set; }
+
         /// <summary>Opaque linked-original revision, scoped to this copy, not the merged title.</summary>
         public string? LinkedRevision { get; set; }
 
         /// <summary>Exact source title used with duration and tracks to reject differing cuts.</summary>
         public string? TimelineName { get; set; }
+
+        public double? PrimaryImageAspectRatio { get; set; }
+
+        public string? OfficialRating { get; set; }
+
+        public Dictionary<string, string>? ProviderIds { get; set; }
         /// <summary>Gets or sets this exact external source's native item id.</summary>
         public string? NativeId { get; set; }
 
@@ -1348,6 +1442,10 @@ namespace Jellyfin.Plugin.Federation.Services
 
         /// <summary>Gets or sets codec and resolution data for this exact source.</summary>
         public MediaStream[]? MediaStreams { get; set; }
+
+        // Legacy cache rows have no proof of a current single-copy stream list.
+        [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        internal bool HasCurrentMediaStreams { get; set; }
 
         public string ServerId { get; set; } = string.Empty;
 
@@ -1394,6 +1492,8 @@ namespace Jellyfin.Plugin.Federation.Services
         public string? SeriesName { get; set; }
 
         public int? IndexNumber { get; set; }
+
+        public int? IndexNumberEnd { get; set; }
 
         public int? ParentIndexNumber { get; set; }
 

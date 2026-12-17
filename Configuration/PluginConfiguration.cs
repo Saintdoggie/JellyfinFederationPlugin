@@ -77,6 +77,12 @@ namespace Jellyfin.Plugin.Federation.Configuration
         /// </summary>
         public bool FastStartProbing { get; set; } = true;
 
+        /// <summary>Temporary proxy playback memory, in MiB across all viewers. Zero disables it.</summary>
+        public int PlaybackCacheMiB { get; set; }
+
+        /// <summary>Allow bilateral next-episode preparation. Separate from ordinary read-ahead.</summary>
+        public bool PlaybackCacheNextEpisode { get; set; }
+
         /// <summary>
         /// Gets or sets a value indicating whether the injected web client shows a simple
         /// loading bar (projected time, the reason for the wait, a fun fact) while a
@@ -824,6 +830,22 @@ namespace Jellyfin.Plugin.Federation.Configuration
     /// </summary>
     public class RemoteServer
     {
+        // Build the complete transport identity away from the published row.
+        // Keep the local settings; do not mutate nested policy objects on the copy.
+        internal RemoteServer WithEndpoint(string url, string key)
+        {
+            var next = (RemoteServer)MemberwiseClone();
+            next.Url = url;
+            next.ApiKey = key;
+            return next;
+        }
+
+        /// <summary>Changed only by the dedicated Manage endpoint.</summary>
+        public FriendPrivacy Privacy { get; set; } = new();
+
+        /// <summary>Optimistic concurrency for the separate library/exclusion editor.</summary>
+        public Guid SharingRevision { get; set; } = Guid.NewGuid();
+
         /// <summary>
         /// Gets or sets the unique identifier for this server.
         /// </summary>
@@ -1456,6 +1478,9 @@ namespace Jellyfin.Plugin.Federation.Configuration
         /// place, so libraries, sharing rules and synced titles stay.
         /// </summary>
         public string? ReplacesServerId { get; set; }
+
+        /// <summary>Local-only fingerprint of the connection being renewed. Never a peer credential.</summary>
+        public string? ReconnectBinding { get; set; }
 
         /// <summary>The requesting server reports a different identity than the friend had: reinstalled, or a different server.</summary>
         public bool IdentityChanged { get; set; }

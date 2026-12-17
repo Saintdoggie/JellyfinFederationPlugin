@@ -367,6 +367,54 @@ public class RemoteServerClientPlaybackTests
         Assert.Equal(1, handler.PlaybackTokenCallCount);
     }
 
+    private sealed class RotatingResponse(Action rotate, HttpStatusCode status) : HttpResponseMessage(status)
+    {
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (disposing) rotate();
+        }
+    }
+
+    private sealed class ImageRotationHandler(RemoteServer row, string mode) : HttpMessageHandler
+    {
+        public int Calls;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            void Rotate() => row.IssuedLinkKey = FederationTokenAuth.GenerateToken();
+            if (++Calls == 1) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"tokens":[{"itemId":"one","token":"first"}],"purpose":"Image"}""")
+            });
+            if (mode == "cancel") { Rotate(); throw new TaskCanceledException(); }
+            return Task.FromResult<HttpResponseMessage>(new RotatingResponse(Rotate, mode == "denied" ? HttpStatusCode.Forbidden : HttpStatusCode.OK)
+            {
+                Content = new StringContent(mode == "broken" ? "{" : """{"tokens":[{"itemId":"two","token":"second"}],"purpose":"Image"}""")
+            });
+        }
+    }
+
+    [Theory]
+    [InlineData("ok")]
+    [InlineData("denied")]
+    [InlineData("cancel")]
+    [InlineData("broken")]
+    public async Task ChangingLinksDuringImageBatchDiscardsEvenPreviouslyCachedPosters(string mode)
+    {
+        var row = new RemoteServer { Id = Guid.NewGuid().ToString("N"), Url = "https://fixture.invalid", Enabled = true };
+        using var handler = new ImageRotationHandler(row, mode);
+        using var http = new HttpClient(handler) { BaseAddress = new Uri(row.Url) };
+        using var client = new RemoteServerClient(row, NullLogger.Instance, http);
+        Assert.Equal("first", (await client.GetImageTokensAsync(["one"]))["one"]);
+        Assert.Equal("first", (await client.GetImageTokensAsync(["one"]))["one"]);
+        Assert.Equal(1, handler.Calls);
+        var result = await client.GetImageTokensAsync(["one", "two"]);
+        Assert.Equal(2, handler.Calls);
+        Assert.DoesNotContain(result.Values, value => value != null);
+        Assert.Empty(await client.GetImageTokensAsync(["one"]));
+        Assert.Equal(2, handler.Calls);
+    }
+
     [Fact]
     public async Task GetImageTokenAsync_OldPeerWithoutPurposeEcho_FailsClosed()
     {
@@ -408,6 +456,34 @@ public class RemoteServerClientPlaybackTests
 
         Assert.Null(result.Token);
         Assert.Contains("too old", result.Error, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task RelinkingCannotReuseThePreviousOriginsPlaybackOrSessionGrant()
+    {
+        var row = new RemoteServer { Id = Guid.NewGuid().ToString("N"), Url = "https://fixture.invalid",
+            ApiKey = FederationTokenAuth.GenerateToken(), IssuedApiKey = FederationTokenAuth.GenerateToken(),
+            LinkKey = FederationTokenAuth.GenerateToken(), IssuedLinkKey = FederationTokenAuth.GenerateToken() };
+        var id = Guid.NewGuid().ToString("N");
+        var viewer = Guid.NewGuid().ToString("N");
+        async Task CheckGeneration()
+        {
+            var handler = new FakeHttpMessageHandler(playbackTokenJson: "{\"token\":\"play\",\"remoteTranscode\":true}",
+                registerUserSessionJson: "{\"token\":\"user\"}");
+            using var http = new HttpClient(handler) { BaseAddress = new Uri(row.Url) };
+            using var client = new RemoteServerClient(row, NullLogger.Instance, http);
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                Assert.NotNull((await client.GetPlaybackTokenAsync(id)).Token);
+                Assert.NotNull(await client.GetOrRegisterUserSessionTokenAsync(viewer, null));
+            }
+            Assert.Equal(1, handler.PlaybackTokenCallCount);
+            Assert.Equal(1, handler.RegisterUserSessionCallCount);
+        }
+        await CheckGeneration();
+        row.LinkKey = FederationTokenAuth.GenerateToken();
+        row.IssuedLinkKey = FederationTokenAuth.GenerateToken();
+        await CheckGeneration();
     }
 
     [Fact]

@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 namespace Jellyfin.Plugin.Federation.Services;
 
 /// <summary>Conservative fallback only for untagged movies. Never erase sequel numbers.</summary>
-internal readonly record struct MovieIdentity(string Title, int? Year, long Ticks, bool DiscLabel, bool ExplicitYear)
+internal readonly record struct MovieIdentity(string Title, int? Year, long Ticks, bool DiscLabel, bool ExplicitYear, string Cut)
 {
     private const RegexOptions Options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking;
     private static readonly Regex Suffix = new(
@@ -32,14 +32,14 @@ internal readonly record struct MovieIdentity(string Title, int? Year, long Tick
             if (CollectionPrefix.IsMatch(raw)) stripped = stripped.Length > 3 ? stripped[3..] : string.Empty;
         }
         var title = StudioPrefix.Replace(stripped, string.Empty).Trim();
-        return new(title.ToLowerInvariant(), year, ticks ?? 0, title != text, dated.Success);
+        return new(title.ToLowerInvariant(), year, ticks ?? 0, title != text, dated.Success, EditionIdentity.Key(raw));
     }
 
     internal static MovieIdentity From(FederatedItemMetadata m) => From(m.Name, m.ProductionYear, m.RunTimeTicks);
 
     internal bool Matches(MovieIdentity other)
     {
-        if (Title.Length == 0 || Title != other.Title || Ticks <= 0 || other.Ticks <= 0) return false;
+        if (Title.Length == 0 || Title != other.Title || Cut != other.Cut || Ticks <= 0 || other.Ticks <= 0) return false;
         bool sameYear = Year > 0 && Year == other.Year;
         if (!sameYear && (ExplicitYear || other.ExplicitYear || !(DiscLabel || other.DiscLabel))) return false;
         int tolerance = sameYear && (ExplicitYear || other.ExplicitYear) ? 90 : 30;
@@ -58,7 +58,7 @@ internal sealed class LocalMovieMatches
 
     internal void Add(MediaBrowser.Controller.Entities.Movies.Movie movie)
     {
-        var identity = MovieIdentity.From(movie.Name, movie.ProductionYear, movie.RunTimeTicks);
+        var identity = MovieIdentity.From(EditionIdentity.LocalTitle(movie), movie.ProductionYear, movie.RunTimeTicks);
         if (!_movies.TryGetValue(identity.Title, out var list)) _movies[identity.Title] = list = new();
         list.Add((identity, movie.Id));
     }
@@ -75,5 +75,33 @@ internal sealed class LocalMovieMatches
         }
 
         return match;
+    }
+}
+
+// Keep only identity evidence during reconciliation, not a library of live movie objects.
+internal sealed class IdentifiedMovieMatches
+{
+    private readonly record struct Film(string? Title, long? RunTimeTicks, IReadOnlyDictionary<string, string>? ProviderIds);
+    private readonly Dictionary<string, List<Film>> _films = new(StringComparer.OrdinalIgnoreCase);
+
+    internal void Add(string key, MediaBrowser.Controller.Entities.Movies.Movie film)
+    {
+        if (!_films.TryGetValue(key, out var matches)) _films[key] = matches = new();
+        matches.Add(new Film(EditionIdentity.LocalTitle(film), film.RunTimeTicks, film.ProviderIds));
+    }
+
+    internal bool Matches(FederatedCacheEntry entry, List<string> providers)
+    {
+        var sources = entry.GetSourcesSnapshot();
+        foreach (var source in sources)
+        foreach (var provider in providers)
+        {
+            if (!FederationLibraryManager.TryGetProviderId(source.ProviderIds ?? entry.Metadata.ProviderIds, provider, out var id)
+                || !_films.TryGetValue($"{provider}:{id}", out var films)) continue;
+            if (films.Any(f => sources.All(s => !EditionIdentity.Conflicts(f.ProviderIds, s.ProviderIds ?? entry.Metadata.ProviderIds)
+                && EditionIdentity.SameTimeline(f.Title, f.RunTimeTicks,
+                    s.TimelineName ?? entry.Metadata.Name, s.RunTimeTicks ?? entry.Metadata.RunTimeTicks)))) return true;
+        }
+        return false;
     }
 }

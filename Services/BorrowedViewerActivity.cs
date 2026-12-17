@@ -51,6 +51,7 @@ public sealed partial class FederationRemoteViewerService
         // Too long to be addressed by a 64-character Peer/Viewers key. No
         // other endpoint can update or stop this anonymous session by name.
         var pairing = BorrowedViewer.Link(caller);
+        var lease = new FriendPrivacyLease(caller);
         var key = caller.Id + "|borrowed:" + pairing + pulse.Proof;
         await _gate.WaitAsync().ConfigureAwait(false);
         try
@@ -58,7 +59,7 @@ public sealed partial class FederationRemoteViewerService
             var receipt = (pairing, pulse.Proof);
             if (pulse.Stopped || Plugin.Instance?.Configuration.ShowFriendsViewers != true
                 || !_openedOriginals.TryGetValue(receipt, out Original? original) || original == null
-                || !Plugin.Instance.Configuration.RemoteServers.Contains(caller) || !caller.Enabled || BorrowedViewer.Link(caller) != pairing
+                || !lease.Current() || BorrowedViewer.Link(caller) != pairing
                 || !_peerAccess.IsItemVisible(caller, original.User.ToString("N"), original.Item))
             {
                 _openedOriginals.Remove(receipt);
@@ -71,8 +72,17 @@ public sealed partial class FederationRemoteViewerService
                 if (_viewers.Keys.Count(k => k.StartsWith(caller.Id + "|", StringComparison.Ordinal)) >= MaxViewersPerFriend) return 429;
                 var session = await _sessions.LogSessionActivity("Federation", "0", DeviceIdPrefix + Guid.NewGuid().ToString("N"),
                     "Linked playback", "0.0.0.0", null!).ConfigureAwait(false);
+                if (session.UserId != Guid.Empty) return 403;
                 viewer = new Viewer(session, "Linked playback", "Anonymous viewer") { ItemId = original.Item, Route = FederatedRoute.Direct };
                 _viewers[key] = viewer;
+            }
+
+            viewer.Permission = lease;
+            if (!viewer.Visible)
+            {
+                _openedOriginals.Remove(receipt);
+                await EndAsync(key).ConfigureAwait(false);
+                return 403;
             }
 
             viewer.LastReportUtc = UtcNow();
@@ -114,24 +124,26 @@ public sealed partial class FederationViewerReporter
 {
     // Keep a slow or unsupported two-hop route out of the direct viewer queue.
     private Channel<BorrowedSend>? _borrowedQueue;
-    internal sealed record BorrowedSend(string Source, string Lender, string LinkScope, LinkedViewerPulse Pulse);
+    internal sealed record BorrowedSend(PeerPlaybackGrants.Issuer Origin, LinkedViewerPulse Pulse);
 
     private BorrowedSend? BorrowedGrant(RemoteServer owner, FederatedSource source, Guid user, Guid item, string? mediaSourceId)
     {
         var grant = PeerPlaybackGrants.FindDirect(user, item, mediaSourceId);
-        if (grant == null || grant.ServerId != owner.Id || grant.RemoteItemId != source.RemoteItemId
+        if (grant == null || !grant.Origin.Matches(owner) || grant.RemoteItemId != source.RemoteItemId
             || (!string.IsNullOrEmpty(grant.RemoteMediaSourceId) && (!Guid.TryParse(grant.RemoteMediaSourceId, out var selected) || selected != grant.RemoteItemId))
-            || string.IsNullOrEmpty(grant.Token) || !CanBorrow(owner, out var lender)) return null;
+            || string.IsNullOrEmpty(grant.Token) || !CanBorrow(owner, out var lender)
+            || grant.Origin.LenderBinding != BorrowedViewer.Link(lender)) return null;
         var proof = BorrowedViewer.Proof(grant.Token, grant.RemoteItemId, user);
-        return new(owner.Id, lender.Id, BorrowedViewer.Link(lender), new(BorrowedViewer.Owner(owner, proof), proof, false));
+        return new(grant.Origin, new(BorrowedViewer.Owner(owner, proof), proof, false));
     }
 
     private bool CanBorrow(RemoteServer owner, out RemoteServer lender)
     {
         lender = _federationManager.GetServer(owner.ViaLinkedServerId)!;
-        return owner is { Enabled: true, IsThroughLink: true, Kind: ServerKind.Jellyfin, Paired: false, Linked: false, StreamingMode: StreamingMode.Direct }
+        return FriendPrivacyPolicy.Reports(owner) != ViewerReporting.Off
+            && owner is { Enabled: true, IsThroughLink: true, Kind: ServerKind.Jellyfin, Paired: false, Linked: false, StreamingMode: StreamingMode.Direct }
             && !string.IsNullOrWhiteSpace(owner.FederationId) && !string.IsNullOrEmpty(owner.ApiKey)
-            && lender is { Linked: true } && LinkedServerService.CannotLink(lender) == null
+            && lender is { Linked: true } && FriendPrivacyPolicy.Reports(lender) != ViewerReporting.Off && LinkedServerService.CannotLink(lender) == null
             && !string.IsNullOrEmpty(lender.LinkKey) && !string.IsNullOrEmpty(lender.IssuedLinkKey)
             && !Plugin.Instance!.Configuration.RemoteServers.Any(s => !s.IsThroughLink && LinkedServerService.SameServer(s, owner.FederationId, owner.Url));
     }
@@ -140,19 +152,23 @@ public sealed partial class FederationViewerReporter
     {
         await foreach (var send in queue.ReadAllAsync(token).ConfigureAwait(false))
         {
-            if (Plugin.Instance?.Configuration.ShareViewersWithFriends != true
-                || _federationManager.GetServer(send.Source) is not { } owner || !CanBorrow(owner, out var lender)
-                || lender.Id != send.Lender || BorrowedViewer.Link(lender) != send.LinkScope
-                || BorrowedViewer.Owner(owner, send.Pulse.Proof) != send.Pulse.Owner
-                || _federationManager.GetClient(lender.Id) is not { } client) continue;
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-            timeout.CancelAfter(TimeSpan.FromSeconds(10));
             try
             {
+                if (Plugin.Instance?.Configuration.ShareViewersWithFriends != true
+                    || _federationManager.GetServer(send.Origin.ServerId) is not { } owner || !send.Origin.Matches(owner)
+                    || !CanBorrow(owner, out var lender)
+                    || lender.Id != send.Origin.LenderId || BorrowedViewer.Link(lender) != send.Origin.LenderBinding
+                    || BorrowedViewer.Owner(owner, send.Pulse.Proof) != send.Pulse.Owner
+                    || _federationManager.GetClient(lender.Id) is not { } client
+                    || !client.CurrentPairing || BorrowedViewer.Link(client.ServerConfig) != send.Origin.LenderBinding) continue;
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                timeout.CancelAfter(TimeSpan.FromSeconds(10));
                 await client.SendLinkAsync<LinkAnswer>(HttpMethod.Post, "BorrowedViewer", send.Pulse, lender.LinkKey, timeout.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (Exception ex)
             {
+                _logger.LogDebug("[Federation] Borrowed viewer report skipped ({Reason})", ex.GetType().Name);
             }
         }
     }

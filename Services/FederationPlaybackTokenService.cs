@@ -143,7 +143,8 @@ namespace Jellyfin.Plugin.Federation.Services
             token = null;
             retryAfter = TimeSpan.Zero;
             Prune();
-            var scope = string.Join('\n', federationId, remoteItemId, ((int)purpose).ToString(), remoteUserId ?? string.Empty, linkedScope ?? string.Empty);
+            var pairing = FriendPrivacyPolicy.Pairing(federationId);
+            var scope = string.Join('\n', pairing ?? string.Empty, federationId, remoteItemId, ((int)purpose).ToString(), remoteUserId ?? string.Empty, linkedScope ?? string.Empty);
             var now = DateTime.UtcNow;
             lock (_mintGate)
             {
@@ -172,7 +173,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
                 var key = Key(token);
                 var expires = now + GetLifetime(purpose, !string.IsNullOrWhiteSpace(remoteUserId));
-                _tokens[key] = new Entry(remoteItemId, federationId, purpose, remoteUserId, expires, linkedScope);
+                _tokens[key] = new Entry(remoteItemId, federationId, purpose, remoteUserId, expires, linkedScope, pairing);
                 _scopeTokens[scope] = new ScopedToken(key, token, expires);
                 _friendMintCounts[federationId] = friendCount + 1;
                 _globalMintCount++;
@@ -367,7 +368,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 return false;
             }
 
-            if (entry.ExpiresUtc <= DateTime.UtcNow)
+            if (entry.ExpiresUtc <= DateTime.UtcNow || entry.Pairing != FriendPrivacyPolicy.Pairing(entry.FederationId))
             {
                 _tokens.TryRemove(key, out _);
                 return false;
@@ -428,7 +429,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 var stored = JsonSerializer.Deserialize<List<StoredToken>>(File.ReadAllText(path)) ?? new List<StoredToken>();
                 foreach (var t in stored.Where(t => !string.IsNullOrEmpty(t.Key) && t.ExpiresUtc > now))
                 {
-                    _tokens[t.Key] = new Entry(t.RemoteItemId, t.FederationId, t.Purpose, t.RemoteUserId, DateTime.SpecifyKind(t.ExpiresUtc, DateTimeKind.Utc), t.LinkedScope);
+                    _tokens[t.Key] = new Entry(t.RemoteItemId, t.FederationId, t.Purpose, t.RemoteUserId, DateTime.SpecifyKind(t.ExpiresUtc, DateTimeKind.Utc), t.LinkedScope, t.Pairing);
                 }
             }
             catch (Exception)
@@ -475,6 +476,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             Purpose = kv.Value.Purpose,
                             RemoteUserId = kv.Value.RemoteUserId,
                             LinkedScope = kv.Value.LinkedScope,
+                            Pairing = kv.Value.Pairing,
                             ExpiresUtc = kv.Value.ExpiresUtc
                         })
                         .ToList();
@@ -503,6 +505,8 @@ namespace Jellyfin.Plugin.Federation.Services
 
             public string? LinkedScope { get; set; }
 
+            public string? Pairing { get; set; }
+
             public DateTime ExpiresUtc { get; set; }
         }
 
@@ -514,6 +518,7 @@ namespace Jellyfin.Plugin.Federation.Services
             FederationTokenPurpose Purpose,
             string? RemoteUserId,
             DateTime ExpiresUtc,
-            string? LinkedScope);
+            string? LinkedScope,
+            string? Pairing);
     }
 }

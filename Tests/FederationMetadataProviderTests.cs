@@ -161,15 +161,22 @@ public class FederationMetadataProviderTests : IDisposable
             manager,
             new ExternalCatalogRegistry(Array.Empty<IExternalCatalogProvider>()),
             httpContextAccessor.Object,
-            authorization.Object);
+            authorization.Object) { ImageClient = httpClient };
 
         var result = (await images.GetImages(item, CancellationToken.None)).ToList();
+        var image = Assert.Single(result);
+        Assert.Matches("^federation-art://[0-9a-f]{32}$", image.Url);
+        using var fetched = await images.GetImageResponse(image.Url, default);
+        Assert.True(fetched.IsSuccessStatusCode);
+        Assert.Null(fetched.RequestMessage);
 
         Assert.Contains("\"Purpose\":\"Image\"", handler.LastPlaybackTokenBody);
         Assert.Equal(localUserId.ToString("N"), handler.LastRemoteUserId);
-        var image = Assert.Single(result);
-        Assert.Contains("/Plugins/Federation/Peer/Images/", image.Url);
-        Assert.Contains("token=img-tok-123", image.Url);
+        Assert.Contains("/Plugins/Federation/Peer/Images/", handler.ImageRequest);
+        Assert.Contains("token=img-tok-123", handler.ImageRequest);
+        _plugin.Configuration.RemoteServers.Single(s => s.Id == serverId).Enabled = false;
+        using var denied = await images.GetImageResponse(image.Url, default);
+        Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);
     }
 
     private sealed class ImageTokenHandler : HttpMessageHandler
@@ -177,6 +184,7 @@ public class FederationMetadataProviderTests : IDisposable
         public string LastPlaybackTokenBody { get; private set; } = string.Empty;
 
         public string? LastRemoteUserId { get; private set; }
+        public string? ImageRequest { get; private set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -198,6 +206,11 @@ public class FederationMetadataProviderTests : IDisposable
                 return Json("{\"Id\":\"" + Guid.NewGuid() + "\",\"Name\":\"Poster\",\"ImageTags\":{\"Primary\":\"tag-1\"}}");
             }
 
+            if (path.StartsWith("/Plugins/Federation/Peer/Images/", StringComparison.OrdinalIgnoreCase))
+            {
+                ImageRequest = request.RequestUri!.PathAndQuery;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([1]) };
+            }
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         }
 

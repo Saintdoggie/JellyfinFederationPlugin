@@ -30,7 +30,12 @@ internal static class FlexTransport
         HttpMessageHandler handler;
         if (proxy == null)
         {
-            handler = FederationHttp.Handler(useCookies: false);
+            // A large library can legitimately take minutes to send headers.
+            // An unreachable TCP destination must not consume that same budget
+            // on every page retry and every mapping during an outage.
+            var sockets = FederationHttp.Sockets(useCookies: false);
+            sockets.ConnectTimeout = TimeSpan.FromSeconds(8);
+            handler = FederationHttp.Stamp(sockets);
         }
         else
         {

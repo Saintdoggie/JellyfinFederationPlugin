@@ -302,7 +302,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 return (false, $"A request to {friend.Name} is already waiting for them to accept.");
             }
 
-            var sent = await SendFriendRequestCoreAsync(url, null, friend.Id, cancellationToken).ConfigureAwait(false);
+            var sent = await SendFriendRequestCoreAsync(url, null, friend, cancellationToken).ConfigureAwait(false);
             return sent.Success
                 ? (true, $"Reconnect request sent to {friend.Name}. Their admin has to accept it; your libraries, sharing settings and synced titles stay as they are.")
                 : sent;
@@ -325,9 +325,11 @@ namespace Jellyfin.Plugin.Federation.Services
             return await SendFriendRequestCoreAsync(remoteUrl, pool, null, cancellationToken, sharing).ConfigureAwait(false);
         }
 
-        private async Task<(bool Success, string Message)> SendFriendRequestCoreAsync(string remoteUrl, FederationPool? pool, string? replacesServerId, CancellationToken cancellationToken, FriendSharing? sharing = null)
+        private async Task<(bool Success, string Message)> SendFriendRequestCoreAsync(string remoteUrl, FederationPool? pool, RemoteServer? replaces, CancellationToken cancellationToken, FriendSharing? sharing = null)
         {
-            var config = Plugin.Instance!.Configuration;
+            var plugin = Plugin.Instance!;
+            var config = plugin.Configuration;
+            var binding = replaces == null ? null : BorrowedViewer.Link(replaces);
             if (config.OutgoingFriendRequests.Count >= MaxOutgoingFriendRequests)
             {
                 return (false, "Too many outgoing friend requests are still pending. Cancel or accept some before sending more.");
@@ -373,13 +375,14 @@ namespace Jellyfin.Plugin.Federation.Services
                 var body = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.ControlJsonLimit, cancellationToken).ConfigureAwait(false);
                 var result = JsonSerializer.Deserialize<FriendRequestResponse>(body, JsonOpts);
 
-                config.OutgoingFriendRequests.Add(new FriendRequest
+                var pending = new FriendRequest
                 {
                     Id = requestId,
                     RemoteServerUrl = remoteUrl,
                     RemoteServerName = result?.ServerName ?? remoteUrl,
                     ApiKey = apiKey,
-                    ReplacesServerId = replacesServerId,
+                    ReplacesServerId = replaces?.Id,
+                    ReconnectBinding = binding,
                     ShareAllLibraries = sharing?.ShareAll ?? (pool != null ? false : null),
                     SharedLibraryFolderIds = sharing?.FolderIds?.ToList(),
                     CreatedUtc = DateTime.UtcNow,
@@ -388,8 +391,14 @@ namespace Jellyfin.Plugin.Federation.Services
                     PoolOwnerFederationId = pool?.OwnerFederationId,
                     PoolOwnerName = pool?.OwnerName,
                     PoolRoster = pool?.Members.ToList()
-                });
-                Plugin.Instance.SaveConfiguration();
+                };
+                lock (plugin.SharingLock)
+                {
+                    config = plugin.Configuration;
+                    if (replaces != null && ResolveReconnect(config, pending) == null) return (false, ReconnectChanged);
+                    config.OutgoingFriendRequests.Add(pending);
+                    plugin.SaveConfiguration();
+                }
 
                 return (true, $"Friend request sent to {(result?.ServerName ?? remoteUrl)}. Waiting for them to accept.");
             }
@@ -532,8 +541,6 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public async Task<FriendRequestResponse> ReceiveFriendRequestAsync(FriendRequestPayload payload, CancellationToken cancellationToken, string? sourceAddress = null)
         {
-            var config = Plugin.Instance!.Configuration;
-
             if (payload == null
                 || string.IsNullOrEmpty(payload.RequestId)
                 || payload.RequestId.Length > 128
@@ -569,70 +576,76 @@ namespace Jellyfin.Plugin.Federation.Services
 
             var fromUrl = payload.FromServerUrl.TrimEnd('/');
 
-            var staleCutoff = DateTime.UtcNow - IncomingFriendRequestMaxAge;
-            var swept = config.IncomingFriendRequests.RemoveAll(r => r.CreatedUtc < staleCutoff);
-
-            // Idempotent: a retry of the same request (e.g. the sender's original
-            // response was lost) should not create a duplicate pending entry, and
-            // must not consume a slot against the pending cap.
-            var existing = config.IncomingFriendRequests.FirstOrDefault(r => r.Id == payload.RequestId);
-            if (existing == null)
+            FriendRequest? existing;
+            lock (Plugin.Instance!.SharingLock)
             {
-                var knownFriend = config.RemoteServers.FirstOrDefault(s =>
-                    s.Kind == ServerKind.Jellyfin
-                    && string.Equals(s.Url.TrimEnd('/'), fromUrl, StringComparison.OrdinalIgnoreCase));
-                var pendingLimit = knownFriend == null ? MaxPendingIncomingFriendRequests - 5 : MaxPendingIncomingFriendRequests;
-                var sourceFull = config.IncomingFriendRequests.Count(r =>
-                    string.Equals(r.RemoteServerUrl.TrimEnd('/'), fromUrl, StringComparison.OrdinalIgnoreCase)) >= MaxIncomingRequestsPerSource;
-                if (!AllowFriendRequestAttempt(sourceAddress)
-                    || sourceFull
-                    || config.IncomingFriendRequests.Count >= pendingLimit)
+                var config = Plugin.Instance!.Configuration;
+                var staleCutoff = DateTime.UtcNow - IncomingFriendRequestMaxAge;
+                var swept = config.IncomingFriendRequests.RemoveAll(r => r.CreatedUtc < staleCutoff);
+
+                // Idempotent: a retry of the same request (e.g. the sender's original
+                // response was lost) should not create a duplicate pending entry, and
+                // must not consume a slot against the pending cap.
+                existing = config.IncomingFriendRequests.FirstOrDefault(r => r.Id == payload.RequestId);
+                if (existing == null)
                 {
-                    if (swept > 0)
+                    var knownFriend = config.RemoteServers.FirstOrDefault(s =>
+                        s.Kind == ServerKind.Jellyfin
+                        && string.Equals(s.Url.TrimEnd('/'), fromUrl, StringComparison.OrdinalIgnoreCase));
+                    var pendingLimit = knownFriend == null ? MaxPendingIncomingFriendRequests - 5 : MaxPendingIncomingFriendRequests;
+                    var sourceFull = config.IncomingFriendRequests.Count(r =>
+                        string.Equals(r.RemoteServerUrl.TrimEnd('/'), fromUrl, StringComparison.OrdinalIgnoreCase)) >= MaxIncomingRequestsPerSource;
+                    if (!AllowFriendRequestAttempt(sourceAddress)
+                        || sourceFull
+                        || config.IncomingFriendRequests.Count >= pendingLimit)
                     {
-                        Plugin.Instance.SaveConfiguration();
+                        if (swept > 0)
+                        {
+                            Plugin.Instance.SaveConfiguration();
+                        }
+
+                        return new FriendRequestResponse
+                        {
+                            Success = false,
+                            Message = "Too many pending friend requests or attempts from this source. Try again later."
+                        };
                     }
 
-                    return new FriendRequestResponse
+                    // Both admins may press Reconnect at the same time; either request
+                    // renews the keys on both sides, so only a duplicate incoming one is
+                    // refused.
+                    var pendingForUrl = config.IncomingFriendRequests.Any(r => string.Equals(r.RemoteServerUrl.TrimEnd('/'), fromUrl, StringComparison.OrdinalIgnoreCase));
+                    if ((knownFriend == null && AlreadyKnown(config, fromUrl)) || (knownFriend != null && pendingForUrl))
                     {
-                        Success = false,
-                        Message = "Too many pending friend requests or attempts from this source. Try again later."
+                        if (swept > 0)
+                        {
+                            Plugin.Instance.SaveConfiguration();
+                        }
+
+                        return new FriendRequestResponse { Success = false, Message = "Already friends (or a pending request already exists) with this server." };
+                    }
+
+                    existing = new FriendRequest
+                    {
+                        ReplacesServerId = knownFriend?.Id,
+                        ReconnectBinding = knownFriend == null ? null : BorrowedViewer.Link(knownFriend),
+                        IdentityChanged = knownFriend != null
+                            && !string.IsNullOrEmpty(knownFriend.FederationId)
+                            && !string.Equals(knownFriend.FederationId, payload.FromServerId, StringComparison.Ordinal),
+                        Id = payload.RequestId,
+                        RemoteServerUrl = fromUrl,
+                        RemoteServerName = string.IsNullOrEmpty(payload.FromServerName) ? fromUrl : payload.FromServerName,
+                        RemoteServerId = payload.FromServerId ?? string.Empty,
+                        ApiKey = payload.ApiKeyForYou,
+                        CreatedUtc = DateTime.UtcNow,
+                        PoolId = payload.PoolId,
+                        PoolName = payload.PoolName,
+                        PoolOwnerFederationId = payload.PoolOwnerFederationId,
+                        PoolOwnerName = payload.PoolOwnerName,
+                        PoolRoster = BoundPoolRoster(payload.PoolRoster)
                     };
+                    config.IncomingFriendRequests.Add(existing);
                 }
-
-                // Both admins may press Reconnect at the same time; either request
-                // renews the keys on both sides, so only a duplicate incoming one is
-                // refused.
-                var pendingForUrl = config.IncomingFriendRequests.Any(r => string.Equals(r.RemoteServerUrl.TrimEnd('/'), fromUrl, StringComparison.OrdinalIgnoreCase));
-                if ((knownFriend == null && AlreadyKnown(config, fromUrl)) || (knownFriend != null && pendingForUrl))
-                {
-                    if (swept > 0)
-                    {
-                        Plugin.Instance.SaveConfiguration();
-                    }
-
-                    return new FriendRequestResponse { Success = false, Message = "Already friends (or a pending request already exists) with this server." };
-                }
-
-                existing = new FriendRequest
-                {
-                    ReplacesServerId = knownFriend?.Id,
-                    IdentityChanged = knownFriend != null
-                        && !string.IsNullOrEmpty(knownFriend.FederationId)
-                        && !string.Equals(knownFriend.FederationId, payload.FromServerId, StringComparison.Ordinal),
-                    Id = payload.RequestId,
-                    RemoteServerUrl = fromUrl,
-                    RemoteServerName = string.IsNullOrEmpty(payload.FromServerName) ? fromUrl : payload.FromServerName,
-                    RemoteServerId = payload.FromServerId ?? string.Empty,
-                    ApiKey = payload.ApiKeyForYou,
-                    CreatedUtc = DateTime.UtcNow,
-                    PoolId = payload.PoolId,
-                    PoolName = payload.PoolName,
-                    PoolOwnerFederationId = payload.PoolOwnerFederationId,
-                    PoolOwnerName = payload.PoolOwnerName,
-                    PoolRoster = BoundPoolRoster(payload.PoolRoster)
-                };
-                config.IncomingFriendRequests.Add(existing);
             }
 
             // Best-effort authenticity check: confirms the sender itself really has a
@@ -659,6 +672,29 @@ namespace Jellyfin.Plugin.Federation.Services
             return config.OutgoingFriendRequests.Any(r => r.Id == requestId);
         }
 
+        private const string ReconnectChanged = "The friend or request changed. Refresh and start a new reconnect request.";
+
+        // Resolve only from local settings. Host names are case insensitive, but
+        // /Media and /media can be two different servers behind one proxy.
+        private static RemoteServer? ResolveReconnect(PluginConfiguration config, FriendRequest request)
+        {
+            var peer = config.RemoteServers.FirstOrDefault(s => s.Id == request.ReplacesServerId);
+            if (peer == null || peer.Kind != ServerKind.Jellyfin || peer.IsThroughLink || peer.Paired
+                || !Uri.TryCreate(peer.Url.TrimEnd('/'), UriKind.Absolute, out var live)
+                || !Uri.TryCreate(request.RemoteServerUrl.TrimEnd('/'), UriKind.Absolute, out var original)
+                || live != original || request.ReconnectBinding != null && request.ReconnectBinding != BorrowedViewer.Link(peer)) return null;
+            return peer;
+        }
+
+        // Publish both directions together; in-flight readers retain the old pair.
+        private static void Renew(PluginConfiguration config, RemoteServer peer, string outbound, string inbound, string? remoteId)
+        {
+            var next = peer.WithEndpoint(peer.Url, outbound);
+            next.IssuedApiKey = inbound;
+            if (!string.IsNullOrEmpty(remoteId)) next.FederationId = remoteId;
+            config.RemoteServers[config.RemoteServers.IndexOf(peer)] = next;
+        }
+
         /// <summary>
         /// Admin-triggered: accepts an incoming friend request. Mints a fresh API key
         /// for the sender to use, adds them as a friend (RemoteServer) locally using
@@ -670,11 +706,23 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public async Task<(bool Success, string Message)> AcceptFriendRequestAsync(string requestId, CancellationToken cancellationToken, FriendSharing? sharing = null)
         {
-            var config = Plugin.Instance!.Configuration;
-            var entry = config.IncomingFriendRequests.FirstOrDefault(r => r.Id == requestId);
-            if (entry == null)
+            var plugin = Plugin.Instance!;
+            FriendRequest? entry;
+            string acceptUrl;
+            lock (plugin.SharingLock)
             {
-                return (false, "Friend request not found.");
+                var current = plugin.Configuration;
+                entry = current.IncomingFriendRequests.FirstOrDefault(r => r.Id == requestId);
+                if (entry == null) return (false, "Friend request not found.");
+                acceptUrl = entry.RemoteServerUrl.TrimEnd('/');
+                if (!string.IsNullOrEmpty(entry.ReplacesServerId))
+                {
+                    var peer = ResolveReconnect(current, entry);
+                    if (peer == null) return (false, ReconnectChanged);
+                    // Older incoming requests acquire their binding at explicit admin approval.
+                    entry.ReconnectBinding ??= BorrowedViewer.Link(peer);
+                    acceptUrl = peer.Url.TrimEnd('/');
+                }
             }
 
             var localUrl = ResolveLocalUrl();
@@ -695,11 +743,6 @@ namespace Jellyfin.Plugin.Federation.Services
                 SupportsFederationToken = true
             };
 
-            var replaced = string.IsNullOrEmpty(entry.ReplacesServerId)
-                ? null
-                : config.RemoteServers.FirstOrDefault(s => s.Id == entry.ReplacesServerId);
-            var acceptUrl = (replaced?.Url ?? entry.RemoteServerUrl).TrimEnd('/');
-
             try
             {
                 using var response = await PostAuthenticatedAsync(
@@ -718,39 +761,41 @@ namespace Jellyfin.Plugin.Federation.Services
                 return (false, $"Could not reach {entry.RemoteServerName}: {ex.Message}");
             }
 
-            if (replaced != null)
+            // Confirmation can race a reject, a new handshake or a settings save.
+            // Never consume an approval for a different connection, or turn a
+            // removed reconnect target into a brand-new friend with default scope.
+            lock (plugin.SharingLock)
             {
-                // Only the keys and the reported identity change; the old keys stop
-                // working at once. Sharing rules, libraries and synced titles stay.
-                replaced.ApiKey = entry.ApiKey;
-                replaced.IssuedApiKey = apiKey;
-                if (!string.IsNullOrEmpty(entry.RemoteServerId))
+                var config = plugin.Configuration;
+                if (!config.IncomingFriendRequests.Contains(entry)) return (false, ReconnectChanged);
+                if (!string.IsNullOrEmpty(entry.ReplacesServerId))
                 {
-                    replaced.FederationId = entry.RemoteServerId;
+                    var peer = ResolveReconnect(config, entry);
+                    if (peer == null) return (false, ReconnectChanged);
+                    Renew(config, peer, entry.ApiKey, apiKey, entry.RemoteServerId);
+                    config.IncomingFriendRequests.Remove(entry);
+                    plugin.SaveConfiguration();
+                    _clientFactory.InvalidateAll();
+                    _logger.LogInformation("[Federation] Renewed the keys of friend {Name} after its reconnect request", peer.Name);
+                    return (true, $"Reconnected with {peer.Name}. Libraries, sharing settings and synced titles were kept.");
                 }
 
+                config.RemoteServers.Add(new RemoteServer
+                {
+                    Id = Guid.NewGuid().ToString(),
+                    Name = entry.RemoteServerName,
+                    Url = entry.RemoteServerUrl,
+                    ApiKey = entry.ApiKey,
+                    IssuedApiKey = apiKey,
+                    FederationId = entry.RemoteServerId,
+                    Enabled = true,
+                    StreamingMode = StreamingMode.Direct,
+                    ShareAllLibraries = sharing?.ShareAll ?? true,
+                    SharedLibraryFolderIds = sharing?.FolderIds?.ToList() ?? new List<string>()
+                });
                 config.IncomingFriendRequests.Remove(entry);
-                Plugin.Instance.SaveConfiguration();
-                _clientFactory.InvalidateAll();
-                _logger.LogInformation("[Federation] Renewed the keys of friend {Name} after its reconnect request{Identity}", replaced.Name, entry.IdentityChanged ? " (its server identity changed)" : string.Empty);
-                return (true, $"Reconnected with {replaced.Name}. Libraries, sharing settings and synced titles were kept.");
+                plugin.SaveConfiguration();
             }
-
-            config.RemoteServers.Add(new RemoteServer
-            {
-                Id = Guid.NewGuid().ToString(),
-                Name = entry.RemoteServerName,
-                Url = entry.RemoteServerUrl,
-                ApiKey = entry.ApiKey,
-                IssuedApiKey = apiKey,
-                FederationId = entry.RemoteServerId,
-                Enabled = true,
-                StreamingMode = StreamingMode.Direct,
-                ShareAllLibraries = sharing?.ShareAll ?? true,
-                SharedLibraryFolderIds = sharing?.FolderIds?.ToList() ?? new List<string>()
-            });
-            config.IncomingFriendRequests.Remove(entry);
-            Plugin.Instance.SaveConfiguration();
             _clientFactory.InvalidateAll();
 
             if (!string.IsNullOrEmpty(entry.PoolId))
@@ -1650,15 +1695,19 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public async Task<(bool Success, string Message)> RejectFriendRequestAsync(string requestId, CancellationToken cancellationToken)
         {
-            var config = Plugin.Instance!.Configuration;
-            var entry = config.IncomingFriendRequests.FirstOrDefault(r => r.Id == requestId);
-            if (entry == null)
+            FriendRequest? entry;
+            lock (Plugin.Instance!.SharingLock)
             {
-                return (false, "Friend request not found.");
-            }
+                var config = Plugin.Instance!.Configuration;
+                entry = config.IncomingFriendRequests.FirstOrDefault(r => r.Id == requestId);
+                if (entry == null)
+                {
+                    return (false, "Friend request not found.");
+                }
 
-            config.IncomingFriendRequests.Remove(entry);
-            Plugin.Instance.SaveConfiguration();
+                config.IncomingFriendRequests.Remove(entry);
+                Plugin.Instance.SaveConfiguration();
+            }
 
             try
             {
@@ -1683,17 +1732,20 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public Task<(bool Success, string Message)> CancelOutgoingFriendRequestAsync(string requestId, CancellationToken cancellationToken)
         {
-            var config = Plugin.Instance!.Configuration;
-            var entry = config.OutgoingFriendRequests.FirstOrDefault(r => r.Id == requestId);
-            if (entry == null)
+            lock (Plugin.Instance!.SharingLock)
             {
-                return Task.FromResult((false, "Friend request not found."));
+                var config = Plugin.Instance!.Configuration;
+                var entry = config.OutgoingFriendRequests.FirstOrDefault(r => r.Id == requestId);
+                if (entry == null)
+                {
+                    return Task.FromResult((false, "Friend request not found."));
+                }
+
+                config.OutgoingFriendRequests.Remove(entry);
+                Plugin.Instance.SaveConfiguration();
+
+                return Task.FromResult((true, "Friend request cancelled."));
             }
-
-            config.OutgoingFriendRequests.Remove(entry);
-            Plugin.Instance.SaveConfiguration();
-
-            return Task.FromResult((true, "Friend request cancelled."));
         }
 
         /// <summary>
@@ -1715,6 +1767,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 return false;
             }
 
+            lock (Plugin.Instance!.SharingLock) return AcceptCurrentRequest(payload, presentedCredential);
+        }
+
+        private bool AcceptCurrentRequest(FriendRequestPayload payload, string? presentedCredential)
+        {
             var config = Plugin.Instance!.Configuration;
             var entry = config.OutgoingFriendRequests.FirstOrDefault(r => r.Id == payload.RequestId);
             if (entry == null
@@ -1726,21 +1783,13 @@ namespace Jellyfin.Plugin.Federation.Services
                 return false;
             }
 
-            var reconnected = string.IsNullOrEmpty(entry.ReplacesServerId)
-                ? null
-                : config.RemoteServers.FirstOrDefault(s => s.Id == entry.ReplacesServerId);
-            if (reconnected != null)
+            if (!string.IsNullOrEmpty(entry.ReplacesServerId))
             {
-                // Our reconnect request was accepted: renew the keys of the existing
-                // entry. Its stored address is kept; an address in the callback is
-                // never trusted for an existing friend.
-                reconnected.ApiKey = payload.ApiKeyForYou;
-                reconnected.IssuedApiKey = entry.ApiKey;
-                if (!string.IsNullOrEmpty(payload.FromServerId))
-                {
-                    reconnected.FederationId = payload.FromServerId;
-                }
-
+                var reconnected = ResolveReconnect(config, entry);
+                // An outgoing legacy request has no local approval step left to
+                // confirm its binding. Ask the admin to initiate it again.
+                if (reconnected == null || entry.ReconnectBinding == null) return false;
+                Renew(config, reconnected, payload.ApiKeyForYou, entry.ApiKey, payload.FromServerId);
                 config.OutgoingFriendRequests.Remove(entry);
                 Plugin.Instance.SaveConfiguration();
                 _clientFactory.InvalidateAll();
@@ -1811,23 +1860,26 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public bool HandleRejectCallbackAsync(string requestId, string? presentedCredential = null)
         {
-            var config = Plugin.Instance!.Configuration;
-            var entry = config.OutgoingFriendRequests.FirstOrDefault(r => r.Id == requestId);
-            if (entry == null
-                || string.IsNullOrEmpty(entry.ApiKey)
-                || presentedCredential == null
-                || !FederationTokenAuth.FixedTimeEquals(entry.ApiKey, presentedCredential))
+            lock (Plugin.Instance!.SharingLock)
             {
-                return false;
+                var config = Plugin.Instance!.Configuration;
+                var entry = config.OutgoingFriendRequests.FirstOrDefault(r => r.Id == requestId);
+                if (entry == null
+                    || string.IsNullOrEmpty(entry.ApiKey)
+                    || presentedCredential == null
+                    || !FederationTokenAuth.FixedTimeEquals(entry.ApiKey, presentedCredential))
+                {
+                    return false;
+                }
+
+                config.OutgoingFriendRequests.Remove(entry);
+
+                var declinedUrl = entry.RemoteServerUrl.TrimEnd('/');
+                config.DeclinedDiscoveryCandidates.RemoveAll(d => string.Equals(d.Url, declinedUrl, StringComparison.OrdinalIgnoreCase));
+                config.DeclinedDiscoveryCandidates.Add(new DeclinedDiscoveryCandidate { Url = declinedUrl, UntilUtc = DateTime.UtcNow + DeclinedCandidateTtl });
+                Plugin.Instance.SaveConfiguration();
+                return true;
             }
-
-            config.OutgoingFriendRequests.Remove(entry);
-
-            var declinedUrl = entry.RemoteServerUrl.TrimEnd('/');
-            config.DeclinedDiscoveryCandidates.RemoveAll(d => string.Equals(d.Url, declinedUrl, StringComparison.OrdinalIgnoreCase));
-            config.DeclinedDiscoveryCandidates.Add(new DeclinedDiscoveryCandidate { Url = declinedUrl, UntilUtc = DateTime.UtcNow + DeclinedCandidateTtl });
-            Plugin.Instance.SaveConfiguration();
-            return true;
         }
 
         /// <summary>
@@ -1852,19 +1904,35 @@ namespace Jellyfin.Plugin.Federation.Services
             List<string> folderIds,
             List<string>? excludedItemIds = null)
         {
-            var config = Plugin.Instance!.Configuration;
-            var server = config.RemoteServers.FirstOrDefault(s => s.Id == remoteServerId);
-            if (server == null)
+            var result = ApplyFriendSharing(remoteServerId, shareAll, folderIds, excludedItemIds, null);
+            return Task.FromResult((result.Success, result.Message));
+        }
+
+        internal (bool Success, string Message, Guid Revision) ApplyFriendSharing(
+            string remoteServerId, bool shareAll, List<string>? folderIds, List<string>? excludedItemIds, Guid? expectedRevision)
+        {
+            var plugin = Plugin.Instance!;
+            lock (plugin.SharingLock)
             {
-                return Task.FromResult((false, "Friend not found."));
+                var server = plugin.Configuration.RemoteServers.FirstOrDefault(s => s.Id == remoteServerId);
+                if (server == null || server.IsThroughLink) return (false, "Friend not found.", Guid.Empty);
+                if (expectedRevision.HasValue && expectedRevision != server.SharingRevision)
+                    return (false, "Sharing changed elsewhere. Reload before editing again.", Guid.Empty);
+
+                var old = (server.ShareAllLibraries, server.SharedLibraryFolderIds, server.ExcludedItemIds, server.SharingRevision);
+                server.ShareAllLibraries = shareAll;
+                if (folderIds != null) server.SharedLibraryFolderIds = folderIds.ToList();
+                if (excludedItemIds != null) server.ExcludedItemIds = excludedItemIds.ToList();
+                server.SharingRevision = Guid.NewGuid();
+                try { plugin.SaveConfiguration(); }
+                catch (Exception)
+                {
+                    (server.ShareAllLibraries, server.SharedLibraryFolderIds, server.ExcludedItemIds, server.SharingRevision) = old;
+                    throw;
+                }
+
+                return (true, "Sharing updated.", server.SharingRevision);
             }
-
-            server.ShareAllLibraries = shareAll;
-            server.SharedLibraryFolderIds = folderIds ?? new List<string>();
-            server.ExcludedItemIds = excludedItemIds ?? new List<string>();
-            Plugin.Instance.SaveConfiguration();
-
-            return Task.FromResult((true, "Sharing updated."));
         }
 
         /// <summary>
@@ -1884,39 +1952,43 @@ namespace Jellyfin.Plugin.Federation.Services
             RemoteUserAccessRule? rule,
             CancellationToken cancellationToken)
         {
-            var config = Plugin.Instance!.Configuration;
-            var server = config.RemoteServers.FirstOrDefault(s => s.Id == remoteServerId);
-            if (server == null || server.Kind != ServerKind.Jellyfin)
+            RemoteServer? server;
+            lock (Plugin.Instance!.SharingLock)
             {
-                return (false, "Friend not found.");
-            }
+                var config = Plugin.Instance!.Configuration;
+                server = config.RemoteServers.FirstOrDefault(s => s.Id == remoteServerId);
+                if (server == null || server.Kind != ServerKind.Jellyfin)
+                {
+                    return (false, "Friend not found.");
+                }
 
-            if (server.IsThroughLink)
-            {
-                return (false, $"{server.Name} is used through your linked server; set its rules there.");
-            }
+                if (server.IsThroughLink)
+                {
+                    return (false, $"{server.Name} is used through your linked server; set its rules there.");
+                }
 
-            if (rule == null || string.IsNullOrWhiteSpace(rule.RemoteUserId))
-            {
-                return (false, "A remote user id is required.");
-            }
+                if (rule == null || string.IsNullOrWhiteSpace(rule.RemoteUserId))
+                {
+                    return (false, "A remote user id is required.");
+                }
 
-            var updated = server.RemoteUserAccessRules
-                .Where(r => !string.Equals(r.RemoteUserId, rule.RemoteUserId, StringComparison.OrdinalIgnoreCase))
-                .ToList();
-            var hasExtraRestrictions = !string.IsNullOrWhiteSpace(rule.MaxAllowedRating) || !rule.AllowDownload || (rule.BlockedItemIds != null && rule.BlockedItemIds.Count > 0);
-            if (rule.Mode != RemoteUserAccessMode.AllLibraries || hasExtraRestrictions)
-            {
-                updated.Add(rule);
-            }
+                var updated = server.RemoteUserAccessRules
+                    .Where(r => !string.Equals(r.RemoteUserId, rule.RemoteUserId, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                var hasExtraRestrictions = !string.IsNullOrWhiteSpace(rule.MaxAllowedRating) || !rule.AllowDownload || (rule.BlockedItemIds != null && rule.BlockedItemIds.Count > 0);
+                if (rule.Mode != RemoteUserAccessMode.AllLibraries || hasExtraRestrictions)
+                {
+                    updated.Add(rule);
+                }
 
-            if (!ValidRemoteUserRules(updated))
-            {
-                return (false, "The rule set is too large or contains invalid values.");
-            }
+                if (!ValidRemoteUserRules(updated))
+                {
+                    return (false, "The rule set is too large or contains invalid values.");
+                }
 
-            server.RemoteUserAccessRules = updated;
-            Plugin.Instance.SaveConfiguration();
+                server.RemoteUserAccessRules = updated;
+                Plugin.Instance.SaveConfiguration();
+            }
 
             if (string.IsNullOrEmpty(server.Url) || string.IsNullOrEmpty(server.ApiKey))
             {
@@ -1972,15 +2044,20 @@ namespace Jellyfin.Plugin.Federation.Services
                 return RemoteUserRulesUpdateResult.TooLarge;
             }
 
-            if (JsonSerializer.Serialize(rules) == JsonSerializer.Serialize(caller.FriendUserAccessRules ?? new List<RemoteUserAccessRule>()))
+            lock (Plugin.Instance!.SharingLock)
             {
-                return RemoteUserRulesUpdateResult.Unchanged;
-            }
+                if (Plugin.Instance!.Configuration.RemoteServers.FirstOrDefault(s => s.Id == caller.Id) != caller)
+                    return RemoteUserRulesUpdateResult.Invalid;
+                if (JsonSerializer.Serialize(rules) == JsonSerializer.Serialize(caller.FriendUserAccessRules ?? new List<RemoteUserAccessRule>()))
+                {
+                    return RemoteUserRulesUpdateResult.Unchanged;
+                }
 
-            caller.FriendUserAccessRules = rules;
-            Plugin.Instance!.SaveConfiguration();
-            _logger.LogInformation("[Federation] {Name} updated their per-user access rules for us ({Count} rule(s))", caller.Name, caller.FriendUserAccessRules.Count);
-            return RemoteUserRulesUpdateResult.Changed;
+                caller.FriendUserAccessRules = rules;
+                Plugin.Instance!.SaveConfiguration();
+                _logger.LogInformation("[Federation] {Name} updated their per-user access rules for us ({Count} rule(s))", caller.Name, caller.FriendUserAccessRules.Count);
+                return RemoteUserRulesUpdateResult.Changed;
+            }
         }
 
         internal static bool ValidRemoteUserRules(List<RemoteUserAccessRule> rules)

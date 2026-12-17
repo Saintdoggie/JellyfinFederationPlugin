@@ -26,6 +26,9 @@ namespace Jellyfin.Plugin.Federation.Services
     /// <summary>Wire shape of <c>Peer/Popular</c>.</summary>
     public sealed class PeerPopularBody
     {
+        /// <summary>Do not reuse this answer without asking the owner again.</summary>
+        public bool Recheck { get; set; }
+
         /// <summary>Gets or sets a value indicating whether the friend shares what is popular at all.</summary>
         public bool Shared { get; set; }
 
@@ -94,7 +97,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
         /// <summary>Clock for the owner cache, replaceable in tests.</summary>
         internal Func<DateTime> OwnerClock { get; set; } = () => DateTime.UtcNow;
-        private (DateTime At, IReadOnlyList<(Guid Id, int Count)> Items)? _ownerPopular;
+        private (DateTime At, FriendPrivacyRanking Items)? _ownerPopular;
         private readonly ConcurrentDictionary<string, (DateTime At, IReadOnlyList<PeerPopular> Items)> _viewerCache = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, DateTime> _failedAt = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, DateTime> _unsupportedUntil = new(StringComparer.OrdinalIgnoreCase);
@@ -127,17 +130,19 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public PeerPopularBody GetSharedPopular(RemoteServer caller, string? remoteUserId)
         {
-            if (Plugin.Instance?.Configuration?.SharePopularWithFriends == false)
+            if (!FriendPrivacyPolicy.Popular(caller))
             {
-                return new PeerPopularBody { Shared = false, Items = new List<PeerPopular>() };
+                return new PeerPopularBody { Shared = false, Recheck = true, Items = new List<PeerPopular>() };
             }
 
-            var visible = OwnerPopular()
+            var policy = caller.Privacy;
+            var visible = OwnerPopular(caller)
                 .Where(p => _peerAccess.IsItemVisible(caller, remoteUserId, p.Id))
                 .Take(MaxShared)
                 .Select(p => new PeerPopular(p.Id.ToString("N"), p.Count))
                 .ToList();
-            return new PeerPopularBody { Shared = true, Items = visible };
+            if (caller.Privacy != policy || !FriendPrivacyPolicy.Popular(caller)) return new PeerPopularBody { Shared = false, Recheck = true, Items = new() };
+            return new PeerPopularBody { Shared = true, Recheck = true, Items = visible };
         }
 
         /// <summary>
@@ -235,7 +240,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// (never once per request): a stale answer is served while it refreshes,
         /// and only the very first call waits for it, for a bounded time.
         /// </summary>
-        private IReadOnlyList<(Guid Id, int Count)> OwnerPopular()
+        private IReadOnlyList<(Guid Id, int Count)> OwnerPopular(RemoteServer caller)
         {
             Task refresh;
             lock (_ownerGate)
@@ -244,11 +249,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 {
                     if (OwnerClock() - cached.At < OwnerCacheLifetime)
                     {
-                        return cached.Items;
+                        return cached.Items.For(caller);
                     }
 
                     StartOwnerRefreshLocked();
-                    return cached.Items;
+                    return cached.Items.For(caller);
                 }
 
                 refresh = StartOwnerRefreshLocked();
@@ -267,7 +272,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
             lock (_ownerGate)
             {
-                return _ownerPopular?.Items ?? Array.Empty<(Guid Id, int Count)>();
+                return _ownerPopular?.Items.For(caller) ?? Array.Empty<(Guid Id, int Count)>();
             }
         }
 
@@ -338,7 +343,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
             }
 
-            var ranked = Rank(plays, now).Take(MaxShared * 4).ToList();
+            var ranked = new FriendPrivacyRanking(Rank(plays, now).Take(MaxShared * 4).ToList(), plays, MaxShared * 4);
             lock (_ownerGate)
             {
                 _ownerPopular = (OwnerClock(), ranked);
@@ -347,7 +352,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
         private async Task<IReadOnlyList<PeerPopular>> FriendListAsync(RemoteServer server, User user, CancellationToken cancellationToken)
         {
-            var key = server.Id + "|" + user.Id.ToString("N");
+            var key = BorrowedViewer.Link(server) + "|" + user.Id.ToString("N");
             if (_viewerCache.TryGetValue(key, out var cached) && DateTime.UtcNow - cached.At < ViewerCacheLifetime)
             {
                 return cached.Items;
@@ -356,13 +361,13 @@ namespace Jellyfin.Plugin.Federation.Services
             // A failed ask (per friend and viewer) is not repeated on every Home load.
             if (_failedAt.TryGetValue(key, out var failedAt) && DateTime.UtcNow - failedAt < FailureRetry)
             {
-                return cached.Items ?? Array.Empty<PeerPopular>();
+                return Array.Empty<PeerPopular>();
             }
 
             var client = _clients.GetClient(server);
             if (client == null)
             {
-                return cached.Items ?? Array.Empty<PeerPopular>();
+                return Array.Empty<PeerPopular>();
             }
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -372,9 +377,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 var body = await client.GetPopularAsync(user.Id.ToString("N"), user.Username, timeout.Token).ConfigureAwait(false);
                 if (body == null)
                 {
-                    // Unreachable or failed: keep showing what we had.
+                    // A failed lookup is not permission to serve an expired list.
                     _failedAt[key] = DateTime.UtcNow;
-                    return cached.Items ?? Array.Empty<PeerPopular>();
+                    return Array.Empty<PeerPopular>();
                 }
 
                 if (!body.Shared && body.Items == null)
@@ -384,7 +389,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 var items = (IReadOnlyList<PeerPopular>)(body.Items ?? new List<PeerPopular>()).Where(p => p != null).Take(MaxShared).ToList();
-                _viewerCache[key] = (DateTime.UtcNow, items);
+                if (!body.Shared || !server.Enabled || Plugin.Instance?.Configuration.RemoteServers.Contains(server) != true
+                    || key != BorrowedViewer.Link(server) + "|" + user.Id.ToString("N")) return Array.Empty<PeerPopular>();
+                if (!body.Recheck) _viewerCache[key] = (DateTime.UtcNow, items);
                 _failedAt.TryRemove(key, out _);
                 return items;
             }
@@ -392,7 +399,7 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 _logger.LogDebug("[Federation] {Server} took too long to list what is popular", server.Name);
                 _failedAt[key] = DateTime.UtcNow;
-                return cached.Items ?? Array.Empty<PeerPopular>();
+                return Array.Empty<PeerPopular>();
             }
         }
 

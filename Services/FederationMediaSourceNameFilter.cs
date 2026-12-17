@@ -169,7 +169,7 @@ namespace Jellyfin.Plugin.Federation.Services
             var server = available.FirstOrDefault(c => ReferenceEquals(c.Source, primary)).Server;
             if (server != null)
             {
-                own.Name = CopyLabel(own.MediaStreams, own.Bitrate, server.Name);
+                own.Name = EditionIdentity.Describe(CopyLabel(own.MediaStreams, own.Bitrate, server.Name), primary?.TimelineName);
             }
             else if (addAlternates)
             {
@@ -323,7 +323,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
             if (ownCount == 1)
             {
-                own.Name = CopyLabel(own.MediaStreams, own.Bitrate, OwnCopyName);
+                own.Name = EditionIdentity.Describe(CopyLabel(own.MediaStreams, own.Bitrate, OwnCopyName), EditionIdentity.LocalTitle(item));
             }
 
             list.InsertRange(0, leading
@@ -364,7 +364,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         internal static string AlternateName(FederatedSource source, string serverName, bool offline, bool needsDetail)
         {
-            var name = CopyLabel(source.MediaStreams, source.Bitrate, serverName);
+            var name = EditionIdentity.Describe(CopyLabel(source.MediaStreams, source.Bitrate, serverName), source.TimelineName);
             return offline ? name + " · offline" : name;
         }
 

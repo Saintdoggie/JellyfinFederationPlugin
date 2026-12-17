@@ -562,6 +562,7 @@ public class FederationRemoteUserAccessPushTests : IDisposable
             FriendUserAccessRules = new List<RemoteUserAccessRule> { existing }
         };
 
+        _plugin.Configuration.RemoteServers.Add(bob);
         var unchanged = _service.ReceiveRemoteUserAccessRules(bob, new RemoteUserAccessRulesPayload
         {
             FromFederationId = "bob-fed-id",
@@ -582,6 +583,7 @@ public class FederationRemoteUserAccessPushTests : IDisposable
     public void ReceiveRemoteUserAccessRules_RapidChanges_PreserveLatestState()
     {
         var bob = new RemoteServer { Id = "throttle", FederationId = "bob-fed-id" };
+        _plugin.Configuration.RemoteServers.Add(bob);
         RemoteUserAccessRulesPayload Payload(string user) => new()
         {
             FromFederationId = "bob-fed-id",
@@ -700,15 +702,13 @@ public class FederationStreamHandlerAccessControlTests : IDisposable
         // this class exercises - a fake token-issuing client stands in for that,
         // separate from HttpClientOverride (which fakes the actual byte-relay
         // fetch to the token-gated DirectStream URL).
-        var tokenClient = new RemoteServerClient(
-            new RemoteServer { Id = "serverA", Url = "http://friend.example:8096", ApiKey = "federation-token" },
-            NullLogger.Instance,
-            new HttpClient(new DelegatingFakeHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent("{\"token\":\"fake-playback-token\"}", System.Text.Encoding.UTF8, "application/json")
-            })) { BaseAddress = new Uri("http://friend.example:8096") });
         var clientFactory = new Moq.Mock<IRemoteServerClientFactory>();
-        clientFactory.Setup(f => f.GetClient(Moq.It.IsAny<RemoteServer>())).Returns(tokenClient);
+        clientFactory.Setup(f => f.GetClient(Moq.It.IsAny<RemoteServer>())).Returns((RemoteServer server) =>
+            new RemoteServerClient(server, NullLogger.Instance,
+                new HttpClient(new DelegatingFakeHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"token\":\"fake-playback-token\"}", System.Text.Encoding.UTF8, "application/json")
+                })) { BaseAddress = new Uri(server.Url) }));
 
         _handler = new FederationStreamHandler(NullLogger<FederationStreamHandler>.Instance, federationManager, accessControl, clientFactory.Object, new ExternalCatalogRegistry(Array.Empty<IExternalCatalogProvider>()), bandwidthMonitor);
     }
@@ -793,7 +793,8 @@ public class FederationStreamHandlerAccessControlTests : IDisposable
 
         await _handler.HandleProxyAsync("serverA", remoteItemId.ToString("N"), request, response, CancellationToken.None);
 
-        Assert.NotEqual(StatusCodes.Status403Forbidden, response.StatusCode);
+        Assert.Equal(StatusCodes.Status200OK, response.StatusCode);
+        Assert.Equal(2, response.Body.Length);
     }
 
     private sealed class DelegatingFakeHandler : HttpMessageHandler

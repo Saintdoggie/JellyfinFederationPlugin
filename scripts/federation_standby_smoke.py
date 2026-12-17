@@ -34,7 +34,7 @@ def hls_version():
     return json.loads((qa.REPO / 'node_modules/hls.js/package.json').read_text())['version']
 
 
-def smoke():
+def smoke(*, recovery=None, mode='Direct'):
     work = Path(tempfile.mkdtemp(prefix='federation-standby-qa-')); os.chmod(work, 0o700)
     suffix = secrets.token_hex(5)
     network = 'fed-standby-' + suffix
@@ -45,6 +45,8 @@ def smoke():
         media = work / 'media'; media.mkdir()
         # The id in the name is what the receiver merges the two friends' copies on.
         movie = media / 'QA Standby (2026) [imdbid-tt9912345].mkv'
+        if recovery is not None:
+            movie = movie.with_suffix('.mp4')
         qa.FFMPEG_PREFIX = ['podman', 'run', '--rm', '--security-opt', 'label=disable', '-v', f'{work}:{work}',
             '--entrypoint', '/usr/lib/jellyfin-ffmpeg/ffmpeg', qa.JELLYFIN_IMAGE]
         qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=24', '-f', 'lavfi', '-i',
@@ -103,7 +105,7 @@ def smoke():
             friend = next(f for f in friends if f['host'] in (remote.get('Url') or '') or f['name'] in (remote.get('Url') or ''))
             friend['id'] = remote['Id']
             remote['WanCapMode'] = 'Off'
-            remote['StreamingMode'] = 'Direct'
+            remote['StreamingMode'] = mode
             sources.append({'ServerId': remote['Id'], 'RemoteLibraryId': friend['library']})
         settings['LibraryMappings'] = [{'LocalLibraryName':'QA Federated','MediaType':'Movie','Enabled':True,'AutoProvision':True,
             'RemoteLibrarySources': sources}]
@@ -118,6 +120,10 @@ def smoke():
         found = qa.wait_for(merged, 'The two friends\' copies did not merge into one title with two copies')
         qa.check(len(found) == 1, f'Expected one merged title, got {len(found)}')
         item_id = found[0]['Id']
+
+        if recovery is not None:
+            stage = 'original-file recovery'
+            return recovery(receiver, friends, item_id, movie)
 
         profile = {
             'MaxStreamingBitrate': 120000000,

@@ -34,7 +34,8 @@ namespace Jellyfin.Plugin.Federation.Services
         /// would start a new session beyond <paramref name="limit"/> (0 = none).
         /// Returns false when refused or when the session was already stopped.
         /// </summary>
-        public bool TryTouch(string friendFederationId, string playSessionId, string? deviceId, int limit, Guid itemId = default)
+        public bool TryTouch(string friendFederationId, string playSessionId, string? deviceId, int limit, Guid itemId = default,
+            string? viewer = null, string? mediaSourceId = null)
         {
             lock (_gate)
             {
@@ -63,7 +64,11 @@ namespace Jellyfin.Plugin.Federation.Services
                     return false;
                 }
 
-                _sessions[key] = new Entry { DeviceId = deviceId, LastSeenUtc = now, StartedUtc = now, ItemId = itemId };
+                _sessions[key] = new Entry
+                {
+                    DeviceId = deviceId, LastSeenUtc = now, StartedUtc = now, ItemId = itemId,
+                    Pairing = FriendPrivacyPolicy.Pairing(friendFederationId), Viewer = viewer, MediaSourceId = mediaSourceId
+                };
                 return true;
             }
         }
@@ -74,17 +79,26 @@ namespace Jellyfin.Plugin.Federation.Services
         /// when this friend never started it.
         /// </summary>
         public bool TryGetForLog(string friendFederationId, string playSessionId, out Guid itemId, out DateTime startedUtc)
+            => TryGetForLog(friendFederationId, playSessionId, out itemId, out startedUtc, out _, out _);
+
+        internal bool TryGetForLog(string friendFederationId, string playSessionId, out Guid itemId, out DateTime startedUtc,
+            out string? viewer, out string? mediaSourceId)
         {
             lock (_gate)
             {
+                Prune();
                 itemId = Guid.Empty;
                 startedUtc = default;
-                if (!_sessions.TryGetValue((friendFederationId, playSessionId.ToLowerInvariant()), out var entry) || entry.ItemId == Guid.Empty)
+                viewer = mediaSourceId = null;
+                if (!_sessions.TryGetValue((friendFederationId, playSessionId.ToLowerInvariant()), out var entry) || entry.ItemId == Guid.Empty
+                    || entry.Pairing != FriendPrivacyPolicy.Pairing(friendFederationId))
                 {
                     return false;
                 }
 
                 itemId = entry.ItemId;
+                viewer = entry.Viewer;
+                mediaSourceId = entry.MediaSourceId;
                 startedUtc = entry.StartedUtc;
                 return true;
             }
@@ -159,6 +173,12 @@ namespace Jellyfin.Plugin.Federation.Services
             public DateTime StartedUtc { get; set; }
 
             public Guid ItemId { get; set; }
+
+            public string? Pairing { get; init; }
+
+            public string? Viewer { get; init; }
+
+            public string? MediaSourceId { get; init; }
 
             public bool Ended { get; set; }
         }

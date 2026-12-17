@@ -28,7 +28,6 @@ namespace Jellyfin.Plugin.Federation.Providers
         IRemoteMetadataProvider<Audio, SongInfo>,
         IHasOrder
     {
-        private static readonly HttpClient SharedHttpClient = new HttpClient(Services.FederationHttp.Handler());
 
         private readonly ILogger<FederationMetadataProvider> _logger;
         private readonly Services.FederationLibraryManager _federationManager;
@@ -82,7 +81,7 @@ namespace Jellyfin.Plugin.Federation.Providers
             => GetMetadataCommon<Audio>(info.ProviderIds, cancellationToken);
 
         public Task<HttpResponseMessage> GetImageResponse(string url, CancellationToken cancellationToken)
-            => SharedHttpClient.GetAsync(url, cancellationToken);
+            => _images.GetImageResponse(url, cancellationToken);
 
         private async Task<MetadataResult<T>> GetMetadataCommon<T>(Dictionary<string, string>? providerIds, CancellationToken cancellationToken) where T : BaseItem, new()
         {
@@ -130,6 +129,7 @@ namespace Jellyfin.Plugin.Federation.Providers
                 {
                     ep.SeriesName = entry.Metadata.SeriesName;
                     ep.IndexNumber = entry.Metadata.IndexNumber;
+                    ep.IndexNumberEnd = entry.Metadata.IndexNumberEnd;
                     ep.ParentIndexNumber = entry.Metadata.ParentIndexNumber;
                 }
 

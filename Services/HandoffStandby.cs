@@ -50,9 +50,18 @@ namespace Jellyfin.Plugin.Federation.Services
                 && config.UseFriendsTranscoders
                 && (config.SmartSourceSelection || !TranscodePolicy.MayConvertForOwnViewers(config));
 
+        // A named version never falls through to an automatic standby. Linked
+        // originals need an exact revision and are not interchangeable grants.
+        internal static bool MaySwitch(Guid item, string? selector, FederatedSource from, FederatedSource to)
+            => (string.IsNullOrEmpty(selector) || (Guid.TryParse(selector, out var id) && id == item))
+                && from.LinkedRevision == null && to.LinkedRevision == null
+                && from.RecoveryIdentity?.Matches(to.RecoveryIdentity) == true && SameCut(from, to);
+
         /// <summary>True when both runtimes are known and within a second of each other.</summary>
         internal static bool SameCut(FederatedSource a, FederatedSource b)
-            => a.RunTimeTicks is > 0 and var x
+            => !string.IsNullOrWhiteSpace(a.TimelineName)
+                && string.Equals(a.TimelineName.Trim(), b.TimelineName?.Trim(), StringComparison.OrdinalIgnoreCase)
+                && a.RunTimeTicks is > 0 and var x
                 && b.RunTimeTicks is > 0 and var y
                 && Math.Abs(x - y) <= MaxRuntimeDifferenceTicks;
 
@@ -61,7 +70,8 @@ namespace Jellyfin.Plugin.Federation.Services
         /// track selected by number.
         /// </summary>
         internal static bool AllowsAnotherCopy(IEnumerable<KeyValuePair<string, StringValues>> query)
-            => RemoteMediaPath.QueryLong(query, "SubtitleStreamIndex") is not >= 0;
+            => RemoteMediaPath.QueryLong(query, "SubtitleStreamIndex") is not >= 0
+                && RemoteMediaPath.QueryValue(query, "federationPrepared") == null;
 
         /// <summary>
         /// Whether another server's segments can continue this request's timeline:
@@ -100,16 +110,23 @@ namespace Jellyfin.Plugin.Federation.Services
                 return (false, null);
             }
 
+            bool SameRole(MediaStream other)
+                => string.Equals(other.Title?.Trim() ?? "", playing.Title?.Trim() ?? "", StringComparison.OrdinalIgnoreCase)
+                    && other.IsHearingImpaired == playing.IsHearingImpaired && other.IsForced == playing.IsForced;
             MediaStream? match;
             if (string.IsNullOrWhiteSpace(playing.Language))
             {
-                // Unlabelled sound: only the one-track case is certain.
-                match = fromAudio.Count == 1 && toAudio.Count == 1 ? toAudio[0] : null;
+                // Preserve the legacy unlabelled single-track case only when
+                // both copies are unlabelled and describe the same role.
+                match = fromAudio.Count == 1 && toAudio.Count == 1 && string.IsNullOrWhiteSpace(toAudio[0].Language)
+                    && SameRole(toAudio[0]) ? toAudio[0] : null;
             }
             else
             {
-                var same = toAudio.Where(a => !string.IsNullOrWhiteSpace(a.Language) && DevicePlayFit.SameLanguage(a.Language!, playing.Language!)).ToList();
-                match = same.FirstOrDefault(a => a.Channels == playing.Channels) ?? same.FirstOrDefault();
+                var same = toAudio.Where(a => !string.IsNullOrWhiteSpace(a.Language) && DevicePlayFit.SameLanguage(a.Language!, playing.Language!)
+                    && SameRole(a)).ToList();
+                var exact = same.Where(a => a.Channels == playing.Channels).ToList();
+                match = exact.Count == 1 ? exact[0] : same.Count == 1 ? same[0] : null;
             }
 
             if (match == null)
@@ -121,8 +138,7 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 // The friend picks its own default track; that must be the match.
                 var friendDefault = toAudio.FirstOrDefault(a => a.IsDefault) ?? toAudio[0];
-                return (ReferenceEquals(friendDefault, match)
-                    || (!string.IsNullOrWhiteSpace(friendDefault.Language) && !string.IsNullOrWhiteSpace(playing.Language) && DevicePlayFit.SameLanguage(friendDefault.Language!, playing.Language!)), null);
+                return (ReferenceEquals(friendDefault, match), null);
             }
 
             return (true, match.Index);

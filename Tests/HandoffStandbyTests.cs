@@ -8,6 +8,7 @@ using Xunit;
 
 namespace Jellyfin.Plugin.Federation.Tests;
 
+[Collection("PluginInstance")]
 public class HandoffStandbyTests
 {
     private const string Master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8192000,AVERAGE-BANDWIDTH=8192000,VIDEO-RANGE=SDR,CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1920x1080\n/Plugins/Federation/HandoffPlaylist?u=https%3A%2F%2Fa.example%2Fmain.m3u8\n";
@@ -18,7 +19,7 @@ public class HandoffStandbyTests
         => new() { Type = MediaStreamType.Audio, Index = index, Language = language, Channels = channels, IsDefault = isDefault };
 
     private static FederatedSource Copy(string server, long seconds, params MediaStream[] streams)
-        => new() { ServerId = server, RemoteItemId = Guid.NewGuid(), RunTimeTicks = seconds * TimeSpan.TicksPerSecond, MediaStreams = streams };
+        => new() { TimelineName = "Movie", ServerId = server, RemoteItemId = Guid.NewGuid(), RunTimeTicks = seconds * TimeSpan.TicksPerSecond, MediaStreams = streams };
 
     [Fact]
     public void Wanted_OnlyWithAutomaticChoice_OrWhenThisServerMayNotConvert()
@@ -35,7 +36,7 @@ public class HandoffStandbyTests
     {
         var a = Copy("a", 5400);
         Assert.True(HandoffStandby.SameCut(a, Copy("b", 5400)));
-        Assert.True(HandoffStandby.SameCut(a, new FederatedSource { RunTimeTicks = a.RunTimeTicks + TimeSpan.TicksPerSecond }));
+        Assert.True(HandoffStandby.SameCut(a, new FederatedSource { TimelineName = "Movie", RunTimeTicks = a.RunTimeTicks + TimeSpan.TicksPerSecond }));
         Assert.False(HandoffStandby.SameCut(a, Copy("b", 5402)));
         Assert.False(HandoffStandby.SameCut(a, new FederatedSource()));
         Assert.False(HandoffStandby.SameCut(new FederatedSource(), new FederatedSource()));
@@ -181,13 +182,16 @@ public class HandoffStandbyTests
     [Fact]
     public void GrantFor_FindsACopyUnderItsOwnIdOrTheItemId_NeverAnotherServers()
     {
-        // Fresh ids only: the grant table is shared with tests running alongside.
+        using var plugin = new RealPluginInstance();
+        var a = new RemoteServer { Id = "a", Url = "https://a.example" };
+        var b = new RemoteServer { Id = "b", Url = "https://b.example" };
+        plugin.Configuration.RemoteServers.AddRange([a, b]);
         var user = Guid.NewGuid();
         var item = Guid.NewGuid();
         var first = Copy("a", 100);
         var second = Copy("b", 100);
-        PeerPlaybackGrants.Record(user, item, item.ToString("N"), "a", first.RemoteItemId, "token-a");
-        PeerPlaybackGrants.Record(user, item, FederationMediaSourceProvider.BuildSourceId(second), "b", second.RemoteItemId, "token-b");
+        PeerPlaybackGrants.Record(user, item, item.ToString("N"), PeerPlaybackGrants.Issuer.Capture(a), first.RemoteItemId, "token-a");
+        PeerPlaybackGrants.Record(user, item, FederationMediaSourceProvider.BuildSourceId(second), PeerPlaybackGrants.Issuer.Capture(b), second.RemoteItemId, "token-b");
 
         Assert.Equal("token-a", FederationRemoteTranscodeFilter.GrantFor(user, item, first).Grant?.Token);
         Assert.Equal("token-b", FederationRemoteTranscodeFilter.GrantFor(user, item, second).Grant?.Token);

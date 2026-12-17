@@ -129,6 +129,11 @@ namespace Jellyfin.Plugin.Federation.Services
             out string? reason)
         {
             reason = null;
+            if (server.Kind == ServerKind.Jellyfin && !FriendPrivacyPolicy.Active(server))
+            {
+                reason = "inactive friendship";
+                return false;
+            }
             var rule = FindRule(server, localUserId);
             if (rule == null)
             {

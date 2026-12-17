@@ -843,7 +843,7 @@ function catalogHarness(options) {
 }
 
 function pagingHarness(kind, { fallback = false } = {}) {
-  const names = ['loadCatalog', 'armCatalogSentinel', 'observePagingSentinel', 'retryCatalog', 'retryBrowse',
+  const names = ['catalogUrl', 'loadCatalog', 'armCatalogSentinel', 'observePagingSentinel', 'retryCatalog', 'retryBrowse',
     'loadBrowseItems', 'armBrowseSentinel', 'resetBrowseSeriesState', 'browseSelectionItems',
     'browseServerOffline', 'onBrowseServerChange', 'onBrowseLibraryChange', 'openBrowseSeries', 'closeBrowseSeries',
     'switchTab', 'setDownloadView', 'stopPagePolling', 'pageIsVisible', 'readJson'];
@@ -915,6 +915,148 @@ function pagingHarness(kind, { fallback = false } = {}) {
 }
 
 const catalogBatch = (offset, count) => Array.from({ length: count }, (_, i) => ({ id: 'id' + (offset + i), name: 'Item ' + (offset + i) }));
+
+function bulkCatalogHarness(fetch) {
+  const dom = new JSDOM(configPage);
+  const doc = dom.window.document;
+  const q = selector => doc.querySelector(selector);
+  const source = configPage.slice(configPage.indexOf('                    var catalogItems = []'),
+    configPage.indexOf('                    function populateCatalogFriendPick('));
+  const api = new Function('document', 'window', 'q', 'fedFetch', `
+    const qa = selector => document.querySelectorAll(selector);
+    const activeTab = 'catalog', pageIsVisible = () => false;
+    const cssEscape = s => s, apiBase = '';
+    ${extractConfigFunction('escapeHtml')}
+    ${extractConfigFunction('readJson')}
+    ${source}
+    return { load: loadCatalog, ids: catalogSelectedIds, clear: clearCatalogSelection,
+      click: (id, card) => toggleCatalogSelect(id, card),
+      scope(value) { catalogScope = value; catalogSelected = catalogSelections[value]; return loadCatalog(true); },
+      filter(value) { catalogQuery = value; q('#fedCatalogSearch').value = value; return loadCatalog(true); },
+      rerender: renderCatalogGrid,
+      all: () => selectCatalogMatches(), loaded: () => selectLoadedCatalog(),
+      review: () => renderCatalogReview(), remove: removeCatalogSelection };
+  `)(doc, dom.window, q, fetch);
+  return { api, q, dom };
+}
+
+const catalogResponse = (items, totalRecordCount = items.length) => ({ ok: true,
+  text: async () => JSON.stringify({ items, totalRecordCount }) });
+
+test('Bulk catalog adds loaded titles or every filtered movie, preserving exceptions and scoped picks', async () => {
+  const movies = catalogBatch(0, 427);
+  const requests = [];
+  const { api, q, dom } = bulkCatalogHarness(async url => {
+    requests.push(url);
+    const params = new URL(url, 'http://localhost').searchParams;
+    const offset = Number(params.get('startIndex'));
+    const rows = !params.has('incoming') ? [{id:'local',name:'Local'}]
+      : params.has('query') ? movies.slice(1) : movies;
+    return catalogResponse(params.has('selectionOnly') ? rows : rows.slice(offset, offset+60), rows.length);
+  });
+  await api.load(true);
+  assert.match(q('[data-fed-action="catalog-select-all"]').textContent, /427/);
+  api.loaded();
+  assert.equal(api.ids().length, 60);
+  await api.load(false);
+  api.loaded();
+  assert.equal(api.ids().length, 120);
+  await api.filter('A & B');
+  await api.all();
+  assert.equal(requests.length, 4);
+  assert.match(requests.at(-1), /selectionOnly=true/);
+  assert.match(requests.at(-1), /incoming=true/);
+  assert.match(requests.at(-1), /type=Movie/);
+  assert.match(requests.at(-1), /query=A%20%26%20B/);
+  assert.equal(api.ids().length, 427, 'union with previously selected movie outside this filter');
+  assert.equal(q('#fedCatalogGrid').children.length, 60, 'no off-screen posters rendered');
+  assert.equal(q('#fedCatalogSelectedCount').textContent, '427 selected');
+  api.click('id1', q('#fedCatalogGrid [data-id="id1"]'));
+  api.remove('id311');
+  assert.equal(api.ids().length, 425);
+  await api.filter('');
+  assert.equal(q('#fedCatalogGrid [data-id="id1"]').getAttribute('aria-pressed'), 'false');
+  assert.equal(q('#fedCatalogGrid [data-id="id2"]').getAttribute('aria-pressed'), 'true');
+  await api.scope('outgoing');
+  assert.deepEqual(api.ids(), []);
+  api.loaded();
+  assert.deepEqual(api.ids(), ['local']);
+  await api.scope('incoming');
+  assert.equal(api.ids().length, 425);
+  api.clear();
+  assert.equal(api.ids().length, 0);
+  dom.window.close();
+});
+
+test('Bulk catalog rejects incomplete or stale result sets and never replaces a previous selection', async () => {
+  let finish;
+  const { api, q, dom } = bulkCatalogHarness(url => url.includes('selectionOnly=true')
+    ? new Promise(resolve => { finish = resolve; }) : Promise.resolve(catalogResponse(catalogBatch(0, 2), 4)));
+  await api.load(true);
+  api.loaded();
+  const short = api.all();
+  finish(catalogResponse(catalogBatch(1, 2), 4));
+  await short;
+  assert.deepEqual(api.ids(), ['id0', 'id1']);
+  assert.match(q('#fedCatalogStatus').textContent, /try again|reload|changed/i);
+  const stale = api.all();
+  await api.filter('new');
+  finish(catalogResponse(catalogBatch(0, 4)));
+  await stale;
+  assert.deepEqual(api.ids(), ['id0', 'id1']);
+  assert.equal(q('[data-fed-action="catalog-clear-selection"]').disabled, false);
+  dom.window.close();
+});
+
+test('Bulk catalog refuses stale cards when the last page shrinks to the number already loaded', async () => {
+  const original = catalogBatch(0, 61);
+  const remaining = original.slice(1);
+  const { api, q, dom } = bulkCatalogHarness(async url => {
+    const params = new URL(url, 'http://localhost').searchParams;
+    if (params.has('selectionOnly')) return catalogResponse(remaining);
+    return Number(params.get('startIndex')) === 0
+      ? catalogResponse(original.slice(0, 60), original.length) : catalogResponse([], remaining.length);
+  });
+  await api.load(true);
+  api.click('id4', q('#fedCatalogGrid [data-id="id4"]'));
+  await api.load(false);
+  await api.all();
+  assert.deepEqual(api.ids(), ['id4'], 'neither the stale set nor a partial replacement may be added');
+  assert.match(q('#fedCatalogStatus').textContent, /changed|refresh/i);
+  dom.window.close();
+});
+
+test('Bulk catalog checks membership even when every result fits on one page', async () => {
+  let changed = true;
+  const { api, q, dom } = bulkCatalogHarness(async url => catalogResponse(
+    url.includes('selectionOnly=true') && changed ? catalogBatch(1, 3) : catalogBatch(0, 3)));
+  await api.load(true);
+  await api.all();
+  assert.deepEqual(api.ids(), []);
+  assert.match(q('#fedCatalogStatus').textContent, /changed|refresh/i);
+  changed = false;
+  await api.load(true);
+  await api.all();
+  assert.deepEqual(api.ids(), ['id0', 'id1', 'id2']);
+  dom.window.close();
+});
+
+test('Bulk catalog hides large selections in bounded batches and keeps only unconfirmed IDs', async () => {
+  const ids = catalogBatch(0, 427).map(row => row.id);
+  for (const incoming of [true, false]) {
+    const complete = [], chunks = [];
+    const send = new Function('fedFetch', `const readJson = r => r; ${extractConfigFunction('sendCatalogHide')}; return sendCatalogHide;`)(async (url, options) => {
+      assert.equal(url, incoming ? '/Plugins/Federation/HiddenItems/HideBatch' : '/Plugins/Federation/Sharing/DisableBatch');
+      const chunk = JSON.parse(options.body).ItemIds;
+      chunks.push(chunk.length);
+      if (chunks.length === 2) throw new Error('interrupted');
+      return { hiddenItemIds: chunk.filter(id => id !== 'id2') };
+    });
+    await send(ids, incoming, id => complete.push(id));
+    assert.deepEqual(chunks, [200, 200, 27]);
+    assert.deepEqual(complete, ids.filter((id,i) => (i<200 || i>=400) && id !== 'id2'));
+  }
+});
 
 test('Hide titles keeps its action bar before the infinite grid and exposes an incoming scope', () => {
   const dom = new JSDOM(configPage);
@@ -1377,7 +1519,7 @@ test('new-friend prompt saves what to share and what to receive', async () => {
   const checked = (attrs, on) => ({ checked: on, getAttribute: (k) => attrs[k] });
   const boxes = {
     '.fedOnbRecv': [checked({ 'data-idx': '0' }, true), checked({ 'data-idx': '1' }, false)],
-    '.fedOnbShare': [checked({ 'data-lib': 'movies' }, true), checked({ 'data-lib': 'music' }, false)]
+    '.fedOnbShare': [checked({ 'data-lib': 'movies', 'data-privacy-revision': 'opened' }, true), checked({ 'data-lib': 'music' }, false)]
   };
   const root = { innerHTML: '<x/>', querySelectorAll: (sel) => boxes[sel] || [] };
   const calls = [];
@@ -1409,7 +1551,7 @@ test('new-friend prompt saves what to share and what to receive', async () => {
 
   assert.equal(calls.length, 1);
   assert.match(calls[0].url, /Friends\/srv\/Sharing$/);
-  assert.deepEqual(calls[0].body, { ShareAll: false, FolderIds: ['movies'], ExcludedItemIds: ['x'] });
+  assert.deepEqual(calls[0].body, { SharingRevision: 'opened', ShareAll: false, FolderIds: ['movies'], ExcludedItemIds: ['x'] });
   assert.equal(pickerLibs[0].selected, true);
   assert.equal(pickerLibs[1].selected, false);
   assert.equal(state.saved, 1);
@@ -2692,7 +2834,7 @@ test("popular rows stay absent and quiet when there is nothing to show", async (
 test("admin page has the popular switches saved with the favorites settings", () => {
   assert.ok(configPage.includes('id="fedChkShowFriendsPopular"'));
   assert.ok(configPage.includes('id="fedChkSharePopularWithFriends"'));
-  assert.match(configPage, /SharePopularWithFriends: q\('#fedChkSharePopularWithFriends'\)\.checked/);
+  assert.match(configPage, /body: JSON\.stringify\(privacyChanges\('favorites'\)\)/);
 });
 
 test('Integrations tab is routable, discovery-only, and escapes catalog metadata', () => {
@@ -3116,6 +3258,10 @@ test('Link section shows each state, escapes names and keeps a typed code across
   api.render({ f1: { ...pending, theyAcceptedMyEntry: true } });
   assert.equal(block.querySelector('.fed-link-input'), null, 'no input once the other server accepted our entry');
   assert.match(block.textContent, /✓/);
+
+  api.render({ f1: { ...pending, theyAcceptedMyEntry: true, iAcceptedTheirEntry: true } });
+  assert.equal(block.querySelector('[data-fed-action="link-retry"]').textContent, 'Retry confirmation');
+  assert.equal(block.querySelector('[data-fed-action="link-remove"]'), null);
 
   api.render({ f1: { friendId: 'f1', linked: true, friendsThrough: ['C', 'D'] } });
   assert.ok(block.querySelector('[data-fed-action="link-remove"]'));

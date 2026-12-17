@@ -83,9 +83,13 @@ namespace Jellyfin.Plugin.Federation.Services
                         continue;
                     }
 
-                    var entry = cache.GetEntryByKey(FederationItemCache.BuildProviderKey(mapping.LocalLibraryName, providerName, value),
-                        raw => CanOfferRaw(cache, config, item.Id, raw));
-                    if (entry != null && string.Equals(entry.ItemType, kind, StringComparison.OrdinalIgnoreCase) && !Hidden(config, entry.Key))
+                    var key = FederationItemCache.BuildProviderKey(mapping.LocalLibraryName, providerName, value);
+                    var entry = kind == "Movie"
+                        ? cache.FindMovie(key, EditionIdentity.LocalTitle(item), item.RunTimeTicks, raw => CanOfferRaw(cache, config, item.Id, raw))
+                        : cache.GetEntryByKey(key);
+                    if (entry != null && string.Equals(entry.ItemType, kind, StringComparison.OrdinalIgnoreCase) && !Hidden(config, entry.Key)
+                        && (entry.SplitFromKey == null || !Hidden(config, entry.SplitFromKey))
+                        && !entry.GetSourcesSnapshot().Any(s => EditionIdentity.Conflicts(s.ProviderIds, item.ProviderIds)))
                     {
                         return entry;
                     }
@@ -99,14 +103,15 @@ namespace Jellyfin.Plugin.Federation.Services
             => config.HiddenFederatedItemIds?.Contains(key, StringComparer.OrdinalIgnoreCase) == true;
 
         private static bool CanOfferRaw(FederationItemCache cache, PluginConfiguration config, Guid itemId, FederatedCacheEntry raw)
-            => !Hidden(config, raw.Key) && cache.LocalMovies.UniqueId(MovieIdentity.From(raw.Metadata)) == itemId;
+            => !Hidden(config, raw.Key) && (raw.SplitFromKey == null || !Hidden(config, raw.SplitFromKey))
+            && cache.LocalMovies.UniqueId(MovieIdentity.From(raw.Metadata)) == itemId;
 
         // Only an untagged movie qualifies. Generic episode names and conflicting
         // provider ids must not put the wrong file into a title's version list.
         private static FederatedCacheEntry? FindEntryByTitle(FederationItemCache cache, PluginConfiguration config, MediaBrowser.Controller.Entities.BaseItem item)
         {
             if (item is not MediaBrowser.Controller.Entities.Movies.Movie || item.RunTimeTicks is not > 0) return null;
-            var wanted = MovieIdentity.From(item.Name, item.ProductionYear, item.RunTimeTicks);
+            var wanted = MovieIdentity.From(EditionIdentity.LocalTitle(item), item.ProductionYear, item.RunTimeTicks);
             FederatedCacheEntry? result = null;
             foreach (var mapping in config.LibraryMappings ?? new List<LibraryMapping>())
             {

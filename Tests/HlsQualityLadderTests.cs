@@ -275,17 +275,13 @@ public class HlsQualityLadderTests
 
     private static async Task<string> FetchMasterAsync(bool settingOn, bool friendSupports)
     {
-        var previous = Plugin.Instance;
-        var config = Plugin.Instance?.Configuration;
-        var before = config?.AdaptiveQualityLadder;
+        using var plugin = new RealPluginInstance();
+        var owner = new RemoteServer { Id = "owner", Url = "https://owner.example" };
+        plugin.Configuration.RemoteServers.Add(owner);
+        plugin.Configuration.AdaptiveQualityLadder = settingOn;
         PeerTranscodeCapability.Reset();
         try
         {
-            if (config != null)
-            {
-                config.AdaptiveQualityLadder = settingOn;
-            }
-
             PeerTranscodeCapability.RecordQualityLadder("owner", friendSupports);
             var filter = new FederationRemoteTranscodeFilter(
                 null!, null!, null!, null!, null!, null!, new RemoteTranscodeHandoffs(),
@@ -300,33 +296,20 @@ public class HlsQualityLadderTests
             var handoff = new FederationRemoteTranscodeFilter.Handoff(
                 Base.Replace("main.m3u8", "master.m3u8", StringComparison.Ordinal),
                 "owner", "Owner", Guid.NewGuid(), "src", "https://owner.example",
-                RemoteMediaKind.HlsMaster, "https://owner.example", true);
+                RemoteMediaKind.HlsMaster, "https://owner.example", true) { Origin = PeerPlaybackGrants.Issuer.Capture(owner) };
             var (result, status) = await filter.FetchAsync(handoff, true, "/relay?u=", CancellationToken.None);
             Assert.Equal(StatusCodes.Status200OK, status);
             return System.Text.Encoding.UTF8.GetString(Assert.IsType<Microsoft.AspNetCore.Mvc.FileContentResult>(result).FileContents);
         }
         finally
         {
-            if (config != null && before.HasValue)
-            {
-                config.AdaptiveQualityLadder = before.Value;
-            }
-
             PeerTranscodeCapability.Reset();
-            Assert.Same(previous, Plugin.Instance);
         }
     }
 
     [Fact]
     public async Task HandedOffMasterGetsLevelsOnlyWhenTheSwitchIsOnAndTheFriendSupportsThem()
     {
-        if (Plugin.Instance?.Configuration == null)
-        {
-            // Without a plugin instance the switch reads as off: nothing is added.
-            Assert.Single(Variants(await FetchMasterAsync(true, true)));
-            return;
-        }
-
         Assert.Equal(4, Variants(await FetchMasterAsync(true, true)).Count);
         Assert.Single(Variants(await FetchMasterAsync(true, false)));
         Assert.Single(Variants(await FetchMasterAsync(false, true)));

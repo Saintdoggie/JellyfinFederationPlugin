@@ -2702,7 +2702,220 @@
     });
   }
 
+  // Movie requests — private to one signed-in viewer on one Jellyfin server.
+  var syncMovieRequests = (function () {
+    var session;
+    var prefix = 'fedMovieRequests';
+    function field(obj, name) {
+      return obj && (obj[name] !== undefined ? obj[name] : obj[name.charAt(0).toLowerCase() + name.slice(1)]);
+    }
+    function guid(id) { return typeof id === 'string' && /^[0-9a-f]{32}$/i.test(normalizeId(id)) ? normalizeId(id) : ''; }
+    function element(parent, tag, text, suffix) {
+      var node = document.createElement(tag);
+      if (suffix) { node.id = prefix + suffix; }
+      if (text) { node.textContent = text; }
+      parent.appendChild(node);
+      return node;
+    }
+    function button(parent, text, action, suffix) {
+      var node = element(parent, 'button', text, suffix);
+      node.type = 'button';
+      node.className = 'emby-button raised';
+      node.onclick = action;
+      return node;
+    }
+    function active(s) {
+      return session === s && currentUserId() === s.user && getToken() === s.token && window.ApiClient === s.client;
+    }
+    function request(s, path, body) {
+      if (!active(s)) { return Promise.reject(); }
+      var options = { cache: 'no-store' };
+      if (body) {
+        options.method = 'POST';
+        options.headers = { 'Content-Type': 'application/json' };
+        options.body = JSON.stringify(body);
+      }
+      return federationFetch('/Plugins/Federation/MovieRequests' + path, options).then(function (response) {
+        if (!response.ok) { throw response.status; }
+        return response.status === 204 ? null : response.json();
+      });
+    }
+    function close(s) {
+      if (s.dialog) { s.dialog.remove(); s.dialog = null; }
+    }
+    function link(s, parent, id) {
+      var a = element(parent, 'a', 'Open movie');
+      a.href = '#/details?id=' + guid(id);
+      a.onclick = function (event) { if (!active(s)) { event.preventDefault(); } close(s); };
+    }
+    function send(s, route, film, parent) {
+      var panel = s.dialog;
+      parent.textContent = 'Sending…';
+      request(s, '/Submit', { Route: route, Film: film }).then(function () {
+        if (active(s) && panel === s.dialog) { parent.textContent = 'Request sent.'; refresh(s); }
+      }).catch(function (code) {
+        if (!active(s) || panel !== s.dialog) { return; }
+        parent.textContent = code === 409 ? 'Check again. This movie may already be available or requested.' :
+          code === 429 ? 'Request limit reached. Try again later.' : 'Could not confirm delivery. Check My requests before trying again.';
+        refresh(s);
+      });
+    }
+    function offer(s, parent, label, route, film) {
+      var action = button(parent, label, function () {
+        if (action.disabled || !action.isConnected) { return; }
+        action.disabled = true;
+        send(s, route, film, parent);
+      });
+    }
+    function paint(s, rows) {
+      var unread = 0;
+      var list = s.dialog && s.dialog.querySelector('#' + prefix + 'List');
+      if (list) { list.textContent = rows.length ? '' : 'No open requests.'; }
+      rows.forEach(function (row) {
+        var id = guid(field(row, 'Id'));
+        var state = field(row, 'State');
+        var film = field(row, 'Film');
+        if (!id || !film) { return; }
+        var ready = state === 'Available' && guid(field(row, 'ItemId'));
+        if (ready && field(row, 'Unread')) { unread++; }
+        if (!list) { return; }
+        var title = field(film, 'Title') + ' (' + field(film, 'Year') + ')';
+        var line = element(list, 'div');
+        element(line, 'span', title + ' · ' + (ready ? 'Available' : state === 'Approved' ? 'Approved, waiting for a copy' :
+          state === 'Denied' ? 'Declined' : state === 'Pending' ? 'Pending review' : 'Not confirmed'));
+        if (ready) { link(s, line, ready); }
+        if (ready || state === 'Denied') {
+          var dismiss = button(line, 'Dismiss', function () {
+            dismiss.disabled = true;
+            request(s, '/' + id + '/Seen', {}).then(function () { if (active(s)) { refresh(s); } })
+              .catch(function () { dismiss.disabled = false; dismiss.textContent = 'Try again'; });
+          });
+          dismiss.setAttribute('aria-label', 'Dismiss ' + title);
+        } else if (guid(field(row, 'RetryRoute'))) {
+          offer(s, line, 'Retry request for ' + title, field(row, 'RetryRoute'), film);
+        }
+      });
+      var label = unread ? 'Requested movies available: ' + unread : 'Request a movie';
+      s.button.title = label;
+      s.button.setAttribute('aria-label', label);
+      s.count.textContent = unread ? String(unread) : '';
+      if (s.notice) { s.notice.remove(); s.notice = null; }
+      if (unread && unread !== s.unread && !s.dialog) {
+        var notice = s.notice = button(document.body, 'A requested movie is available. View requests', function () {
+          notice.remove(); open(s);
+        }, 'Notice');
+        window.setTimeout(function () { notice.remove(); }, 10000);
+      }
+      s.unread = unread;
+    }
+    function refresh(s) {
+      var version = ++s.version;
+      s.next = Date.now() + 90000;
+      request(s, '').then(function (rows) {
+        if (active(s) && s.version === version) { paint(s, Array.isArray(rows) ? rows : []); }
+      }).catch(function () {
+        if (!active(s) || s.version !== version) { return; }
+        paint(s, []);
+        if (s.dialog) { s.dialog.querySelector('#' + prefix + 'List').textContent = 'Could not check requests.'; }
+      });
+    }
+    function open(s) {
+      if (!active(s) || s.dialog) { return; }
+      var dialog = s.dialog = element(document.body, 'dialog', '', 'Dialog');
+      dialog.setAttribute('aria-labelledby', prefix + 'Heading');
+      dialog.onclose = function () { if (dialog === s.dialog) { close(s); } };
+      var head = element(dialog, 'div');
+      element(head, 'h2', 'Request a movie', 'Heading');
+      button(head, 'Close', function () { close(s); });
+      element(dialog, 'p', 'Check your library and shared movies first. Only a request you send goes to a server owner for review.');
+      var form = element(dialog, 'form');
+      function input(label, suffix, type) {
+        var box = element(element(form, 'label', label), 'input', '', suffix);
+        box.type = type; box.className = 'emby-input'; box.required = true; box.autocomplete = 'off';
+        return box;
+      }
+      var title = input('Movie title', 'Title', 'text'); title.maxLength = 120;
+      var year = input('Release year', 'Year', 'number'); year.min = 1888; year.max = new Date().getFullYear() + 5;
+      var search = button(form, 'Check availability', null, 'Search'); search.type = 'submit';
+      var result = element(dialog, 'div', '', 'Result'); result.setAttribute('role', 'status');
+      var sequence = 0;
+      form.oninput = function () { ++sequence; result.textContent = ''; search.disabled = false; };
+      form.onsubmit = function (event) {
+        event.preventDefault();
+        var turn = ++sequence;
+        var film = { Title: title.value.trim(), Year: Number(year.value) };
+        search.disabled = true;
+        result.textContent = 'Checking…';
+        request(s, '/Search', film).then(function (answer) {
+          if (!active(s) || s.dialog !== dialog || turn !== sequence) { return; }
+          search.disabled = false;
+          var item = guid(field(answer, 'ItemId'));
+          var routes = field(answer, 'Routes') || [];
+          if (item) { result.textContent = 'Already available. '; link(s, result, item); return; }
+          if (field(answer, 'Existing')) { result.textContent = 'Already requested.'; refresh(s); return; }
+          result.textContent = routes.length ? 'No exact match. Send the title and year to one owner:' : 'No exact match. No owners are taking requests right now.';
+          routes.forEach(function (route) {
+            if (guid(route)) { offer(s, result, 'Request from owner ' + guid(route).slice(0, 6), route, film); }
+          });
+        }).catch(function (code) {
+          if (turn !== sequence) { return; }
+          search.disabled = false;
+          result.textContent = code === 400 ? 'Check the year and use only a movie title, not a link.' : 'Could not check availability. Try again.';
+        });
+      };
+      element(dialog, 'h3', 'My requests');
+      element(dialog, 'div', 'Checking…', 'List').setAttribute('aria-live', 'polite');
+      if (dialog.showModal) { dialog.showModal(); } else { dialog.setAttribute('open', ''); }
+      title.focus();
+      refresh(s);
+    }
+    function mount(s, target) {
+      if (!document.getElementById(prefix + 'Style')) {
+        element(document.head, 'style', [
+          '#fedMovieRequestsDialog{box-sizing:border-box;width:min(32em,94vw);max-height:90vh;overflow:auto;border:0;border-radius:var(--fed-radius);padding:1em;background:var(--fed-surface-raised);color:var(--fed-text);font-family:var(--fed-font)}',
+          '#fedMovieRequestsDialog::backdrop{background:var(--fed-overlay-scrim)}',
+          '#fedMovieRequestsNotice{position:fixed;inset-inline-end:1em;bottom:1em;z-index:100000;max-width:calc(100vw - 3em);white-space:normal;background:var(--fed-surface-raised);color:var(--fed-text);border:1px solid var(--fed-accent-strong)}',
+          '#fedMovieRequestsDialog>div:first-child,#fedMovieRequestsList>div,#fedMovieRequestsDialog form{display:flex;flex-wrap:wrap;gap:.6em;align-items:center;justify-content:space-between;overflow-wrap:anywhere}',
+          '#fedMovieRequestsDialog h2{margin:0;font-size:1.25em}#fedMovieRequestsDialog label{flex:1 1 7em}#fedMovieRequestsDialog label:first-child{flex:3 1 14em}',
+          '#fedMovieRequestsDialog .emby-input{box-sizing:border-box;width:100%}#fedMovieRequestsDialog a{color:var(--fed-accent-strong)}',
+          '#fedMovieRequestsDialog button{margin:.4em .2em;white-space:normal}#fedMovieRequestsList>div{padding:.5em 0}#fedMovieRequestsDialog :focus-visible{outline:2px solid var(--fed-accent-strong)}',
+          '#fedMovieRequestsButton{position:relative}#fedMovieRequestsCount:not(:empty){position:absolute;inset-block-start:0;inset-inline-end:0;font-size:.7em;padding:.15em .4em;background:var(--fed-surface-raised);color:var(--fed-accent-strong);border-radius:var(--fed-radius)}'
+        ].join(''), 'Style');
+      }
+      s.button = button(target, '', function () { open(s); }, 'Button');
+      s.button.className = 'headerButton emby-button button-flat';
+      s.button.title = 'Request a movie'; s.button.setAttribute('aria-label', s.button.title);
+      element(s.button, 'span', 'movie').className = 'material-icons';
+      s.count = element(s.button, 'span', '', 'Count'); s.count.setAttribute('role', 'status');
+      s.next = 0;
+    }
+    return function () {
+      var user = currentUserId();
+      var token = getToken();
+      if (session && !active(session)) {
+        close(session); session.button.remove();
+        if (session.notice) { session.notice.remove(); }
+        if (session.search) { session.search.remove(); }
+        session = null;
+      }
+      if (!user || !token) { return; }
+      var page = document.querySelector('.searchPage:not(.hide)');
+      var target = document.querySelector('.headerRight') || page;
+      if (!target) { return; }
+      var s = session || (session = { user: user, token: token, client: window.ApiClient, version: 0 });
+      if (!s.button || !s.button.isConnected) { mount(s, target); }
+      if (page && (!s.search || !page.contains(s.search))) {
+        if (s.search) { s.search.remove(); }
+        s.search = button(page, 'Request a movie', function () { open(s); });
+        page.insertBefore(s.search, page.firstChild);
+      }
+      if (document.visibilityState !== 'hidden' && Date.now() >= s.next) { refresh(s); }
+    };
+  })();
+  // End movie requests.
+
   function scan() {
+    syncMovieRequests();
     if (!clientSettingsLoaded) {
       return;
     }
@@ -3756,6 +3969,260 @@
     });
   }
 
+  // Federation playback recovery: stock Jellyfin Web originals only.
+  // HLS owns retries; the prepared player owns its recovery. Never replace video.src:
+  // play() owns the stop, new session, progress, route and viewer notifications.
+  var recoveryPlay = null;
+  var recoveryAttemptSession = null;
+  var recoveryGeneration = 0;
+  function recoveryField(obj, key) {
+    return obj && (obj[key] !== undefined ? obj[key] : obj[key[0].toLowerCase() + key.slice(1)]);
+  }
+  function recoveryClear() {
+    recoveryGeneration++;
+    var play = recoveryPlay; recoveryPlay = null;
+    if (!play) return;
+    clearTimeout(play.timer); clearTimeout(play.expiry);
+    if (play.abort) play.abort.abort();
+    if (play.panel) play.panel.remove();
+  }
+  function recoveryState(play) {
+    var manager = play.manager;
+    var player = manager.getCurrentPlayer && manager.getCurrentPlayer();
+    if (player && typeof manager.getPlayerState === 'function') {
+      return recoveryField(manager.getPlayerState(player), 'PlayState');
+    }
+    return null;
+  }
+  function recoveryCurrent(play) {
+    if (play !== recoveryPlay || play.api !== window.ApiClient || play.user !== currentUserId() || !getToken()) return false;
+    try {
+      var manager = play.manager;
+      var player = manager.getCurrentPlayer && manager.getCurrentPlayer();
+      if (player && (player.id === 'federation-adaptive' || player.isLocalPlayer === false)) return false;
+      var state = recoveryState(play);
+      var session = recoveryField(state, 'PlaySessionId'), source = recoveryField(state, 'MediaSourceId');
+      if ((session && session !== play.session) || (source && normalizeId(source) !== play.id)) return false;
+      if (play.sdkItem && (player !== play.player || !session || !source
+          || (recoveryField(state, 'SecondarySubtitleStreamIndex') ?? -1) >= 0
+          || (play.asked && (recoveryField(state, 'AudioStreamIndex') !== play.audio
+            || (recoveryField(state, 'SubtitleStreamIndex') ?? -1) !== play.subtitle)))) return false;
+      var item = manager.currentItem && manager.currentItem(player);
+      return !item || normalizeId(item.Id) === play.id;
+    } catch (_) { return false; }
+  }
+  function recoveryTrack(source, type, index) {
+    return (recoveryField(source, 'MediaStreams') || []).find(function (s) {
+      return recoveryField(s, 'Type') === type && recoveryField(s, 'Index') === index;
+    });
+  }
+  function recoverySameTrack(from, to, type, oldIndex, newIndex) {
+    if (oldIndex === -1 && type === 'Subtitle') return newIndex === -1;
+    var a = recoveryTrack(from, type, oldIndex), b = recoveryTrack(to, type, newIndex);
+    return !!a && !!b && !!recoveryField(a, 'Language') && ['Language', 'Title', 'IsForced', 'IsHearingImpaired'].every(function (key) {
+      return String(recoveryField(a, key) || '').trim().toLowerCase() === String(recoveryField(b, key) || '').trim().toLowerCase();
+    });
+  }
+  function recoveryPlaybackInfo(api, original, args) {
+    if (typeof args[0] !== 'string') return original.apply(api, args);
+    var id = normalizeId(args[0]);
+    var data = args[1];
+    var pending = recoveryPlay;
+    // Web treats a non-item mediaSourceId supplied directly to play() as an
+    // alternate *item*. Supply it to PlaybackInfo instead, exactly once.
+    if (pending && pending.launch && id === pending.id
+        && (!recoveryField(data, 'MediaSourceId') || normalizeId(recoveryField(data, 'MediaSourceId')) === id)) {
+      var valid = recoveryCurrent(pending) && Number(recoveryField(data, 'StartTimeTicks')) === pending.ticks;
+      var result = pending.launch;
+      recoveryClear();
+      // Never turn a rejected replay into an automatic play on an arbitrary copy.
+      return valid ? Promise.resolve(result) : Promise.reject(new Error('Playback changed'));
+    }
+    recoveryClear();
+    var generation = recoveryGeneration;
+    var info = original.apply(api, args);
+    var manager = window.__federationRecoveryManager;
+    var user = currentUserId();
+    var selector = recoveryField(data, 'MediaSourceId');
+    if (window.NativeShell || !manager || !manager.play || !user || !federatedIds.has(id)
+        || !recoveryField(data, 'DeviceProfile') || (selector && normalizeId(selector) !== id)) return info;
+    Promise.resolve(info).then(function (answer) {
+      if (generation !== recoveryGeneration || user !== currentUserId()) return;
+      var source = (recoveryField(answer, 'MediaSources') || [])[0];
+      var session = recoveryField(answer, 'PlaySessionId');
+      if (!session || normalizeId(recoveryField(source, 'Id')) !== id) return;
+      recoveryPlay = { api: api, user: user, original: original, data: data, id: id, session: session,
+        source: source, manager: manager, ticks: 0, audio: recoveryField(source, 'DefaultAudioStreamIndex'),
+        subtitle: recoveryField(source, 'DefaultSubtitleStreamIndex') ?? -1 };
+    }).catch(function () {});
+    return info;
+  }
+  // Jellyfin Web 12 uses its SDK, not ApiClient.getPlaybackInfo. Bind only
+  // the active local Auto session, not another video or a preloaded version.
+  function recoveryFromPlayer(video) {
+    var manager = window.__federationRecoveryManager, api = window.ApiClient, user = currentUserId();
+    if (window.NativeShell || !api || !user || !manager || !manager.getPlaybackInfo || !manager.currentMediaSource) return;
+    var player = manager.getCurrentPlayer();
+    if (!player || !player.isLocalPlayer || player.id === 'federation-adaptive') return;
+    var item = manager.currentItem(player), source = manager.currentMediaSource(player);
+    var id = normalizeId(item && item.Id), state = recoveryField(manager.getPlayerState(player), 'PlayState');
+    var session = recoveryField(state, 'PlaySessionId');
+    if (!session || session === recoveryAttemptSession || !id || !federatedIds.has(id)
+        || item.ServerId !== api.serverId() || item.PresetMediaSource
+        || normalizeId(recoveryField(state, 'MediaSourceId')) !== id || normalizeId(recoveryField(source, 'Id')) !== id) return;
+    var playlist = recoveryField(state, 'PlayMethod') === 'Transcode';
+    if (playlist) {
+      // Web labels an MP4 repackaged for HTTP as Transcode. A hard media
+      // error can offer a manual restart; HLS owns all buffer/quality retries.
+      if (recoveryField(source, 'TranscodingSubProtocol') !== 'hls') return;
+      var url = new URL(recoveryField(source, 'TranscodingUrl'), location.origin);
+      var path = /\/videos\/([0-9a-f-]+)\/master\.m3u8$/i.exec(url.pathname);
+      if (!path || normalizeId(path[1]) !== id
+          || url.searchParams.get('TranscodeReasons') !== 'DirectPlayError'
+          || url.searchParams.get('PlaySessionId') !== session) return;
+    } else if (!['DirectPlay', 'DirectStream'].includes(recoveryField(state, 'PlayMethod'))
+        || !/^https?:/i.test(video.currentSrc) || /\.m3u8(?:\?|$)/i.test(video.currentSrc)) return;
+    recoveryPlay = { api: api, user: user, id: id, session: session, source: source, manager: manager,
+      sdkItem: item, player: player, playlist: playlist, video: video, ticks: 0, audio: recoveryField(state, 'AudioStreamIndex'),
+      subtitle: recoveryField(state, 'SubtitleStreamIndex') ?? -1 };
+    return recoveryPlay;
+  }
+  function recoveryPanel(play, plan) {
+    var seconds = Math.floor(play.ticks / 10000000);
+    var stamp = Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
+    var panel = document.createElement('div'); panel.id = 'federation-recovery';
+    panel.style.cssText = 'position:fixed;inset-inline:1rem;bottom:12%;z-index:100005;margin:auto;width:fit-content;max-width:calc(100% - 2rem);display:flex;align-items:center;justify-content:center;gap:.5rem;flex-wrap:wrap;background:var(--fed-surface-raised);color:var(--fed-text);padding:1rem;border-radius:var(--fed-radius);';
+    var status = document.createElement('span'); status.setAttribute('role', 'status');
+    status.textContent = 'Playback interrupted.';
+    var button = document.createElement('button'); button.className = 'emby-button raised'; button.type = 'button';
+    button.textContent = 'Resume at ' + stamp + ' on another copy';
+    button.onclick = function () { button.disabled = true; recoveryLaunch(play, plan); };
+    var close = document.createElement('button'); close.className = 'emby-button'; close.type = 'button'; close.textContent = 'Dismiss';
+    close.onclick = recoveryClear;
+    panel.append(status, button, close);
+    play.panel = panel; play.status = status;
+    var full = document.fullscreenElement;
+    (full && full.tagName !== 'VIDEO' ? full : document.body).appendChild(panel);
+    play.expiry = setTimeout(function () { if (play === recoveryPlay) recoveryClear(); }, 45000);
+  }
+  async function recoveryLaunch(play, plan) {
+    if (play.busy || !recoveryCurrent(play)) return;
+    play.busy = true;
+    var id = recoveryField(plan, 'MediaSourceId');
+    var audio = recoveryField(plan, 'AudioStreamIndex'), sub = recoveryField(plan, 'SubtitleStreamIndex');
+    try {
+      var request = Object.assign({}, play.data, { MediaSourceId: id, StartTimeTicks: play.ticks,
+        AudioStreamIndex: audio, SubtitleStreamIndex: sub, IsPlayback: true });
+      var answer;
+      if (play.sdkItem) {
+        var info = await play.manager.getPlaybackInfo(play.sdkItem, { mediaSourceId: id, startPositionTicks: play.ticks,
+          audioStreamIndex: audio, subtitleStreamIndex: sub });
+        answer = { PlaySessionId: info.playSessionId, MediaSources: [info.mediaSource] };
+      } else answer = await play.original(play.id, request);
+      if (!recoveryCurrent(play)) return;
+      var sources = recoveryField(answer, 'MediaSources') || [];
+      var next = sources.find(function (s) { return normalizeId(recoveryField(s, 'Id')) === normalizeId(id); });
+      var duration = recoveryField(next, 'RunTimeTicks');
+      if (!next || !recoveryField(answer, 'PlaySessionId') || recoveryField(answer, 'PlaySessionId') === play.session
+          || !(duration > play.ticks) || !(Math.abs(duration - recoveryField(play.source, 'RunTimeTicks')) <= 10000000)
+          || !recoverySameTrack(play.source, next, 'Audio', play.audio, audio)
+          || !recoverySameTrack(play.source, next, 'Subtitle', play.subtitle, sub)) throw new Error('Copy changed');
+      // The click can be much later than the offer, and negotiation can be slow.
+      // Redeem only the original offer, never a different server or new tracks.
+      var confirmed = await recoveryCheck(play, recoveryField(plan, 'OfferId'));
+      if (!recoveryCurrent(play) || !confirmed || recoveryField(confirmed, 'MediaSourceId') !== id
+          || (play.slow && (play.video.paused || !play.video.isConnected || document.hidden))) throw new Error('Offer expired');
+      if (play.panel) play.panel.remove();
+      if (play.sdkItem) {
+        // Giving play() a source ID makes Web look up a different *item*.
+        // Use its one-play preset path instead, on a copy of the queue item.
+        var entry = Object.assign({}, play.sdkItem, { PresetMediaSource: next });
+        recoveryClear();
+        try {
+          await play.manager.play({ items: [entry], serverId: play.api.serverId(), startPositionTicks: play.ticks,
+            enableRemotePlayers: false, audioStreamIndex: audio, subtitleStreamIndex: sub });
+        } finally { delete entry.PresetMediaSource; }
+        return;
+      }
+      play.launch = Object.assign({}, answer, { MediaSources: [next] });
+      clearTimeout(play.expiry);
+      play.expiry = setTimeout(function () { if (play === recoveryPlay) recoveryClear(); }, 8000);
+      await play.manager.play({ ids: [play.id], serverId: play.api.serverId(), startPositionTicks: play.ticks,
+        audioStreamIndex: audio, subtitleStreamIndex: sub });
+    } catch (_) {
+      if (play === recoveryPlay && play.launch) recoveryClear();
+      else if (play === recoveryPlay && play.status) play.status.textContent = 'The other copy is no longer available.';
+    }
+  }
+  async function recoveryOffer(play, slow) {
+    if (play.asked || !recoveryCurrent(play) || !play.ticks || !Number.isInteger(play.audio)) return;
+    if (slow && (play.video.paused || play.video.readyState >= 3 || !play.video.isConnected || document.hidden)) return;
+    play.asked = true;
+    recoveryAttemptSession = play.session;
+    play.slow = slow;
+    try {
+      var plan = await recoveryCheck(play);
+      if (!plan || !recoveryField(plan, 'OfferId')) return;
+      if (!recoveryCurrent(play) || play.abort.signal.aborted || recoveryField(plan, 'StartTimeTicks') !== play.ticks
+          || !/^[0-9a-f]{32}$/i.test(recoveryField(plan, 'MediaSourceId'))) return;
+      if (slow && recoveryField(plan, 'Automatic')) await recoveryLaunch(play, plan);
+      else recoveryPanel(play, plan);
+    } catch (_) { /* Let Web handle its normal playback error. */ }
+  }
+  async function recoveryCheck(play, offerId) {
+    play.abort = new AbortController();
+    var timeout = setTimeout(function () { play.abort.abort(); }, 8500);
+    try {
+      var response = await federationFetch('/Plugins/Federation/Playback/Recovery', { method: 'POST', cache: 'no-store',
+        signal: play.abort.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+          ItemId: play.id, PlaySessionId: play.session, PositionTicks: play.ticks, OfferId: offerId,
+          AudioStreamIndex: play.audio, SubtitleStreamIndex: play.subtitle, Slow: play.slow, WebPlaylist: !!play.playlist }) });
+      return response.ok ? await response.json() : null;
+    } finally { clearTimeout(timeout); }
+  }
+  function recoveryMedia(event) {
+    var video = event.target, play = recoveryPlay;
+    if (!video || video.tagName !== 'VIDEO' || video.closest('.federation-adaptive-surface')) return;
+    if (event.type === 'playing' && play && !recoveryCurrent(play)) { recoveryClear(); play = null; }
+    if (!play && (event.type === 'playing' || event.type === 'timeupdate') && !video.paused) play = recoveryFromPlayer(video);
+    if (!play || play.launch) return;
+    if (event.type === 'playing' && !play.video) {
+      if (!recoveryCurrent(play) || !/^https?:/i.test(video.currentSrc) || /\.m3u8(?:\?|$)/i.test(video.currentSrc)
+          || (play.manager.playMethod && play.manager.playMethod(play.manager.getCurrentPlayer()) === 'Transcode')) return;
+      play.video = video;
+    }
+    if (play.video !== video) return;
+    if (event.type === 'ended' || !recoveryCurrent(play)) { recoveryClear(); return; }
+    if (event.type === 'seeking') { clearTimeout(play.timer); play.ticks = 0; if (play.asked) recoveryClear(); return; }
+    if (event.type === 'playing' || event.type === 'timeupdate') {
+      if (video.seeking || video.error || video.paused || video.readyState < 2) return;
+      var ticks = Math.round(video.currentTime * 10000000);
+      if (!Number.isSafeInteger(ticks) || ticks <= 0 || (event.type !== 'playing' && ticks === play.ticks)) return;
+      clearTimeout(play.timer); play.timer = null;
+      if (play.asked) { recoveryClear(); return; }
+      play.ticks = ticks; play.failed = false;
+      var state = recoveryState(play);
+      play.audio = recoveryField(state, 'AudioStreamIndex') ?? play.audio;
+      if (state && recoveryField(state, 'SubtitleStreamIndex') !== undefined) play.subtitle = recoveryField(state, 'SubtitleStreamIndex') ?? -1;
+      if (!play.sdkItem && typeof play.manager.audioStreamIndex === 'function') play.audio = play.manager.audioStreamIndex() ?? play.audio;
+      if (!play.sdkItem && typeof play.manager.subtitleStreamIndex === 'function') play.subtitle = play.manager.subtitleStreamIndex() ?? -1;
+    } else if (event.type === 'error') {
+      if (video.error && video.error.code === 1) return; // user/DOM abort, not a failed source
+      clearTimeout(play.timer);
+      play.failed = true;
+      play.timer = setTimeout(function () { recoveryOffer(play, false); }, 1200);
+    } else if (event.type === 'pause') {
+      if (play.asked && play.slow) { recoveryClear(); return; }
+      if (!video.error && !play.failed && !play.asked) { clearTimeout(play.timer); play.timer = null; }
+    } else if (!play.playlist && !play.timer && !video.paused && !video.seeking) {
+      play.timer = setTimeout(function () { play.timer = null; recoveryOffer(play, true); }, 14000);
+    }
+  }
+  ['playing', 'timeupdate', 'waiting', 'stalled', 'pause', 'seeking', 'error', 'ended'].forEach(function (type) {
+    document.addEventListener(type, function (event) { try { recoveryMedia(event); } catch (_) { recoveryClear(); } }, true);
+  });
+  // End Federation playback recovery.
+
   function hookPlaybackOverlay() {
     hookServerLabel();
     if (!document.__federationLoadingBound) {
@@ -3783,7 +4250,7 @@
       window.ApiClient.getPlaybackInfo = function (itemId) {
         try { notePlaybackItem(itemId); } catch (e) { /* never get in the way of playback */ }
         try { startLoadingOverlay(itemId); } catch (e) { /* never get in the way of playback */ }
-        return origGetPlaybackInfo.apply(window.ApiClient, arguments);
+        return recoveryPlaybackInfo(this, origGetPlaybackInfo, arguments);
       };
     }
   }
@@ -3818,6 +4285,7 @@
       return;
     }
 
+    recoveryClear();
     if (!token) {
       // Signed out: nothing of the last person's stays.
       sessionToken = '';

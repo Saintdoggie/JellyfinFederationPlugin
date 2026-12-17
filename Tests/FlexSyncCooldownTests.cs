@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Data.Enums;
@@ -69,7 +72,7 @@ public sealed class FlexSyncCooldownTests : IDisposable
         _folders.Add(folder.Object);
     }
 
-    private void Restart()
+    private void Restart(IExternalCatalogProvider? flex = null)
     {
         _cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
         _cache.Initialize(Path.Combine(_dir.FullName, "cache.json"));
@@ -79,7 +82,317 @@ public sealed class FlexSyncCooldownTests : IDisposable
         var manager = new FederationLibraryManager(lm, NullLogger<FederationLibraryManager>.Instance, factory, _cache, monitor, Mock.Of<IMediaStreamRepository>());
         var persistence = new FederationItemPersistenceService(lm, NullLogger<FederationItemPersistenceService>.Instance, manager, Mock.Of<IItemPersistenceService>());
         _sync = new FederationSyncService(NullLogger<FederationSyncService>.Instance, manager, factory, _cache, persistence,
-            monitor, Mock.Of<IServiceProvider>(), new ExternalCatalogRegistry(new[] { Provider(ServerKind.JellyfinAccount), Provider(ServerKind.Plex) }));
+            monitor, Mock.Of<IServiceProvider>(), new ExternalCatalogRegistry(new[] { flex ?? Provider(ServerKind.JellyfinAccount), Provider(ServerKind.Plex) }));
+    }
+
+    private sealed class TvHandler : HttpMessageHandler
+    {
+        public object[] Rows { get; set; } = Array.Empty<object>();
+        public Action? BeforeReply { get; set; }
+        public int Calls { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Assert.Equal("/Items", request.RequestUri!.AbsolutePath);
+            Calls++;
+            BeforeReply?.Invoke();
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = JsonContent.Create(new { Items = Rows, TotalRecordCount = Rows.Length })
+            });
+        }
+    }
+
+    private JellyfinAccountCatalogProvider StartTv(HttpClient http)
+    {
+        var libraryId = Guid.NewGuid().ToString("N");
+        _mapping.MediaType = "Series";
+        _mapping.LocalLibraryName = "More";
+        _mapping.RemoteLibrarySources.Single().RemoteLibraryId = libraryId;
+        _flex.Url = "https://fixture.invalid";
+        _flex.UserId = Guid.NewGuid().ToString("N");
+        _flex.ApiKey = "test-session";
+        _flex.AllowedExternalLibraryIds = new() { libraryId };
+        var provider = new JellyfinAccountCatalogProvider(http);
+        Restart(provider);
+        return provider;
+    }
+
+    [Theory]
+    [InlineData("account")]
+    [InlineData("mapping")]
+    [InlineData("library")]
+    public async Task ReplacedAccountOrMappingDuringFetchDoesNotPopulateItsSuccessor(string change)
+    {
+        using var handler = new TvHandler();
+        using var http = new HttpClient(handler);
+        StartTv(http);
+        handler.Rows = [new { Id = Guid.NewGuid(), Type = "Series", Name = "Previous account" }];
+        handler.BeforeReply = () =>
+        {
+            if (change == "mapping") _plugin.Configuration.LibraryMappings.Clear();
+            else if (change == "library")
+            {
+                var other = Guid.NewGuid().ToString("N");
+                _flex.AllowedExternalLibraryIds!.Add(other);
+                _mapping.RemoteLibrarySources[0].RemoteLibraryId = other;
+            }
+            else _plugin.Configuration.RemoteServers[0] = new RemoteServer
+            {
+                Id = _flex.Id, Kind = ServerKind.JellyfinAccount, AllowedExternalLibraryIds = new()
+            };
+        };
+        Assert.False((await _sync.SyncServerAsync(_flex.Id)).Success);
+        Assert.Null(Assert.Single(_sync.Status.Snapshot()).LastSuccessUtc);
+        Assert.Equal(0, _cache.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task IncompleteTvRefreshCannotPruneOrRenewSuccessEvenAfterRestart(bool contradictory)
+    {
+        using var handler = new TvHandler();
+        using var http = new HttpClient(handler);
+        var provider = StartTv(http);
+        var show = new { Id = Guid.NewGuid(), Name = "Show", Type = "Series" };
+        var season = new { Id = Guid.NewGuid(), Name = "First", Type = "Season", SeriesId = show.Id, IndexNumber = 1 };
+        var episode = new { Id = Guid.NewGuid(), Name = "Pilot", Type = "Episode", SeriesId = show.Id, SeasonId = season.Id, ParentIndexNumber = 1, IndexNumber = 1 };
+        handler.Rows = [episode, season, show];
+        Assert.True((await _sync.SyncServerAsync(_flex.Id)).Success);
+        var success = Assert.Single(_sync.Status.Snapshot()).LastSuccessUtc;
+        Assert.NotNull(success);
+        var original = _cache.TryGetLocalKeyForRemoteItem(_flex.Id, episode.Id);
+        Assert.NotNull(original);
+
+        // The count is correct but this episode is not safe to file. An old cache
+        // entry (or a show with the same name) must not be taken as evidence.
+        handler.Rows = [new { show.Id, Name = "Changed", show.Type }, season,
+            new { episode.Id, episode.Type, episode.Name, SeriesId = show.Id, SeasonId = contradictory ? season.Id : (Guid?)null,
+                ParentIndexNumber = contradictory ? 2 : (int?)null }];
+        for (var i = 0; i < 2; i++)
+        {
+            var refresh = await _sync.SyncServerAsync(_flex.Id);
+            Assert.True(_cache.HoldsRemoteItem("More", _flex.Id, episode.Id));
+            var state = Assert.Single(_sync.Status.Snapshot());
+            Assert.False(refresh.Success);
+            Assert.Equal(1, refresh.FailedSources);
+            Assert.Equal(FederationSyncStatus.Failed, state.State);
+            Assert.Contains("complete", state.Error);
+            Assert.DoesNotContain("fixture.invalid", state.Error);
+            Assert.DoesNotContain(_flex.ApiKey, state.Error);
+            Assert.Equal(3, state.LastTotal);
+            Assert.Equal(success, state.LastSuccessUtc);
+            Assert.Equal(success, _cache.GetSyncIndex("More|flex|Flex")!.FullRefreshUtc);
+            Assert.Equal(0, state.WaitingRemovals);
+            Assert.Equal("Show", Assert.Single(_cache.GetEntriesForMapping("More"), e => e.ItemType == "Series").Metadata.Name);
+            Assert.Equal(original, _cache.TryGetLocalKeyForRemoteItem(_flex.Id, episode.Id));
+            Restart(provider);
+        }
+
+        handler.Rows = [episode, season, show];
+        await ScheduledAsync();
+        Assert.True(_sync.LastSync!.Success);
+        Assert.Equal(4, handler.Calls);
+        Assert.Equal(original, _cache.TryGetLocalKeyForRemoteItem(_flex.Id, episode.Id));
+    }
+
+    [Fact]
+    public async Task TwoFlexAccountsContributeToOneSeasonWithoutDuplicatingTheSharedEpisode()
+    {
+        using var handler = new TvHandler();
+        using var http = new HttpClient(handler);
+        var provider = StartTv(http);
+        _plugin.Configuration.EnableDedup = true;
+        _plugin.Configuration.DedupProviderIds = ["Tvdb"];
+        var library = Guid.NewGuid().ToString("N");
+        var other = new RemoteServer { Id = "second-flex", Kind = ServerKind.JellyfinAccount, Enabled = true,
+            Url = "https://second.invalid", UserId = Guid.NewGuid().ToString("N"), ApiKey = FederationTokenAuth.GenerateToken(),
+            AllowedExternalLibraryIds = [library], WanCapMode = WanCapMode.Off };
+        _plugin.Configuration.RemoteServers.Add(other);
+        _mapping.RemoteLibrarySources.Add(new() { ServerId = other.Id, RemoteLibraryId = library });
+        async Task Import(RemoteServer peer, int number)
+        {
+            var series = new { Id = Guid.NewGuid(), Type = "Series", Name = "Example", ProviderIds = new { Tvdb = "821" } };
+            var season = new { Id = Guid.NewGuid(), Type = "Season", ParentId = series.Id, Name = "Extras", IndexNumber = 0 };
+            object Episode(int n) => new { Id = Guid.NewGuid(), Type = "Episode", Name = "Part " + n, ParentId = season.Id, IndexNumber = n };
+            handler.Rows = [Episode(1), Episode(number), season, series];
+            Assert.True((await _sync.SyncServerAsync(peer.Id)).Success);
+        }
+        await Import(_flex, 2);
+        Restart(provider);
+        await Import(other, 3);
+        var tree = _cache.GetEntriesForMapping("More").ToArray();
+        var show = Assert.Single(tree, e => e.ItemType == "Series");
+        var season = Assert.Single(tree, e => e.ItemType == "Season");
+        Assert.Equal(show.Key, season.ParentKey);
+        Assert.Equal(2, season.GetSourcesSnapshot().Length);
+        var episodes = tree.Where(e => e.ItemType == "Episode").OrderBy(e => e.Metadata.IndexNumber).ToArray();
+        Assert.Equal(new int?[] { 1, 2, 3 }, episodes.Select(e => e.Metadata.IndexNumber));
+        Assert.Equal(2, episodes[0].GetSourcesSnapshot().Length);
+        Assert.All(episodes, e => Assert.Equal(season.Key, e.ParentKey));
+    }
+
+    [Fact]
+    public async Task RefreshSeparatesLegacySameNumberFlexEpisodesWithoutLosingTheOldCard()
+    {
+        using var handler = new TvHandler();
+        using var http = new HttpClient(handler);
+        var provider = StartTv(http);
+        var series = new { Id = Guid.NewGuid(), Type = "Series", Name = "Show" };
+        var season = new { Id = Guid.NewGuid(), Type = "Season", ParentId = series.Id, Name = "Extras", IndexNumber = 0 };
+        var first = new { Id = Guid.NewGuid(), Type = "Episode", Name = "Interview", ParentId = season.Id, IndexNumber = 1 };
+        var other = new { Id = Guid.NewGuid(), Type = "Episode", Name = "Concert", ParentId = season.Id, IndexNumber = 1 };
+        handler.Rows = [first, series, season];
+        Assert.True((await _sync.SyncServerAsync(_flex.Id)).Success);
+        var original = _cache.TryGetLocalKeyForRemoteItem(_flex.Id, first.Id)!;
+        _cache.GetEntryByKey(original)!.AddSource(_flex.Id, other.Id, _flex.Priority);
+        await _cache.SaveAsync();
+        Restart(provider);
+        Assert.Equal(original, _cache.TryGetLocalKeyForRemoteItem(_flex.Id, other.Id));
+        handler.Rows = [other, series, season, first];
+        Assert.True((await _sync.SyncServerAsync(_flex.Id)).Success);
+        Assert.Equal(original, _cache.TryGetLocalKeyForRemoteItem(_flex.Id, first.Id));
+        var split = _cache.TryGetLocalKeyForRemoteItem(_flex.Id, other.Id);
+        Assert.NotNull(split);
+        Assert.NotEqual(original, split);
+        Assert.Equal(original, _cache.GetEntryByKey(split)!.SplitFromKey);
+        Assert.Equal(first.Id, Assert.Single(_cache.GetEntryByKey(original)!.GetSourcesSnapshot()).RemoteItemId);
+        Assert.Equal(other.Id, Assert.Single(_cache.GetEntryByKey(split)!.GetSourcesSnapshot()).RemoteItemId);
+    }
+
+    [Fact]
+    public async Task OverlappingEpisodeNumbersOnOneAccountKeepBothOriginalIdsAfterRefresh()
+    {
+        using var handler = new TvHandler();
+        using var http = new HttpClient(handler);
+        var provider = StartTv(http);
+        var show = new { Id = Guid.NewGuid(), Type = "Series", Name = "Series" };
+        var season = new { Id = Guid.NewGuid(), Type = "Season", Name = "Extras", ParentId = show.Id, IndexNumber = 0 };
+        var first = new { Id = Guid.NewGuid(), Type = "Episode", Name = "Interview", ParentId = season.Id, IndexNumber = 1 };
+        var special = new { Id = Guid.NewGuid(), Type = "Episode", Name = "Concert", ParentId = season.Id, IndexNumber = 1 };
+        handler.Rows = [first, show, season];
+        Assert.True((await _sync.SyncServerAsync(_flex.Id)).Success);
+        var firstKey = _cache.TryGetLocalKeyForRemoteItem(_flex.Id, first.Id);
+        Assert.NotNull(firstKey);
+
+        handler.Rows = [special, first, season, show];
+        Assert.True((await _sync.SyncServerAsync(_flex.Id)).Success);
+        var specialKey = _cache.TryGetLocalKeyForRemoteItem(_flex.Id, special.Id);
+        Assert.NotNull(specialKey);
+        Assert.NotEqual(firstKey, specialKey);
+        Restart(provider);
+        handler.Rows = [first, special, show, season];
+        Assert.True((await _sync.SyncServerAsync(_flex.Id)).Success);
+        Assert.Equal(4, _cache.Count);
+        foreach (var (id, key) in new[] { (first.Id, firstKey), (special.Id, specialKey) })
+        {
+            Assert.Equal(key, _cache.TryGetLocalKeyForRemoteItem(_flex.Id, id));
+            var entry = _cache.GetEntryByKey(key)!;
+            Assert.Equal(1, entry.Metadata.IndexNumber);
+            Assert.Equal(_cache.TryGetLocalKeyForRemoteItem(_flex.Id, season.Id), entry.ParentKey);
+            Assert.Equal(id.ToString("N"), Assert.Single(entry.GetSourcesSnapshot()).NativeId);
+        }
+    }
+
+    [Theory]
+    [InlineData("bitrate")]
+    [InlineData("underflow")]
+    [InlineData("tag")]
+    public async Task BadMetadataOnTheLastEpisodeCannotPartiallyOverwriteTheCache(string problem)
+    {
+        using var handler = new TvHandler();
+        using var http = new HttpClient(handler);
+        var provider = StartTv(http);
+        var show = new { Id = Guid.NewGuid(), Type = "Series", Name = "Series" };
+        var season = new { Id = Guid.NewGuid(), Type = "Season", Name = "First", ParentId = show.Id, IndexNumber = 1 };
+        var pilot = new { Id = Guid.NewGuid(), Type = "Episode", Name = "Pilot", ParentId = season.Id, IndexNumber = 1 };
+        handler.Rows = [show, season, pilot];
+        Assert.True((await _sync.SyncServerAsync(_flex.Id)).Success);
+        var last = Assert.Single(_sync.Status.Snapshot()).LastSuccessUtc;
+        handler.Rows = [new { show.Id, show.Type, Name = "Changed" }, season, pilot,
+            new { Id = Guid.NewGuid(), Type = "Episode", ParentId = season.Id, IndexNumber = 2,
+                Tags = problem == "tag" ? new string?[] { null } : null,
+                MediaStreams = problem == "tag" ? null : new[] { new { BitRate = problem == "bitrate" ? int.MaxValue : int.MinValue },
+                    new { BitRate = problem == "bitrate" ? 1 : -1 } } }];
+        var result = await _sync.SyncServerAsync(_flex.Id);
+        Restart(provider);
+        Assert.Equal("Series", Assert.Single(_cache.GetEntriesForMapping("More"), e => e.ItemType == "Series").Metadata.Name);
+        Assert.Equal(3, _cache.Count);
+        Assert.False(result.Success);
+        _sync.EnsureStatusLoaded();
+        Assert.Equal(last, Assert.Single(_sync.Status.Snapshot()).LastSuccessUtc);
+    }
+
+    [Fact]
+    public async Task ExplicitSeasonsStayNestedAndKeepTheirMetadataWhenNewEpisodesArrive()
+    {
+        using var handler = new TvHandler();
+        using var http = new HttpClient(handler);
+        var provider = StartTv(http);
+        var show = new { Id = Guid.NewGuid(), Type = "Series", Name = "Series" };
+        var specials = new { Id = Guid.NewGuid(), Type = "Season", Name = "Extras", ParentId = show.Id, IndexNumber = 0,
+            Overview = "Bonus footage", ImageTags = new { Primary = "poster" } };
+        var unnumbered = new { Id = Guid.NewGuid(), Type = "Season", Name = "Other", SeriesId = show.Id };
+        var first = new { Id = Guid.NewGuid(), Type = "Episode", Name = "Part", ParentId = specials.Id, SeasonName = "Stale label" };
+        var second = new { Id = Guid.NewGuid(), Type = "Episode", Name = "Part", ParentId = specials.Id };
+        var third = new { Id = Guid.NewGuid(), Type = "Episode", Name = "Part", SeasonId = unnumbered.Id };
+
+        handler.Rows = [first, unnumbered, specials, show];
+        Assert.True((await _sync.SyncServerAsync(_flex.Id)).Success);
+        FederatedCacheEntry Entry(Guid id) => _cache.GetEntryByKey(_cache.TryGetLocalKeyForRemoteItem(_flex.Id, id)!)!;
+        Assert.Equal(Entry(show.Id).Key, Entry(unnumbered.Id).ParentKey);
+        var keys = _cache.GetEntriesForMapping("More").Select(e => e.Key).ToArray();
+        Assert.Equal(4, keys.Length);
+        Restart(provider);
+        handler.Rows = [second, show, third, specials, first, unnumbered];
+        for (var pass = 0; pass < 2; pass++)
+        {
+            var refresh = await _sync.SyncServerAsync(_flex.Id);
+            Assert.True(refresh.Success);
+            Assert.Equal(6, refresh.ItemCount);
+            Assert.Equal(6, _cache.Count);
+            Assert.All(keys, key => Assert.NotNull(_cache.GetEntryByKey(key)));
+            Assert.Equal(Entry(show.Id).Key, Entry(specials.Id).ParentKey);
+            Assert.Equal("Extras", Entry(specials.Id).Metadata.Name);
+            Assert.Equal("Bonus footage", Entry(specials.Id).Metadata.Overview);
+            Assert.Equal("poster", Entry(specials.Id).GetPrimarySource()!.PrimaryImageTag);
+            Assert.Equal(0, Entry(specials.Id).Metadata.IndexNumber);
+            Assert.Equal(Entry(specials.Id).Key, Entry(first.Id).ParentKey);
+            Assert.Equal(Entry(specials.Id).Key, Entry(second.Id).ParentKey);
+            Assert.NotEqual(Entry(first.Id).Key, Entry(second.Id).Key);
+            Assert.Equal(Entry(unnumbered.Id).Key, Entry(third.Id).ParentKey);
+            Assert.Null(Entry(unnumbered.Id).Metadata.IndexNumber);
+            Assert.Null(Entry(third.Id).Metadata.ParentIndexNumber);
+            Assert.Null(Entry(third.Id).Metadata.IndexNumber);
+            Assert.All(_cache.GetEntriesForMapping("More"), e =>
+            {
+                var src = Assert.Single(e.GetSourcesSnapshot());
+                Assert.Equal(src.RemoteItemId.ToString("N"), src.NativeId);
+            });
+        }
+        Assert.Equal(3, handler.Calls);
+    }
+
+    [Theory]
+    [InlineData("Series")]
+    [InlineData("Season")]
+    public async Task FilteredTvParentCannotBeReusedFromLastImport(string blocked)
+    {
+        using var handler = new TvHandler();
+        using var http = new HttpClient(handler);
+        StartTv(http);
+        var show = new { Id = Guid.NewGuid(), Type = "Series", Name = "Show", Tags = new[] { "Series" } };
+        var season = new { Id = Guid.NewGuid(), Type = "Season", Name = "Season", SeriesId = show.Id, IndexNumber = 2, Tags = new[] { "Season" } };
+        handler.Rows = [show, season];
+        Assert.True((await _sync.SyncServerAsync(_flex.Id)).Success);
+        _plugin.Configuration.IncomingFilter.BlockedTags.Add(blocked);
+        var episode = new { Id = Guid.NewGuid(), Type = "Episode", Name = "New", SeasonId = season.Id, SeriesId = show.Id, ParentIndexNumber = 2 };
+        handler.Rows = [show, season, episode];
+        var result = await _sync.SyncServerAsync(_flex.Id);
+        Assert.True(result.Success);
+        Assert.False(_cache.HoldsRemoteItem("More", _flex.Id, episode.Id));
+        Assert.Equal(blocked == "Series" ? 0 : 1, result.ItemCount);
     }
 
     private IExternalCatalogProvider Provider(ServerKind kind)

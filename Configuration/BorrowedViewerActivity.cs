@@ -29,7 +29,8 @@ public partial class FederationController
             && s.Id != link.Id && !string.IsNullOrWhiteSpace(s.FederationId) && !string.IsNullOrEmpty(s.ApiKey)
             && !LinkedServerService.SameServer(link, s.FederationId, s.Url) && ConfigValidator.IsValidServerUrl(s.Url)
             && FederationTokenAuth.FixedTimeEquals(BorrowedViewer.Owner(s, pulse.Proof), pulse.Owner));
-        if (owner == null) return StatusCode(403);
+        if (owner == null || !FriendPrivacyPolicy.ShowsFriend(link, owner)
+            || FriendPrivacyPolicy.Reports(owner) == ViewerReporting.Off) return StatusCode(403);
         var status = await _clientFactory.GetClient(owner).PostPeerAsync("BorrowedViewer",
             new BorrowedViewerPulse(pulse.Proof, pulse.Stopped), cancellationToken).ConfigureAwait(false);
         return status is >= 200 and < 300 ? NoContent() : StatusCode(403);
