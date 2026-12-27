@@ -547,6 +547,12 @@
                 #federationConfigPage .fed-seg-btn:hover { opacity:1; background:rgba(128,128,128,.12); }
                 #federationConfigPage .fed-seg-btn.fed-seg-btn-active { opacity:1; color:var(--fed-accent); background:rgba(128,128,128,.18); }
                 #federationConfigPage .fed-friend-summary { margin:0; }
+                #federationConfigPage .fed-route-choice { background:var(--fed-input-bg); padding:.9em 1em; border-radius:.6em; margin:.7em 0; }
+                #federationConfigPage .fed-route-choice .fed-route-top { display:flex; align-items:center; flex-wrap:wrap; gap:.6em 1em; margin-bottom:.8em; }
+                #federationConfigPage .fed-route-choice .fedSrvMode { width:auto; max-width:100%; margin:0; background-color:var(--fed-surface-raised); }
+                #federationConfigPage .fed-route-guide { display:block; padding-inline-start:.8em; border-inline-start:2px solid var(--fed-accent); overflow-wrap:anywhere; }
+                #federationConfigPage .fed-route-guide strong { display:block; font-weight:600; }
+                #federationConfigPage .fed-route-choice .fed-hint { margin-bottom:0; }
                 #federationConfigPage [data-privacy-peer] { min-width:0; overflow-wrap:anywhere; }
                 #federationConfigPage [data-privacy-peer] fieldset { min-width:0; border:1px solid var(--fed-border-soft); margin:1em 0; padding:1em; }
                 #federationConfigPage [data-privacy-peer] .fed-label { display:block; margin:.75em 0; }
@@ -3340,12 +3346,43 @@
                         return parts.join(' · ');
                     }
 
+                    // This is an explanation of the selected preference. Playback Info
+                    // reports the route actually used by an individual device.
+                    function friendRouteGuide(proxy) {
+                        if (proxy) {
+                            return '<strong>Friend → This server → Player</strong>' +
+                                '<p class="fed-hint">This server relays every stream. Choose Proxy if the player cannot reach your friend’s address or the connection keeps dropping. The relay uses your download and upload bandwidth.</p>';
+                        }
+                        return '<strong>Friend → Player</strong>' +
+                            '<p class="fed-hint">Use Direct when the player can reach your friend, including over the internet. Compatible files go straight to the player. Private addresses may require a relay.</p>';
+                    }
+
+                    function friendPlaybackMode(server, i) {
+                        if (server.Kind === 1 || server.Paired) {
+                            return '<div class="fed-route-choice"><strong>Proxy required</strong><p class="fed-hint">' +
+                                (server.Kind === 1 ? 'This server relays Plex playback to keep the Plex credentials private.' : 'Paired connections always stream through this server.') +
+                                '</p></div>';
+                        }
+                        var proxy = server.StreamingMode === 1;
+                        return '<div class="fed-route-choice"><div class="fed-route-top">' +
+                            '<label for="fedMode' + i + '"><strong>Playback route</strong></label>' +
+                            '<select id="fedMode' + i + '" class="emby-select fed-select fedSrvMode" data-i="' + i + '" aria-describedby="fedModeHelp' + i + '">' +
+                            '<option value="0"' + (!proxy ? ' selected' : '') + '>Direct (recommended)</option>' +
+                            '<option value="1"' + (proxy ? ' selected' : '') + '>Proxy</option></select></div>' +
+                            '<div class="fed-route-guide" role="status" id="fedModeHelp' + i + '">' + friendRouteGuide(proxy) + '</div>' +
+                            '<p class="fed-hint">' + (server.Linked
+                                ? 'For linked titles, only the server with the file can convert it.'
+                                : 'If conversion is needed, the server with the file handles it when possible. This server can convert as a fallback only when permitted.') +
+                            ' Check Playback Info for the actual route.</p></div>';
+                    }
+
                     function renderFriendAdvanced(server, i) {
                         if (server.Kind === 3) {
                             return '<p class="fed-hint">Private Flex source. The address is never shown or shared. All playback and artwork pass through this server; regular copies take priority. Remove and sign in again to change credentials.</p>' +
                                 '<label class="fed-check-label"><input type="checkbox" class="fed-check fedSrvEnabled" data-i="' + i + '" ' + (server.Enabled !== false ? 'checked' : '') + ' /> Use this server</label>';
                         }
-                        var html = '<details class="fed-details fed-subdetails"><summary>Name, address and streaming</summary><div class="fed-details-body">';
+                        var html = friendPlaybackMode(server, i);
+                        html += '<details class="fed-details fed-subdetails"><summary>Server details and quality limits</summary><div class="fed-details-body">';
                         html += '<div class="fed-inline">';
                         html += '<div class="fed-input-container"><label class="fed-label">Name</label>';
                         html += '<input type="text" class="emby-input fed-input fedSrvName" data-i="' + i + '" value="' + escapeHtml(server.Name) + '" /></div>';
@@ -3359,22 +3396,7 @@
                         html += '</div>';
 
                         html += '<div class="fed-inline">';
-                        html += '<div class="fed-input-container"><label class="fed-label">Streaming mode</label>';
-                        html += '<select class="emby-select fed-select fedSrvMode" data-i="' + i + '">';
-                        html += '<option value="0"' + (server.StreamingMode !== 1 ? ' selected' : '') + '>Direct — best on a local network</option>';
-                        html += '<option value="1"' + (server.StreamingMode === 1 ? ' selected' : '') + '>Proxy — best over the internet</option>';
-                        html += '</select>';
-                        // Direct was previously labelled "recommended" outright, which is
-                        // only true on a LAN: it hands the player a raw URL to the remote,
-                        // so a dropped read is the player's problem and there is nothing to
-                        // retry it. Over a tunnel or any long-haul link that shows up as
-                        // stuttering, which is exactly what Proxy's resumable relay exists
-                        // to absorb.
-                        html += '<p class="fed-hint">' + (server.StreamingMode === 1
-                            ? 'Relayed through this server, which retries dropped reads — steadier across the internet, tunnels and reverse proxies. Also keeps the remote federation token server-side.'
-                            : 'The player pulls straight from the remote server. Lowest overhead on a LAN, but nothing retries a dropped read — over the internet this is what shows up as stuttering.')
-                            + '</p></div>';
-                        html += '<div class="fed-input-container"><label class="fed-label">Priority (lower = preferred)</label>';
+                        html += '<div class="fed-input-container"><label class="fed-label">Server priority (lower numbers first)</label>';
                         html += '<input type="number" class="emby-input fed-input fedSrvPri" data-i="' + i + '" value="' + (server.Priority || 0) + '" /></div>';
                         html += '</div>';
 
@@ -3383,14 +3405,17 @@
                         html += '<select class="emby-select fed-select fedSrvWanMode" data-i="' + i + '">';
                         html += '<option value="0"' + ((server.WanCapMode || 0) === 0 ? ' selected' : '') + '>Auto (recommended)</option>';
                         html += '<option value="1"' + (server.WanCapMode === 1 ? ' selected' : '') + '>Manual</option>';
-                        html += '<option value="2"' + (server.WanCapMode === 2 ? ' selected' : '') + '>Off (always stream raw source)</option>';
+                        html += '<option value="2"' + (server.WanCapMode === 2 ? ' selected' : '') + '>Off (no bitrate cap)</option>';
                         html += '</select></div>';
                         html += '<div class="fed-input-container"><label class="fed-label">Manual bitrate, Mbps (Manual mode only)</label>';
                         html += '<input type="number" min="0" class="emby-input fed-input fedSrvWanBitrate" data-i="' + i + '" value="' + (server.WanMaxBitrateMbps || 0) + '" /></div>';
                         html += '<div class="fed-input-container"><label class="fed-label">Max height, px (Direct mode only, 0 = no cap)</label>';
                         html += '<input type="number" min="0" class="emby-input fed-input fedSrvWanHeight" data-i="' + i + '" value="' + (server.WanMaxHeight === undefined || server.WanMaxHeight === null ? 1080 : server.WanMaxHeight) + '" /></div>';
                         html += '</div>';
-                        html += '<p class="fed-hint"><strong>Auto</strong> measures the internet link to this friend and caps the bitrate only when it has to. <strong>Manual</strong> always caps to the bitrate above; it is the only way to cap a Proxy or Plex friend. <strong>Off</strong> always sends the original file. Max height only applies in Direct mode.</p>';
+                        html += '<p class="fed-hint">' + (server.Kind === 1
+                            ? 'Use <strong>Manual</strong> for a Plex bitrate limit.'
+                            : '<strong>Auto</strong> estimates the available internet bandwidth. <strong>Manual</strong> uses the limit you enter in Mbps.') +
+                            ' <strong>Off</strong> removes this bitrate limit. The player may still need conversion.</p>';
 
                         html += '<label class="fed-check-label"><input type="checkbox" class="fed-check fedSrvEnabled" data-i="' + i + '" ' + (server.Enabled !== false ? 'checked' : '') + ' /> Use this friend (sync and play their titles)</label>';
                         html += '</div></details>';
@@ -9689,6 +9714,10 @@
                             for (var n = 0; n < serverClasses.length; n++) {
                                 if (t.classList.contains(serverClasses[n])) {
                                     var si = parseInt(t.getAttribute('data-i') || '0', 10);
+                                    if (t.classList.contains('fedSrvMode')) {
+                                        var guide = q('#fedModeHelp' + si);
+                                        if (guide) { guide.innerHTML = friendRouteGuide(t.value === '1'); }
+                                    }
                                     saveServerDetails(si, true, t.classList.contains('fedSrvEnabled')).then(function () {
                                         loadStatus();
                                     });

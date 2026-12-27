@@ -2076,8 +2076,11 @@ namespace Jellyfin.Plugin.Federation.Api
             var handedOff = _handoffs?.HandedOffTo(playSessionId) != null;
             var route = FederatedRoute.Classify(server, method, handedOff, FederationPlaybackRoutes.Get(playSessionId));
             var copyPlay = route == FederatedRoute.FriendConverts && FederationPlaybackRoutes.IsCopyPlay(playSessionId);
+            var viaHomeLink = route == FederatedRoute.FriendConverts && FederationPlaybackRoutes.UsesHomeLink(playSessionId);
             var routeText = route switch
             {
+                FederatedRoute.FriendConverts when viaHomeLink => server.Name + (copyPlay ? " repackages" : " converts")
+                    + " the stream. This server delivers it over the home network.",
                 FederatedRoute.FriendConverts when copyPlay => server.Name + " sends its file as it is, repackaged for streaming, straight to this player",
                 FederatedRoute.Direct => "Straight from " + server.Name + " to this player",
                 FederatedRoute.Relay => "From " + server.Name + ", passed through this server unchanged",
@@ -2131,6 +2134,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 friend = server.Name,
                 route,
                 routeText,
+                viaHomeLink,
                 copyPlay,
                 playMethod = method?.ToString() ?? "Unknown",
                 conversion,
@@ -2229,8 +2233,8 @@ namespace Jellyfin.Plugin.Federation.Api
             var status = Services.DirectLink.DirectLinkManager.Current?.GetStatus().Friends.FirstOrDefault(f => f.ServerId == serverId);
             return status?.State switch
             {
-                "connected" => "Connected" + (status.Mbps > 0 ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $" ({status.Mbps:F0} Mbps)") : string.Empty) + "; viewers on this home's network get the video over it",
-                "failed" => "Not connected; video uses the friend's address",
+                "connected" => "Connected" + (status.Mbps > 0 ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $" ({status.Mbps:F0} Mbps)") : string.Empty) + " · available for fallback",
+                "failed" => "Not connected",
                 _ => null
             };
         }

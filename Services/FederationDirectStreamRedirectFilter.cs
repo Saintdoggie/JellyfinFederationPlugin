@@ -60,7 +60,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <inheritdoc />
         public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
         {
-            if (IsStaticVideoStream(context))
+            if (IsStaticMediaStream(context))
             {
                 try
                 {
@@ -142,19 +142,21 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         internal static string RequestScheme(HttpRequest request) => request.Scheme;
 
-        private static bool IsStaticVideoStream(ActionExecutingContext context)
+        private static bool IsStaticMediaStream(ActionExecutingContext context)
         {
             var values = context.ActionDescriptor.RouteValues;
             if (!values.TryGetValue("controller", out var controller)
-                || !string.Equals(controller, "Videos", StringComparison.OrdinalIgnoreCase)
-                || !values.TryGetValue("action", out var action)
-                || (!string.Equals(action, "GetVideoStream", StringComparison.Ordinal)
-                    && !string.Equals(action, "GetVideoStreamByContainer", StringComparison.Ordinal)))
+                || !values.TryGetValue("action", out var action))
             {
                 return false;
             }
 
-            return context.ActionArguments.TryGetValue("static", out var isStatic) && isStatic is true
+            var video = string.Equals(controller, "Videos", StringComparison.OrdinalIgnoreCase)
+                && action is "GetVideoStream" or "GetVideoStreamByContainer";
+            var audio = string.Equals(controller, "Audio", StringComparison.OrdinalIgnoreCase)
+                && action is "GetAudioStream" or "GetAudioStreamByContainer";
+            return (video || audio)
+                && context.ActionArguments.TryGetValue("static", out var isStatic) && isStatic is true
                 && !(context.ActionArguments.TryGetValue("liveStreamId", out var live) && live is string { Length: > 0 })
                 && context.ActionArguments.TryGetValue("itemId", out var id) && id is Guid;
         }
@@ -168,6 +170,11 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 return (null, null);
             }
+
+            // A static audio request must name an actual audio item. The
+            // universal audio negotiation endpoint still belongs to Jellyfin.
+            if (string.Equals(context.ActionDescriptor.RouteValues["controller"], "Audio", StringComparison.OrdinalIgnoreCase)
+                && item is not MediaBrowser.Controller.Entities.Audio.Audio) return (null, null);
 
             if (FederationLibraryManager.GetFederationKey(item) == null
                 && (OwnedTitleFriendCopies.Shared.IsEmpty

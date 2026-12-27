@@ -3101,7 +3101,7 @@
   // the block is simply put back each time. The server works out what this
   // device is playing; the answer is refreshed every 10 seconds.
   // ---------------------------------------------------------------------
-  var connection = { data: null, fetchedAt: 0, pending: false, panel: null };
+  var connection = { data: null, next: 0, pending: null, panel: null, item: '', viewer: '' };
   var routeTelemetry = { samples: [], pending: false, waitingSince: 0, started: false };
 
   function telemetryResourceMatches(name, data) {
@@ -3170,7 +3170,7 @@
     return federationFetch('/Plugins/Federation/Playback/Metrics', {
       method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
     }).catch(function () {
-      routeTelemetry.samples = samples.concat(routeTelemetry.samples).slice(-50);
+      if (connection.data === data) { routeTelemetry.samples = samples.concat(routeTelemetry.samples).slice(-50); }
     }).then(function () { routeTelemetry.pending = false; });
   }
 
@@ -3196,37 +3196,70 @@
     samples: routeTelemetry.samples
   };
 
+  function clearPlaybackConnection() {
+    var pending = connection.pending;
+    connection.pending = null;
+    if (pending) {
+      clearTimeout(pending.timer);
+      if (pending.controller) { pending.controller.abort(); }
+    }
+    if (connection.panel) {
+      var existing = connection.panel.querySelector('.federation-stats');
+      if (existing) { existing.remove(); }
+    }
+    connection.panel = null;
+    connection.next = 0;
+    connection.data = null;
+    routeTelemetry.samples.length = 0;
+    routeTelemetry.waitingSince = 0;
+  }
+
   function injectPlaybackConnection() {
     startRouteTelemetry();
     var stats = document.querySelector('.playerStats:not(.hide) .playerStats-stats');
-    if (!stats) {
-      connection.panel = null;
-      connection.pending = null;
-      return;
-    }
-
-    if (connection.panel !== stats) {
-      connection.pending = null;
-      // Newly opened panel: forget the previous title's answer.
+    var viewer = currentUserId();
+    if (connection.viewer !== viewer || connection.panel !== stats) {
+      clearPlaybackConnection();
+      connection.viewer = viewer;
       connection.panel = stats;
-      connection.data = null;
-      connection.fetchedAt = 0;
     }
+    if (!stats) { return; }
+    if (!sessionToken || sessionToken !== getToken()) { clearPlaybackConnection(); return; }
 
-    if (!connection.pending && Date.now() - connection.fetchedAt > 10000) {
-      var request = connection.pending = { epoch: sessionEpoch };
-      federationFetch('/Plugins/Federation/Playback/Connection', { credentials: 'same-origin' })
+    if (!connection.pending && Date.now() >= connection.next) {
+      var request = connection.pending = {
+        epoch: sessionEpoch,
+        controller: window.AbortController ? new window.AbortController() : null
+      };
+      var options = { credentials: 'same-origin', cache: 'no-store' };
+      if (request.controller) { options.signal = request.controller.signal; }
+      request.timer = setTimeout(function () {
+        if (request !== connection.pending) { return; }
+        clearPlaybackConnection();
+        connection.panel = stats;
+        connection.next = Date.now() + 2000;
+      }, 8000);
+      federationFetch('/Plugins/Federation/Playback/Connection', options)
         .then(function (res) { return res.ok ? res.json() : null; })
         .catch(function () { return null; })
         .then(function (data) {
-          if (request !== connection.pending || request.epoch !== sessionEpoch || connection.panel !== stats) { return; }
+          if (request !== connection.pending) { return; }
+          clearTimeout(request.timer);
           connection.pending = null;
-          connection.fetchedAt = Date.now();
+          if (request.epoch !== sessionEpoch || getToken() !== sessionToken || viewer !== currentUserId()
+              || !stats.isConnected || stats.closest('.playerStats.hide')) { clearPlaybackConnection(); return; }
+          // The server can still be reporting the previous episode during startup.
+          if (data && connection.item && data.itemId && normalizeId(data.itemId) !== connection.item) { data = null; }
+          var old = connection.data;
+          if (old && (!data || old.itemId !== data.itemId || old.serverId !== data.serverId
+              || old.route !== data.route || old.playSessionId !== data.playSessionId)) {
+            routeTelemetry.samples.length = 0;
+          }
+          connection.next = Date.now() + (data ? 10000 : 2000);
           connection.data = data;
-          if (connection.panel) { renderPlaybackConnection(connection.panel); }
+          renderPlaybackConnection(stats);
         });
     }
-
     renderPlaybackConnection(stats);
   }
 
@@ -3235,7 +3268,9 @@
       return null;
     }
 
-    var rows = [['Friend', data.friend], ['Playback', data.playMethod || 'Unknown'], ['Route', data.routeText || 'Unknown'], ['Conversion', data.conversion || 'Unknown']];
+    var copy = data.route === 'friend-converts' && data.copyPlay;
+    var rows = [['Friend', data.friend], ['Playback', copy ? 'Repackaged stream' : data.playMethod || 'Unknown'],
+      ['Route', data.routeText || 'Transport not confirmed'], ['Conversion', copy ? 'None · original audio and video' : data.conversion || 'Unknown']];
     function formatFormat(container, video, audio, bitrate) {
       var codecs = [container, video, audio].filter(function (value) { return !!value; }).join(' / ');
       if (typeof bitrate === 'number' && bitrate > 0) {
@@ -3247,17 +3282,17 @@
     var delivered = formatFormat(data.deliveredContainer, data.deliveredVideoCodec, data.deliveredAudioCodec, data.deliveredBitrate);
     if (original) { rows.push(['Original', original]); }
     if (delivered) { rows.push(['Delivered', delivered]); }
-    if (data.transcodeReasons && data.transcodeReasons !== '0') { rows.push(['Conversion reason', data.transcodeReasons]); }
+    if (!copy && data.transcodeReasons && data.transcodeReasons !== '0') { rows.push(['Conversion reason', data.transcodeReasons]); }
     if (data.placement) { rows.push(['Placement reason', data.placement]); }
     if (typeof data.latencyMs === 'number') { rows.push(['Round trip', Math.round(data.latencyMs) + ' ms']); }
-    if (typeof data.linkMbps === 'number') { rows.push(['Server route speed', data.linkMbps.toFixed(data.linkMbps < 10 ? 1 : 0) + ' Mbps']); }
-    if (typeof data.routeMbps === 'number') { rows.push(['Device route speed', data.routeMbps.toFixed(data.routeMbps < 10 ? 1 : 0) + ' Mbps' + (typeof data.routeMeasurementAgeSeconds === 'number' ? ' · ' + data.routeMeasurementAgeSeconds + 's old' : '')]); }
+    if (Number.isFinite(data.linkMbps) && data.linkMbps > 0) { rows.push(['Between servers', data.linkMbps.toFixed(data.linkMbps < 10 ? 1 : 0) + ' Mbps']); }
+    if (Number.isFinite(data.routeMbps) && data.routeMbps > 0) { rows.push(['Player route speed', data.routeMbps.toFixed(data.routeMbps < 10 ? 1 : 0) + ' Mbps' + (typeof data.routeMeasurementAgeSeconds === 'number' ? ' · ' + data.routeMeasurementAgeSeconds + 's old' : '')]); }
     if (typeof data.routeBufferedSeconds === 'number') { rows.push(['Buffered ahead', data.routeBufferedSeconds.toFixed(1) + 's']); }
     if (typeof data.routeDroppedFrames === 'number' && typeof data.routeTotalFrames === 'number' && data.routeTotalFrames > 0) { rows.push(['Dropped frames', data.routeDroppedFrames + ' / ' + data.routeTotalFrames]); }
     if (data.speedNote) { rows.push(['Speed test', data.speedNote]); }
     if (data.directLink) { rows.push(['Direct link', data.directLink]); }
     if (typeof data.capMbps === 'number') { rows.push(['Bitrate cap', data.capMbps + ' Mbps']); }
-    if (data.friendHardware) { rows.push([data.friend + ' converts with', data.friendHardware]); }
+    if (data.friendHardware) { rows.push([data.route === 'friend-converts' && !copy ? data.friend + ' converts with' : 'Friend hardware', data.friendHardware]); }
     if (data.thisServerHardware) { rows.push(['This server converts with', data.thisServerHardware]); }
     if (data.alsoOn && data.alsoOn.length) { rows.push(['Also on', data.alsoOn.join(', ')]); }
     if (data.selection) { rows.push(['Why this copy', data.selection]); }
@@ -3267,12 +3302,14 @@
   // Only draw observed legs. A direct stream never travels over the
   // inter-server link, even when that link has a recent speed sample.
   function appendRouteDiagram(block, data) {
-    var via = data.route === 'relay' || data.route === 'converted-here';
+    var via = data.route === 'relay' || data.route === 'converted-here'
+      || (data.route === 'friend-converts' && data.viaHomeLink === true);
     if (!via && data.route !== 'direct' && data.route !== 'friend-converts') { return; }
     var diagram = document.createElement('div');
     diagram.className = 'federation-route';
     diagram.setAttribute('role', 'group');
-    diagram.setAttribute('aria-label', 'Playback path');
+    diagram.setAttribute('aria-label', 'Stream from friend to player');
+    diagram.setAttribute('dir', 'ltr');
     function add(parent, tag, text) {
       var el = document.createElement(tag);
       el.textContent = text;
@@ -3294,16 +3331,19 @@
     function speed(card, value) {
       if (Number.isFinite(value) && value > 0) {
         add(card, 'small', value.toFixed(value < 10 ? 1 : 0) + ' Mbps measured');
+      } else {
+        add(card, 'small', 'Speed not measured');
       }
     }
-    var origin = stop(data.friend || 'Friend', data.route === 'friend-converts'
-      ? (data.copyPlay ? 'Repackages' : 'Converts') : 'Original');
+    stop(data.friend || 'Friend', data.route === 'friend-converts'
+      ? (data.copyPlay ? 'Repackages without conversion' : 'Converts for this player') : 'Original file');
     if (via) {
-      speed(origin, data.linkMbps);
-      stop('This server', data.route === 'converted-here' ? 'Converts' : 'Relays');
+      var local = stop('This server', data.route === 'converted-here' ? 'Converts here'
+        : data.viaHomeLink ? 'Relays over the home network' : 'Relays unchanged');
+      speed(local, data.linkMbps);
     }
     var player = stop('This player', Number.isFinite(data.routeBufferedSeconds) && data.routeBufferedSeconds >= 0
-      ? data.routeBufferedSeconds.toFixed(1) + ' s buffered' : '');
+      ? data.routeBufferedSeconds.toFixed(1) + ' s buffered' : (via ? 'From this server' : 'From the friend'));
     speed(player, data.routeMbps);
     block.appendChild(diagram);
   }
@@ -3316,7 +3356,7 @@
       return;
     }
 
-    var signature = JSON.stringify([rows, connection.data.route, connection.data.copyPlay]);
+    var signature = JSON.stringify([rows, connection.data.route, connection.data.copyPlay, connection.data.viaHomeLink]);
     if (existing && existing.getAttribute('data-signature') === signature) {
       return;
     }
@@ -3968,6 +4008,11 @@
 
   function notePlaybackItem(rawId) {
     var id = normalizeId(rawId);
+    if (id !== connection.item) {
+      clearPlaybackConnection();
+      connection.item = id;
+      scheduleScan();
+    }
     if (!id || !federatedIds.has(id)) {
       if (serverLabelState.itemId) {
         serverLabelState.itemId = null;
@@ -3997,10 +4042,11 @@
     }
 
     serverLabelState.nameRequestedFor = id;
-    federationFetch('/Plugins/Federation/Playback/Connection', { credentials: 'same-origin' })
+    var epoch = sessionEpoch;
+    federationFetch('/Plugins/Federation/Playback/Connection', { credentials: 'same-origin', cache: 'no-store' })
       .then(function (res) { return res.ok ? res.json() : null; })
       .then(function (data) {
-        if (!data || data.federated === false || serverLabelState.itemId !== id) {
+        if (epoch !== sessionEpoch || !data || data.federated === false || serverLabelState.itemId !== id) {
           return;
         }
 
@@ -4405,8 +4451,11 @@
 
     recoveryClear();
     cancelCatalog();
-    connection.panel = connection.data = connection.pending = null;
-    routeTelemetry.samples.length = 0;
+    clearPlaybackConnection();
+    connection.item = '';
+    serverLabelState.itemId = null;
+    serverLabelState.name = '';
+    hideServerLabel();
     document.querySelectorAll('.federation-stats').forEach(function (node) { node.remove(); });
     clearTimeout(catalogEventTimer);
     catalogEventTimer = null;

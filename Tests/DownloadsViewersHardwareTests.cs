@@ -247,7 +247,10 @@ public class DownloadsViewersHardwareTests
         FederationPlaybackRoutes.UtcNow = () => now;
         try
         {
+            FederationPlaybackRoutes.Record("session-1", FederatedRoute.FriendConverts, true);
+            Assert.True(FederationPlaybackRoutes.UsesHomeLink("session-1"));
             FederationPlaybackRoutes.Record(" session-1 ", FederatedRoute.Direct);
+            Assert.False(FederationPlaybackRoutes.UsesHomeLink("session-1"));
             Assert.Equal(FederatedRoute.Direct, FederationPlaybackRoutes.Get("session-1"));
             FederationPlaybackRoutes.Forget("session-1");
             Assert.Null(FederationPlaybackRoutes.Get("session-1"));

@@ -232,8 +232,12 @@ namespace Jellyfin.Plugin.Federation.Services
                 return;
             }
 
-            FederationPlaybackRoutes.Record(playSessionId, FederatedRoute.FriendConverts);
-            FederationPlaybackRoutes.RecordCopyPlay(playSessionId, handoff.CopyPlay);
+            void RecordDelivery(Handoff delivered)
+            {
+                _handoffs.Record(playSessionId, delivered.ServerId);
+                FederationPlaybackRoutes.Record(playSessionId, FederatedRoute.FriendConverts, delivered.ViaLink);
+                FederationPlaybackRoutes.RecordCopyPlay(playSessionId, delivered.CopyPlay);
+            }
             if (path.Kind == RemoteMediaKind.HlsMaster)
             {
                 FirstSegmentTiming.RecordPlaylist(playSessionId);
@@ -252,7 +256,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 if (path.StartsWork)
                 {
-                    _handoffs.Record(playSessionId, handoff.ServerId);
+                    RecordDelivery(handoff);
                 }
 
                 // The URL carries an item-scoped token; never log it.
@@ -317,7 +321,7 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 if (path.StartsWork)
                 {
-                    _handoffs.Record(playSessionId, handoff.ServerId);
+                    RecordDelivery(handoff);
                 }
 
                 fetched = await WithStandbyAsync(context, path, handoff, fetched, relayPrefix, playSessionId).ConfigureAwait(false);
@@ -727,33 +731,20 @@ namespace Jellyfin.Plugin.Federation.Services
             var clientScheme = FederationDirectStreamRedirectFilter.RequestScheme(request);
             var playerSeesPeer = !path.FetchedByReceiver || path.Kind is RemoteMediaKind.HlsMaster or RemoteMediaKind.HlsVariant;
 
-            // A viewer on this home's network, with the direct link to the friend
-            // up: the player fetches from this server, which gets the video over
-            // the link (home download speed; never the home upload). Others go
-            // straight to the friend as before.
-            var viaLink = _directLinks?.IsConnected(server.Id) == true
-                && DirectLink.DirectLinkRelay.IsHomeViewer(context.HttpContext, _network);
-            var playerBase = viaLink ? DirectLink.DirectLinkRelay.PlayerBase(request.PathBase.Value, server.Id) : peerBase;
-            if (playerSeesPeer
-                && !viaLink
-                && string.Equals(clientScheme, "https", StringComparison.OrdinalIgnoreCase)
-                && !peerBase.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            // A connected server-to-server link is useful for fetching playlists,
+            // but should not pull every video segment through the receiver. Only
+            // send a home player through it if the owner is unreachable directly.
+            var reachable = !playerSeesPeer || PlayerReach.CanOpenHandoff(peerBase, clientScheme, context.HttpContext.Connection.RemoteIpAddress);
+            if (playerSeesPeer && reachable && IsBrowser(request)
+                && BrowserPlaybackHeaders.Origin(BrowserPlaybackHeaders.OwnOrigin() ?? $"{clientScheme}://{request.Host.Value}") is { } playerOrigin)
             {
-                // A browser on https refuses http media (mixed content), and some
-                // players refuse a redirect that changes scheme.
-                return null;
+                reachable = await BrowserPlaybackHeaders.ConvertedProblemAsync(server, peerBase, playerOrigin, _logger).ConfigureAwait(false) == null;
             }
 
-            if (playerSeesPeer
-                && !viaLink
-                && IsBrowser(request)
-                && BrowserPlaybackHeaders.Origin(BrowserPlaybackHeaders.OwnOrigin() ?? $"{clientScheme}://{request.Host.Value}") is { } playerOrigin
-                && await BrowserPlaybackHeaders.ConvertedProblemAsync(server, peerBase, playerOrigin, _logger).ConfigureAwait(false) != null)
-            {
-                // A web-server header (the friend's or ours) would make the browser
-                // refuse every segment; converted here, the video stays on this site.
-                return null;
-            }
+            var viaLink = !reachable && _directLinks?.IsConnected(server.Id) == true
+                && DirectLink.DirectLinkRelay.IsHomeViewer(context.HttpContext, _network);
+            if (!reachable && !viaLink) return null;
+            var playerBase = viaLink ? DirectLink.DirectLinkRelay.PlayerBase(request.PathBase.Value, server.Id) : peerBase;
 
             // A grant refresh or header check may have outlived the sharing rule.
             if (_federationManager.GetServer(source.ServerId) is not { Enabled: true } current

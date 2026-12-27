@@ -108,6 +108,23 @@ public class FederationDirectStreamRedirectFilterTests
         Assert.Equal("no-referrer", harness.Response.Headers["Referrer-Policy"].ToString());
     }
 
+    [Theory]
+    [InlineData("GetAudioStream")]
+    [InlineData("GetAudioStreamByContainer")]
+    public async Task StaticMusicGoesStraightToTheOwnerWhileNegotiationStaysLocal(string action)
+    {
+        var harness = new Harness { Audio = true, Action = action };
+        harness.Sources[0].Path = PeerUrl + "&audio=true";
+        var (result, next) = await harness.RunAsync();
+        Assert.False(next);
+        Assert.Equal(PeerUrl + "&audio=true", Assert.IsType<RedirectResult>(result).Url);
+        harness.Static = false;
+        Assert.True((await harness.RunAsync()).NextCalled);
+        harness.Static = true;
+        harness.UserCanSeeItem = false;
+        Assert.True((await harness.RunAsync()).NextCalled);
+    }
+
     [Fact]
     public async Task AnonymousRequest_IsLeftToJellyfin()
     {
@@ -165,6 +182,8 @@ public class FederationDirectStreamRedirectFilterTests
 
         public string? MediaSourceId { get; set; }
 
+        public bool Audio { get; set; }
+
         public string Action { get; set; } = "GetVideoStream";
 
         public List<MediaSourceInfo> Sources { get; } = new() { Direct() };
@@ -175,7 +194,8 @@ public class FederationDirectStreamRedirectFilterTests
 
         public async Task<(IActionResult? Result, bool NextCalled)> RunAsync()
         {
-            var item = new Movie { Id = Guid.NewGuid() };
+            BaseItem item = Audio ? new MediaBrowser.Controller.Entities.Audio.Audio() : new Movie();
+            item.Id = Guid.NewGuid();
             if (Federated)
             {
                 item.ProviderIds = new Dictionary<string, string> { ["FederationKey"] = "Movies/imdb/tt1" };
@@ -208,7 +228,7 @@ public class FederationDirectStreamRedirectFilterTests
             http.Request.Scheme = "https";
             var descriptor = new ActionDescriptor
             {
-                RouteValues = new Dictionary<string, string?> { ["controller"] = "Videos", ["action"] = Action }
+                RouteValues = new Dictionary<string, string?> { ["controller"] = Audio ? "Audio" : "Videos", ["action"] = Action }
             };
             var arguments = new Dictionary<string, object?>
             {

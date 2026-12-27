@@ -2595,19 +2595,24 @@ function makePlayerStats(connection) {
   );
   const calls = [];
   dom.window.ApiClient = { getCurrentUser: () => Promise.resolve({ Policy: { IsAdministrator: false } }), accessToken: () => 'test-token' };
-  dom.window.fetch = (url) => {
+  const intervals = [];
+  dom.window.ApiClient.getPlaybackInfo = () => Promise.resolve({});
+  dom.window.fetch = (url, options) => {
     const u = String(url);
     calls.push(u);
     let data = {};
     if (u.includes('ClientCatalog')) data = { items: {}, unavailableIds: [] };
     if (u.includes('ClientSettings')) data = { showFederatedCloudBadges: false };
-    if (u.includes('/Playback/Connection')) data = connection;
+    if (u.includes('/Playback/Connection')) {
+      if (typeof connection === 'function') return connection(options);
+      data = connection;
+    }
     return Promise.resolve({ ok: true, json: () => Promise.resolve(data) });
   };
-  dom.window.setInterval = () => 0;
+  dom.window.setInterval = fn => intervals.push(fn);
   dom.window.requestAnimationFrame = (callback) => dom.window.setTimeout(callback, 0);
   dom.window.eval(badgeScript);
-  return { dom, calls };
+  return { dom, calls, intervals };
 }
 
 test('Playback Info gets a Federation block for friends\' titles, and keeps it across re-renders', async () => {
@@ -2651,7 +2656,7 @@ test('Playback Info gets a Federation block for friends\' titles, and keeps it a
     ['Conversion reason', 'VideoCodecNotSupported'],
     ['Placement reason', 'Friend converts (full hardware conversion)'],
     ['Round trip', '42 ms'],
-    ['Server route speed', '87 Mbps'],
+    ['Between servers', '87 Mbps'],
     ['Bitrate cap', '20 Mbps'],
     ['friend-a converts with', 'RX 6600 + Ryzen 5 (12 threads); hardware encodes H264, HEVC'],
     ['Also on', 'slow-peer']
@@ -3525,4 +3530,66 @@ test('Playback Info traces only confirmed stream legs and keeps link and device 
     assert.ok(diagram.textContent.includes(action));
     assert.match(diagram.textContent, /This player.*8.0 s buffered.*26 Mbps/);
   }
+});
+
+test('Playback Info drops old episodes and signed-out responses, even with the same panel open', async t => {
+  const requests = [];
+  const { dom, intervals } = makePlayerStats(options => new Promise(resolve => requests.push({
+    signal: options.signal,
+    finish: (id, friend) => resolve({ ok: true, json: async () => ({ itemId: id, friend, federated: true, route: 'relay' }) })
+  })));
+  const w = dom.window;
+  t.after(() => w.close());
+  await settleMany();
+  await w.ApiClient.getPlaybackInfo(itemId);
+  await settleMany();
+  assert.equal(requests[0].signal.aborted, true);
+  requests[1].finish(itemId, 'New friend');
+  requests[0].finish(localItemId, 'Old friend');
+  await settleMany();
+  assert.match(w.document.body.textContent, /New friend/);
+  assert.doesNotMatch(w.document.body.textContent, /Old friend/);
+  await w.ApiClient.getPlaybackInfo(localItemId);
+  await settleMany();
+  assert.equal(w.document.querySelector('.federation-stats'), null);
+  w.ApiClient.accessToken = () => null;
+  intervals.find(fn => fn.name === 'watchSession')();
+  assert.equal(requests[2].signal.aborted, true);
+  requests[2].finish(localItemId, 'Last viewer');
+  await settleMany();
+  assert.equal(w.document.querySelector('.federation-stats'), null);
+});
+
+test('a stalled connection lookup expires, then playback info retries and distinguishes unknown speeds', async t => {
+  let first, expire;
+  const { dom, intervals } = makePlayerStats(options => {
+    if (!first) { first = options.signal; return new Promise(() => {}); }
+    return Promise.resolve({ ok: true, json: async () => ({
+      federated: true, route: 'friend-converts', copyPlay: true, friend: 'Cabin', routeMbps: 0,
+      linkMbps: 100, friendHardware: 'CPU', playMethod: 'Transcode'
+    }) });
+  });
+  t.after(() => dom.window.close());
+  const w = dom.window, timeout = w.setTimeout.bind(w);
+  w.setTimeout = (fn, ms) => ms === 8000 ? (expire = fn, 100000) : timeout(fn, ms);
+  await settleMany();
+  expire();
+  assert.equal(first.aborted, true);
+  w.Date.now = () => Date.now() + 4000;
+  intervals.find(fn => fn.name === 'scheduleScan')();
+  await settleMany();
+  const diagram = w.document.querySelector('.federation-route').textContent;
+  assert.match(diagram, /Repackages without conversion/);
+  assert.match(diagram, /Speed not measured/);
+  assert.doesNotMatch(diagram, /Mbps/);
+  assert.doesNotMatch(w.document.body.textContent, /converts with|Transcode/);
+});
+
+test('owner conversion over a home link includes the receiving server in Playback Info', async t => {
+  const { dom } = makePlayerStats({ federated: true, friend: 'Cabin', route: 'friend-converts', viaHomeLink: true });
+  t.after(() => dom.window.close());
+  await settleMany();
+  const diagram = dom.window.document.querySelector('.federation-route');
+  assert.equal(diagram.querySelectorAll('strong').length, 3);
+  assert.match(diagram.textContent, /Cabin.*Converts.*This server.*home network.*This player/);
 });

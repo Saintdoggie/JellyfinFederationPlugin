@@ -264,3 +264,50 @@ test('a slow availability check cannot hide an online friend after a later resca
     await settle();
     assert.equal(q('[data-server-health]').textContent, 'Online');
 });
+
+test('Connection explains the selected route immediately and writes only explicit choices', async t => {
+    const { q, w, calls } = await page(t, () => snapshot, {
+        Configuration: () => ({ RemoteServers: [{ Id: id, Kind: 0, Enabled: true, StreamingMode: 1, Name: 'North', Url: 'https://north.example' }] })
+    });
+    const updates = () => calls.filter(c => c.route === 'Servers/' + id && c.options.method === 'PUT');
+    q('[data-fed-action="manage-friend"]').click();
+    q('[data-section="connection"]').click();
+    const mode = q('.fedSrvMode');
+    const guide = q('#' + mode.getAttribute('aria-describedby'));
+    assert.equal(mode.value, '1');
+    assert.equal(updates().length, 0);
+    assert.match(guide.textContent, /Friend → This server → Player/);
+    assert.match(mode.options[0].textContent, /Direct \(recommended\)/);
+    mode.value = '0';
+    mode.dispatchEvent(new w.Event('change', { bubbles: true }));
+    assert.match(guide.textContent, /Friend → Player/);
+    assert.match(guide.textContent, /Private addresses/);
+    assert.match(q('.fed-route-choice').textContent, /fallback only when permitted/);
+    await settle();
+    assert.deepEqual(updates().map(c => JSON.parse(c.options.body).StreamingMode), [0]);
+    mode.value = '1';
+    mode.dispatchEvent(new w.Event('change', { bubbles: true }));
+    assert.match(guide.textContent, /relays every stream/);
+    await settle();
+    assert.deepEqual(updates().map(c => JSON.parse(c.options.body).StreamingMode), [0, 1]);
+});
+
+test('paired, Flex and Plex connections offer no unsupported direct mode and Companion stays separate', async t => {
+    const { q, w, calls } = await page(t, () => snapshot, {
+        Configuration: () => ({ RemoteServers: [
+            { Id: 'pair', Name: 'Pair', Kind: 0, Paired: true, Enabled: true, StreamingMode: 1 },
+            { Id: 'plex', Name: 'Plex', Kind: 1, Enabled: true },
+            { Id: 'flex', Name: 'Flex', Kind: 3, Enabled: true },
+            { Id: 'companion', Name: 'Companion', Kind: 2, Enabled: true }
+        ] })
+    });
+    const servers = () => [...w.document.querySelectorAll('#fedFriendList .fed-server')];
+    assert.equal(servers().length, 3);
+    for (let i = 0; i < 3; i++) {
+        q('[data-fed-action="manage-friend"][data-i="' + i + '"]').click();
+        servers()[i].querySelector('[data-section="connection"]').click();
+        assert.equal(servers()[i].querySelector('.fedSrvMode'), null);
+        assert.match(servers()[i].textContent, i === 2 ? /Private Flex/ : /Proxy required/);
+    }
+    assert.ok(!calls.some(c => c.options.method === 'PUT'));
+});

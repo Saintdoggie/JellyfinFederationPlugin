@@ -117,6 +117,14 @@ namespace Jellyfin.Plugin.Federation.Services
             return c[0] == f[0] && c[1] == f[1] && c[2] == f[2];
         }
 
+        // Never put a private address outside the viewer's network or an HTTP
+        // segment on an HTTPS page. Header compatibility is checked separately.
+        internal static bool CanOpenHandoff(string owner, string clientScheme, IPAddress? client)
+            => Uri.TryCreate(owner, UriKind.Absolute, out var address)
+                && (address.Scheme == Uri.UriSchemeHttps
+                    || (address.Scheme == Uri.UriSchemeHttp && string.Equals(clientScheme, "http", StringComparison.OrdinalIgnoreCase)))
+                && PlayerCanOpen(owner, client);
+
         private static bool IsTailscale(byte[] b) => b[0] == 100 && b[1] >= 64 && b[1] <= 127;
     }
 }

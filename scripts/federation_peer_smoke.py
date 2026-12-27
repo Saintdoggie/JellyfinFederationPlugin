@@ -245,7 +245,12 @@ def smoke():
             path = urllib.parse.urlsplit(info['MediaSources'][0]['Path'])
             qa.check('/Plugins/Federation/DirectStream/' in path.path and
                      urllib.parse.parse_qs(path.query).get('audio') == ['true'], 'Missing original audio gateway')
-            route = path.path + '?' + path.query
+            status, redirect, _ = no_redirect(base, f'/Audio/{song_id}/stream?Static=true', viewer)
+            qa.check(status in (302, 307), f'Expected direct audio redirect, received HTTP {status}')
+            location = urllib.parse.urlsplit(redirect['Location'])
+            qa.check(location.netloc == path.netloc and location.path == path.path
+                     and urllib.parse.parse_qs(location.query).get('audio') == ['true'], 'Wrong direct audio destination')
+            route = location.path + '?' + location.query
             expected = track.read_bytes()
             status, _, full = no_redirect(source_base, route, {})
             qa.check(status == 200 and full == expected, 'Original audio bytes differ')
@@ -432,8 +437,13 @@ def smoke():
         qa.check(qa.request(source_base, f'/Plugins/Federation/Friends/{source_friend}/RemoteUserRule', source_admin,
             {'RemoteUserId':viewer_id,'Mode':'AllLibraries'})['success'], 'Viewer restore failed')
         qa.wait_for(lambda: viewer_sees() == (1, 1, 1) or None, 'Unblocked viewer did not get the title back')
-        policy = qa.request(base, f'/Users/{viewer_id}', admin)['Policy']
-        qa.check(not any(t.startswith('federation-hidden-') for t in policy.get('BlockedTags') or []), 'Hide tag left on an unrestricted viewer')
+        # The catalog and the Jellyfin policy are updated by separate async
+        # steps. A restored listing can appear just before the policy write.
+        def policy_restored():
+            policy = qa.request(base, f'/Users/{viewer_id}', admin)['Policy']
+            return not any(t.startswith('federation-hidden-') for t in policy.get('BlockedTags') or [])
+        qa.wait_for(policy_restored, 'Hide tag left on an unrestricted viewer', seconds=5)
+        qa.check(viewer_sees() == (1, 1, 1), 'Title disappeared after policy cleanup')
         print('PEER PASS: friend per-user block/per-item block hide the title from that user only (list, search, Latest, direct id) and restore', flush=True)
         stage = 'friend unshares the library'
         qa.check(qa.request(source_base, f'/Plugins/Federation/Friends/{source_friend}/Sharing', source_admin, {'ShareAll':False,'FolderIds':[]})['success'], 'Unshare failed')

@@ -92,6 +92,20 @@ are also retained while the add-in is absent, but those sources cannot refresh o
 Manage a friend from the Friends tab to change what they can see, set per-viewer rules, or
 adjust connection settings.
 
+## How Direct playback works
+
+For ordinary Jellyfin friends, leave **Streaming mode** on **Direct**. The
+player fetches the original from the server holding the file whenever possible.
+If the player needs another format, that server can repackage or convert the
+stream and send the media straight to the device. Your server still coordinates
+sign-in, playback and playlists.
+
+An active server-to-server link is a fallback for a home player that cannot reach
+the owner directly. If a compatible stream is unavailable from the owner, local
+conversion remains subject to your conversion settings. A private address or an
+incompatible network can require a relay. Explicit Proxy settings, paired servers
+and private account integrations retain their existing routing.
+
 ## Browsing and comparing libraries
 
 In Jellyfin Web, use **Friends only** to browse imported titles from direct friends.

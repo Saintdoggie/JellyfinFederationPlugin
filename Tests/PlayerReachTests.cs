@@ -9,6 +9,16 @@ namespace Jellyfin.Plugin.Federation.Tests;
 public class PlayerReachTests
 {
     [Theory]
+    [InlineData("https://friend.example", "https", "198.51.100.7", true)]
+    [InlineData("https://friend.example", "http", "198.51.100.7", true)]
+    [InlineData("http://friend.example", "https", "198.51.100.7", false)]
+    [InlineData("http://192.168.1.20:8096", "http", "192.168.1.9", true)]
+    [InlineData("http://192.168.1.20:8096", "http", "198.51.100.7", false)]
+    [InlineData("not a URL", "https", "198.51.100.7", false)]
+    public void OwnerSegmentAddressesMustBeReachable(string owner, string scheme, string client, bool expected)
+        => Assert.Equal(expected, PlayerReach.CanOpenHandoff(owner, scheme, IPAddress.Parse(client)));
+
+    [Theory]
     [InlineData("https://friend.example", false)]
     [InlineData("http://203.0.113.9:8096", false)]
     [InlineData("https://box.tail1234.ts.net", false)]

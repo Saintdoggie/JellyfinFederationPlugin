@@ -8,13 +8,16 @@ namespace Jellyfin.Plugin.Federation.Services
     {
         private static readonly TimeSpan Lifetime = TimeSpan.FromHours(12);
         private const int MaxSessions = 2048;
-        private static readonly ConcurrentDictionary<string, (string Route, DateTime SeenUtc)> Routes = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, (string Route, DateTime SeenUtc, bool ViaLink)> Routes = new(StringComparer.OrdinalIgnoreCase);
 
         private static readonly ConcurrentDictionary<string, DateTime> CopyPlays = new(StringComparer.OrdinalIgnoreCase);
 
         internal static Func<DateTime> UtcNow { get; set; } = () => DateTime.UtcNow;
 
         public static void Record(string? playSessionId, string route)
+            => Record(playSessionId, route, false);
+
+        internal static void Record(string? playSessionId, string route, bool viaLink)
         {
             var key = Normalize(playSessionId);
             if (key == null || !IsKnown(route))
@@ -24,7 +27,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
             var now = UtcNow();
             Prune(now);
-            Routes[key] = (route, now);
+            Routes[key] = (route, now, viaLink);
         }
 
         public static string? Get(string? playSessionId)
@@ -43,6 +46,10 @@ namespace Jellyfin.Plugin.Federation.Services
 
             return observed.Route;
         }
+
+        internal static bool UsesHomeLink(string? playSessionId)
+            => Normalize(playSessionId) is { } key && Routes.TryGetValue(key, out var observed)
+                && observed.ViaLink && UtcNow() - observed.SeenUtc <= Lifetime;
 
         public static void Forget(string? playSessionId)
         {
