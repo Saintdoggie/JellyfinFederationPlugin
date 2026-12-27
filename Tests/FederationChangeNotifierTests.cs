@@ -209,6 +209,36 @@ public sealed class FederationChangeNotifierTests : IDisposable
         stopping.Cancel();
     }
 
+    [Fact]
+    public async Task OrdinaryChangesDuringImportGetOneTrailingPass()
+    {
+        using var stop = new CancellationTokenSource();
+        var sync = CreateSyncService();
+        sync.NotifiedSyncSpacing = TimeSpan.Zero;
+        var calls = 0;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var trailing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        sync.NotifiedSyncOverride = async (_, ct) =>
+        {
+            if (Interlocked.Increment(ref calls) == 1)
+            {
+                started.SetResult();
+                await release.Task.WaitAsync(ct);
+            }
+            else trailing.TrySetResult();
+            return new SyncResult { Success = true };
+        };
+        Assert.True(sync.OnFriendCatalogChanged("changed", stop.Token));
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        for (var i = 0; i < 10; i++) Assert.False(sync.OnFriendCatalogChanged("changed", stop.Token));
+        release.SetResult();
+        await trailing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(100);
+        stop.Cancel();
+        Assert.Equal(2, calls);
+    }
+
     private static FederationSyncService CreateSyncService()
     {
         var factory = new Mock<IRemoteServerClientFactory>();

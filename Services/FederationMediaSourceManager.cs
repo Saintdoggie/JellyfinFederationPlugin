@@ -55,6 +55,8 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             var sources = await _inner.GetPlaybackMediaSources(item, user, allowMediaProbe, enablePathSubstitution, cancellationToken).ConfigureAwait(false);
             sources = PreferProviderSources(item, sources);
+            if (item != null && user != null && sources != null)
+                PlaybackContinuity.ApplyTracks(_httpContextAccessor?.HttpContext, user, item.Id, sources);
             UsePlayableDefaultSound(item, sources, FederationPlaybackProfileFilter.Get(_httpContextAccessor?.HttpContext));
             Tune(item, sources);
             return sources;

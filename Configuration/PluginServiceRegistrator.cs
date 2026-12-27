@@ -37,6 +37,8 @@ namespace Jellyfin.Plugin.Federation.Configuration
             serviceCollection.AddSingleton<FederationBandwidthAllocator>();
             serviceCollection.AddSingleton<AdaptiveSourceRanking>();
             serviceCollection.AddPlaybackRecovery();
+            serviceCollection.AddSingleton<PlaybackContinuity>();
+            serviceCollection.AddHostedService(sp => sp.GetRequiredService<PlaybackContinuity>());
             serviceCollection.AddSingleton<AdaptivePreparationGate>();
             serviceCollection.AddSingleton<FederationLibraryManager>();
             serviceCollection.AddSingleton<FederationArtworkService>();

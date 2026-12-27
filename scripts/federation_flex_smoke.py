@@ -220,6 +220,10 @@ def smoke():
 
         stage = 'initial viewer TV navigation and originals'
         initial_ids = watch_tv()
+        imports = qa.request(base, '/Items?Recursive=true&IncludeItemTypes=Movie,Series&SortBy=DateCreated,SortName&SortOrder=Descending,Ascending&Limit=18&federationFriends=imports', viewer)
+        qa.check([item['Id'] for item in imports['Items']] == [initial_ids['show']], 'Flex shelf must contain the playable show exactly once')
+        catalog = qa.request(base, '/Plugins/Federation/ClientCatalog', viewer)
+        qa.check(catalog.get('recentImports') and catalog.get('hasFlex') and ip not in json.dumps(catalog), 'Missing or unsafe Flex shelf data')
         stage = 'disabled account blocks existing episode URLs'
         # Exercise path removal and restoration through the supported service,
         # never by editing Jellyfin's database or manufacturing signed URLs.
@@ -265,7 +269,11 @@ def smoke():
         attempts = 0
         qa.request(source_base, '/Library/Refresh', source_admin, method='POST', expected=204)
         qa.wait_for(scanned, 'New TV episode did not scan')
-        refresh()
+        stage = 'background Flex discovery without a manual refresh'
+        def discovered():
+            return len(qa.request(base, '/Items?Recursive=true&IncludeItemTypes=Episode', viewer)['Items']) == len(originals)
+        qa.wait_for(discovered, 'New Flex episode did not arrive in the background', seconds=270)
+        print('FLEX PASS: latest episode imported automatically while the full snapshot was still fresh', flush=True)
         expanded_ids = watch_tv()
         qa.check(initial_ids.items() <= expanded_ids.items() and (2, 2) in expanded_ids, 'Refresh lost existing TV IDs')
         refresh()

@@ -19,7 +19,7 @@ Back up the Jellyfin configuration, database and Federation plugin data before u
 Flex connects a stock Jellyfin account rather than a Federation friend. Use a dedicated non-admin account and select only the libraries you want imported. [Flex transport](docs/FLEX-TRANSPORT.md) explains the optional outbound proxy. Proxy playback keeps the account credentials off the player; it does not hide the receiver’s network address from the source unless you configure a separate egress route.
 
 - Flex-only movies and shows without real posters stay in the incoming catalog but are hidden from library grids. Their episodes, local copies and titles shared by another source are not filtered for missing posters.
-- Automatic refreshes reuse a successful Flex snapshot for six hours when the account, mappings, import settings and cache still match. A manual refresh bypasses that delay. Check sync status before retrying a large library.
+- Flex checks the 12 newest movie, show and episode IDs in each selected library about every two minutes. A change starts a background refresh of the affected library mapping, including sibling folders from that account. A normal scheduled scan can reuse a matching snapshot for up to six hours. Manual refresh bypasses that delay. Check sync status before retrying a large library.
 - The first import after upgrading may take time. Do not remove and re-add the server to retry it.
 
 ## Features
@@ -108,16 +108,39 @@ and private account integrations retain their existing routing.
 
 ## Browsing and comparing libraries
 
-In Jellyfin Web, use **Friends only** to browse imported titles from direct friends.
-Choose a server by name to include titles you both own. **All** returns to the full
-library. The same choice applies to search and the standard home rows.
+In Jellyfin Web, **All** combines local and imported titles. **Friends only**
+shows imports without local cards. With a Flex account, this tab is **Imported**
+and includes Flex too. Choose a server to see the titles you both own.
+Search and the standard home rows follow the same selection.
+
+**New from friends** appears on Home for enabled friends. With Flex, **New from
+your servers** combines incoming movies and shows in one row. Jellyfin applies
+your library permissions and ratings before displaying the row. Offline sources
+are marked and their unavailable titles can return when they reconnect.
+
+Open a movie to see **Other editions** where a different cut has a matching
+provider ID. Each cut keeps its own playback history. Multiple encodings of the
+same cut stay in the version picker. Manual poster choices are preserved.
+
+In **Libraries**, review **Suggested matches** and choose **Select matches**
+to stage compatible libraries together. Nothing is imported until you save.
+The connection map in **Federation health** shows server measurements only.
+
+Enable **Pick the best copy** under playback settings for device-aware ranking.
+After playback advances, comparable choices can prefer the same version on
+resume or the same server for the next numbered episode in a season. Hints are
+private to the account and device, last up to 24 hours and clear on restart.
+Jellyfin’s remember-track settings and explicit choices take precedence.
+Regular sources remain ahead of Flex in automatic selection. Flex stays
+proxied so its account credentials stay off the device.
 
 Apps that display Jellyfin version counts can show available movie and episode
 copies on cards. Open a title to choose a version. Web uses the Video selector.
 Friends’ Popular and Favorites cards show your own watch progress. During
 playback, **Playback Info → Federation** shows the confirmed path from the
 friend to the player, including any relay or conversion. Speed and buffer
-figures appear when the server has measurements.
+figures appear when the server has measurements. Playback advice explains
+common format, subtitle and bandwidth issues without changing your settings.
 
 In **Federation → Friends → Library comparison**, compare imported movies, shows,
 overlap and known 4K copies. Counts include offline direct friends and exclude local

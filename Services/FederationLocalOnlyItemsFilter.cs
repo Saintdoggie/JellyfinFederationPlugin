@@ -79,10 +79,11 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             var origin = context.HttpContext.Request.Query[OriginParameter].FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
             // Separate flag so a friend can have any display name.
-            var friendsOnly = context.HttpContext.Request.Query["federationFriends"] == "1";
+            var includeFlex = context.HttpContext.Request.Query["federationFriends"] == "imports";
+            var friendsOnly = includeFlex || context.HttpContext.Request.Query["federationFriends"] == "1";
             if (IsHomeRow(context))
             {
-                await AnswerHomeRowAsync(context, next, origin?.Trim(), friendsOnly).ConfigureAwait(false);
+                await AnswerHomeRowAsync(context, next, origin?.Trim(), friendsOnly, includeFlex).ConfigureAwait(false);
                 return;
             }
 
@@ -96,7 +97,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     var onServer = ItemIdsOnServer(
                         origin?.Trim(),
                         context.ActionArguments.TryGetValue("parentId", out var parent) ? parent as Guid? : null,
-                        context.ActionArguments.TryGetValue("includeItemTypes", out var kinds) ? kinds as BaseItemKind[] : null, friendsOnly);
+                        context.ActionArguments.TryGetValue("includeItemTypes", out var kinds) ? kinds as BaseItemKind[] : null, friendsOnly, includeFlex);
                     var ids = NarrowTo(context.ActionArguments["ids"] as Guid[], onServer);
                     context.ActionArguments["ids"] = ids;
 
@@ -174,7 +175,7 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 try
                 {
-                    if (HomeRowRule(origin?.Trim(), false, friendsOnly: friendsOnly) is { } keep)
+                    if (HomeRowRule(origin?.Trim(), false, friendsOnly: friendsOnly, includeFlex: includeFlex) is { } keep)
                     {
                         var items = NarrowRow(found.Items, keep, null);
                         answer.Value = new MediaBrowser.Model.Querying.QueryResult<BaseItemDto>(found.StartIndex, items.Count, items);
@@ -373,7 +374,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// Every title of the asked kinds, under the asked library, that the named
         /// server has: shown from it, or owned here and also held there.
         /// </summary>
-        internal Guid[] ItemIdsOnServer(string? serverName, Guid? parentId, BaseItemKind[]? kinds, bool friendsOnly = false)
+        internal Guid[] ItemIdsOnServer(string? serverName, Guid? parentId, BaseItemKind[]? kinds, bool friendsOnly = false, bool includeFlex = false)
         {
             var config = Settings();
             var cache = CacheOverride ?? _federation?.Cache;
@@ -384,7 +385,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
             var serverIds = (config.RemoteServers ?? new List<Configuration.RemoteServer>())
                 .Where(s => friendsOnly
-                    ? FriendLibrary.Direct(s) && !IsOffline(s.Id)
+                    ? (FriendLibrary.Direct(s) || (includeFlex && s.Enabled && FlexPrivacy.IsFlex(s))) && !IsOffline(s.Id)
                     : s.Enabled && !LinkCatalog.IsHiddenLinkedSource(s)
                         && string.Equals((s.Name ?? string.Empty).Trim(), serverName, StringComparison.OrdinalIgnoreCase))
                 .Select(s => s.Id)
@@ -442,14 +443,14 @@ namespace Jellyfin.Plugin.Federation.Services
         /// row is cut back to the length the page wanted. The browser used to hide
         /// those cards, which left short rows and showed apps the unfiltered list.
         /// </summary>
-        private async Task AnswerHomeRowAsync(ActionExecutingContext context, ActionExecutionDelegate next, string? origin, bool friendsOnly)
+        private async Task AnswerHomeRowAsync(ActionExecutingContext context, ActionExecutionDelegate next, string? origin, bool friendsOnly, bool includeFlex)
         {
             Func<BaseItemDto, bool>? keep = null;
             int? wanted = null;
             try
             {
                 var localOnly = AsksForLocalOnly(context.HttpContext.Request.Query["ExcludeItemTags"]);
-                keep = HomeRowRule(origin, localOnly, CanContainPosters(context), friendsOnly);
+                keep = HomeRowRule(origin, localOnly, CanContainPosters(context), friendsOnly, includeFlex);
                 // Only Latest is unpaged. Pulling matches from the next window
                 // of Next Up or Resume repeats them when the client advances.
                 var widen = context.ActionDescriptor.RouteValues["controller"] == "UserLibrary";
@@ -512,7 +513,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// nothing whose every server is offline. An episode or a track goes by its
         /// show or album. Null when there is nothing to take out.
         /// </summary>
-        internal Func<BaseItemDto, bool>? HomeRowRule(string? origin, bool localOnly, bool checkPosters = true, bool friendsOnly = false)
+        internal Func<BaseItemDto, bool>? HomeRowRule(string? origin, bool localOnly, bool checkPosters = true, bool friendsOnly = false, bool includeFlex = false)
         {
             var unavailable = UnavailableItemIds();
             var coverless = checkPosters ? CoverlessFlexIds() : new HashSet<Guid>();
@@ -520,7 +521,7 @@ namespace Jellyfin.Plugin.Federation.Services
             HashSet<Guid>? shownFromElsewhere = null;
             if (friendsOnly || !string.IsNullOrEmpty(origin))
             {
-                onServer = ItemIdsOnServer(origin, null, null, friendsOnly).ToHashSet();
+                onServer = ItemIdsOnServer(origin, null, null, friendsOnly, includeFlex).ToHashSet();
             }
             else if (localOnly)
             {

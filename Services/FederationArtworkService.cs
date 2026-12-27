@@ -134,10 +134,22 @@ namespace Jellyfin.Plugin.Federation.Services
         // thumbnail or frame. Keep configured source priority as the tiebreaker.
         internal static int Rank(FederatedCacheEntry entry, FederatedSource source)
         {
-            if (string.IsNullOrWhiteSpace(SourceTag(entry, source))) return 3;
-            if (source.PrimaryImageAspectRatio is not > 0) return 1;
-            return entry.ItemType == "Episode" ? (source.PrimaryImageAspectRatio > 1 ? 0 : 2)
-                : entry.ItemType is "Movie" or "Season" or "Series" ? (source.PrimaryImageAspectRatio < 1 ? 0 : 2) : 1;
+            if (string.IsNullOrWhiteSpace(SourceTag(entry, source))) return 3000;
+            if (source.PrimaryImageAspectRatio is not > 0 or >= 100) return 1000;
+            var ratio = source.PrimaryImageAspectRatio.Value;
+            if (!double.IsFinite(ratio)) return 1000;
+            var goal = entry.ItemType switch
+            {
+                "Episode" => 16d / 9,
+                "Movie" or "Season" or "Series" => 2d / 3,
+                "MusicAlbum" or "Audio" => 1d,
+                _ => 0d
+            };
+            if (goal == 0) return 1000;
+            if ((goal > 1 && ratio <= 1) || (goal < 1 && ratio >= 1)) return 2000;
+            // Compare relative shape, independent of which side needs cropping.
+            // Near-identical artwork keeps the existing priority tiebreaker.
+            return (int)Math.Round(100 * (1 - Math.Min(goal, ratio) / Math.Max(goal, ratio)));
         }
 
         // null = no usable poster here; false = the current cached poster is correct.

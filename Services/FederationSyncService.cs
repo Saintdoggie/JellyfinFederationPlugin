@@ -17,7 +17,7 @@ namespace Jellyfin.Plugin.Federation.Services
     /// from remote servers. A failed server never destroys cached data: stale
     /// entries are only pruned for sources that synced successfully.
     /// </summary>
-    public class FederationSyncService
+    public partial class FederationSyncService
     {
         private readonly ILogger<FederationSyncService> _logger;
         private readonly FederationLibraryManager _federationManager;
@@ -71,7 +71,7 @@ namespace Jellyfin.Plugin.Federation.Services
         // A friend's change notice starts a sync of that friend at most this often.
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _pendingVisibilityRefresh = new(StringComparer.Ordinal);
 
-        internal TimeSpan NotifiedSyncSpacing { get; set; } = TimeSpan.FromMinutes(5);
+        internal TimeSpan NotifiedSyncSpacing { get; set; } = TimeSpan.FromSeconds(45);
 
         internal TimeSpan UrgentNotifiedSyncSpacing { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -99,6 +99,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, CancellationTokenSource> _spacingWaits = new(StringComparer.Ordinal);
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _lastNotifiedSync = new(StringComparer.Ordinal);
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _dirtyFriends = new(StringComparer.Ordinal);
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _pendingNotifiedSync = new(StringComparer.Ordinal);
 
         // How many friends the check phase talks to at once.
@@ -287,6 +288,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
             }
 
+            // An ordinary addition can arrive while we are already importing
+            // the preceding list. Keep one trailing check for the entire burst.
+            if (!urgent) _dirtyFriends[serverId] = 0;
             if (!_pendingNotifiedSync.TryAdd(serverId, 0))
             {
                 return false;
@@ -336,6 +340,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 // Waits out a running sync instead of dropping the notice.
                 for (var attempt = 0; attempt < 60; attempt++)
                 {
+                    _dirtyFriends.TryRemove(serverId, out _);
                     var result = NotifiedSyncOverride != null
                         ? await NotifiedSyncOverride(serverId, stoppingToken).ConfigureAwait(false)
                         : await SyncServerAsync(serverId, stoppingToken).ConfigureAwait(false);
@@ -361,9 +366,12 @@ namespace Jellyfin.Plugin.Federation.Services
             finally
             {
                 _pendingNotifiedSync.TryRemove(serverId, out _);
-                if (_pendingUrgentNotifiedSync.ContainsKey(serverId))
+                if (!stoppingToken.IsCancellationRequested)
                 {
-                    OnFriendCatalogChanged(serverId, stoppingToken, urgent: true);
+                    if (_pendingUrgentNotifiedSync.ContainsKey(serverId))
+                        OnFriendCatalogChanged(serverId, stoppingToken, urgent: true);
+                    else if (_dirtyFriends.TryRemove(serverId, out _))
+                        OnFriendCatalogChanged(serverId, stoppingToken);
                 }
             }
         }
@@ -1229,7 +1237,12 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <summary>
         /// Refreshes a specific server by its ID (refreshes all mappings that use it).
         /// </summary>
-        public async Task<SyncResult> SyncServerAsync(string serverId, CancellationToken cancellationToken = default)
+        public Task<SyncResult> SyncServerAsync(string serverId, CancellationToken cancellationToken = default)
+            => SyncSelectedAsync(serverId, null, cancellationToken);
+
+        // Keep all siblings of a changed Flex library together. The prune key is
+        // (server, mapping), so a single changed folder cannot be synced alone.
+        private async Task<SyncResult> SyncSelectedAsync(string serverId, HashSet<LibraryMapping>? selected, CancellationToken cancellationToken)
         {
             if (!await _syncLock.WaitAsync(0, cancellationToken).ConfigureAwait(false))
             {
@@ -1247,7 +1260,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 var mappings = config!.LibraryMappings?
-                    .Where(m => m.Enabled && (m.RemoteLibrarySources?.Any(s => s.ServerId == serverId) == true || m.RemoteServerIds.Contains(serverId)))
+                    .Where(m => m.Enabled && (selected == null || selected.Contains(m))
+                        && (m.RemoteLibrarySources?.Any(s => s.ServerId == serverId) == true || m.RemoteServerIds.Contains(serverId)))
                     .ToList();
 
                 if (mappings == null || mappings.Count == 0)

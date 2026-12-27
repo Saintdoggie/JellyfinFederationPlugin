@@ -416,6 +416,83 @@ public sealed class PlaybackRecoveryControllerTests : IDisposable
         Assert.Equal(2, (await _provider.GetMediaSources(track, default)).Count());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PlaybackContinuityRechecksBothCopiesBeforePreferringTheLastPlayedVersion(bool flex)
+    {
+        _plugin.Configuration.SmartSourceSelection = true;
+        foreach (var server in _plugin.Configuration.RemoteServers) server.StreamingMode = StreamingMode.Proxy;
+        foreach (var peer in _peers.Values)
+        {
+            var data = peer.Item;
+            data.MediaStreams[0].Height = 1080;
+            data.MediaSources[0].Bitrate = 6000000;
+            data.MediaSources[0].RunTimeTicks = data.RunTimeTicks;
+            data.MediaSources[0].MediaStreams = data.MediaStreams;
+        }
+
+        var authorization = new Mock<IAuthorizationContext>();
+        authorization.Setup(a => a.GetAuthorizationInfo(It.IsAny<HttpContext>())).ReturnsAsync(_auth);
+        var accessor = new Mock<IHttpContextAccessor>();
+        accessor.SetupGet(a => a.HttpContext).Returns(() => _controller.HttpContext);
+        var external = new Mock<IExternalCatalogProvider>();
+        external.SetupGet(p => p.Kind).Returns(ServerKind.JellyfinAccount);
+        external.Setup(p => p.GetMediaSourceAsync(It.IsAny<RemoteServer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((RemoteServer server, string nativeId, CancellationToken ct) => _peers[server.Id].Item.MediaSources[0]);
+        if (flex)
+        {
+            foreach (var server in _plugin.Configuration.RemoteServers) server.Kind = ServerKind.JellyfinAccount;
+            foreach (var source in _entry.GetSourcesSnapshot()) source.NativeId = Guid.NewGuid().ToString("N");
+        }
+        var continuity = new PlaybackContinuity(_events.Object, _handoffs);
+        var provider = new FederationMediaSourceProvider(NullLogger<FederationMediaSourceProvider>.Instance,
+            _manager, accessor.Object, authorization.Object, new RemoteAccessControlService(NullLogger<RemoteAccessControlService>.Instance),
+            new ExternalCatalogRegistry([external.Object]), continuity: continuity);
+        await continuity.StartAsync(default);
+        try
+        {
+            async Task<MediaSourceInfo[]> Ask(string query)
+            {
+                var ctx = _controller.ControllerContext.HttpContext = new DefaultHttpContext();
+                ctx.Request.QueryString = new QueryString(query);
+                FederationPlaybackProfileFilter.Set(ctx, new MediaBrowser.Model.Dlna.DeviceProfile());
+                return (await provider.GetMediaSources(_movie, default)).ToArray();
+            }
+            var first = await Ask("");
+            Assert.Contains("serverId=origin", first[0].Path);
+            Assert.Equal(2, first.Length);
+            PlaybackContinuity.Publish(_controller.HttpContext, new MediaBrowser.Model.MediaInfo.PlaybackInfoResponse
+                { PlaySessionId = "first", MediaSources = first });
+            var session = new SessionInfo(_events.Object, NullLogger.Instance) { UserId = _user.Id, DeviceId = "web", Id = "play" };
+            var play = new PlaybackProgressEventArgs { Session = session, Item = _movie, MediaSourceId = first[1].Id, PlaySessionId = "first" };
+            _events.Raise(s => s.PlaybackStart += null, play);
+            play.PlaybackPositionTicks = 100000000;
+            _events.Raise(s => s.PlaybackProgress += null, play);
+
+            var resume = await Ask("?StartTimeTicks=100000000");
+            Assert.Contains("serverId=alternate", resume[0].Path);
+            Assert.Equal(_movie.Id.ToString("N"), resume[0].Id);
+            if (flex)
+            {
+                Assert.DoesNotContain(".invalid", resume[0].Path);
+                Assert.Contains("/Plugins/Federation/Stream?", resume[0].Path);
+                _plugin.Configuration.RemoteServers[0].Kind = ServerKind.Jellyfin;
+                Assert.Contains("serverId=origin", (await Ask("?StartTimeTicks=100000000"))[0].Path);
+            }
+            var original = FederationMediaSourceProvider.BuildSourceId(_entry.GetSourcesSnapshot()[0]);
+            var named = await Ask("?StartTimeTicks=100000000&MediaSourceId=" + original);
+            Assert.Contains("serverId=origin", Assert.Single(named).Path);
+            _plugin.Configuration.RemoteServers[1].Enabled = false;
+            Assert.Contains("serverId=origin", Assert.Single(await Ask("?StartTimeTicks=100000000")).Path);
+        }
+        finally
+        {
+            ViewerCopyBinding.Shared.Forget(_user.Id, "web", _movie.Id);
+            await continuity.StopAsync(default);
+        }
+    }
+
     private sealed class Peer(BaseItemDto item) : HttpMessageHandler
     {
         public TaskCompletionSource<string> GrantViewer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

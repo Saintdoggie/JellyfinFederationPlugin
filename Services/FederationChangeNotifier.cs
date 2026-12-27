@@ -50,9 +50,9 @@ namespace Jellyfin.Plugin.Federation.Services
             _peerAccess = peerAccess;
         }
 
-        internal TimeSpan QuietPeriod { get; set; } = TimeSpan.FromMinutes(2);
+        internal TimeSpan QuietPeriod { get; set; } = TimeSpan.FromSeconds(12);
 
-        internal TimeSpan MaxDelay { get; set; } = TimeSpan.FromMinutes(10);
+        internal TimeSpan MaxDelay { get; set; } = TimeSpan.FromSeconds(60);
 
         public void Start()
         {

@@ -126,6 +126,10 @@ def smoke(work):
         first = qa.wait_for(refresh, 'Expected three edition cards and two exact theatrical versions')
         second = qa.wait_for(refresh, 'Edition listing unavailable after second refresh')
         qa.check(first == second, 'A card or a version changed identity on refresh')
+        links = qa.request(base, '/Plugins/Federation/Editions/' + first['theatrical'][0], viewer)
+        qa.check({row['id'] for row in links} == {first['extended'][0], first['workprint'][0]},
+                 'Edition links did not point at the two other local cuts')
+        qa.check(all(set(row) == {'label', 'minutes', 'id'} for row in links), 'Unexpected fields in edition links')
         print('EDITIONS PASS: two theatrical copies, distinct extended and workprint cards; stable selectors')
     finally:
         for container in reversed(created):

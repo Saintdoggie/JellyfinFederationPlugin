@@ -75,6 +75,20 @@ public sealed class EditionArtworkTests : IDisposable
     private static void Block(RemoteServer server) => server.FriendUserAccessRules.Add(new() { Mode = RemoteUserAccessMode.Blocked });
 
     [Fact]
+    public void CoverRankPrefersLessCroppingAndNeverUsesAnUntaggedGuess()
+    {
+        int Score(string kind, double? ratio, string? tag = "poster") =>
+            FederationArtworkService.Rank(new FederatedCacheEntry { ItemType = kind },
+                new FederatedSource { PrimaryImageAspectRatio = ratio, PrimaryImageTag = tag });
+        Assert.True(Score("Movie", 0.667) < Score("Movie", 0.92));
+        Assert.True(Score("Series", 0.67) < Score("Series", null));
+        Assert.True(Score("Movie", null) < Score("Movie", 1.8));
+        Assert.True(Score("Movie", 1.8) < Score("Movie", 0.67, null));
+        Assert.True(Score("Episode", 1.78) < Score("Episode", 1.3));
+        Assert.True(Score("MusicAlbum", 1) < Score("MusicAlbum", .7));
+    }
+
+    [Fact]
     public async Task PersonalPosterIsNotReplacedOrProbed()
     {
         _movie.SetImagePath(ImageType.Primary, new FileSystemMetadata { FullName = "/custom/art.jpg" });

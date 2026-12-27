@@ -311,3 +311,127 @@ test('paired, Flex and Plex connections offer no unsupported direct mode and Com
     }
     assert.ok(!calls.some(c => c.options.method === 'PUT'));
 });
+
+test('anonymous connection map shows only dated measurements on healthy servers and is cleared on navigation', async t => {
+    const speed = { source: 'Link', mbps: 54, atUtc: earlier, stale: false };
+    const value = { capturedUtc: now, friends: [
+        { reachability: 'Online', throughput: speed, name: 'real-name', url: 'https://private.example' },
+        { reachability: 'Online', throughput: { ...speed, source: 'Relay', mbps: 7 } },
+        { reachability: 'Online', throughput: { ...speed, stale: true, mbps: 999 } },
+        { reachability: 'Offline', throughput: speed },
+        { reachability: 'Unknown', throughput: speed },
+        { reachability: 'Disabled', throughput: speed },
+        { reachability: 'Online', throughput: { ...speed, source: 'private-token' } },
+        { reachability: 'Online', throughput: { ...speed, atUtc: 'not-a-date' } }
+    ] };
+    const { q, calls, box } = await page(t, () => value);
+    const map = q('#fedHealth .fed-map');
+    const links = [...map.querySelectorAll('.fed-map-link')].map(el => el.textContent);
+    assert.match(links[0], /54 Mbps.*Link.*3 min ago/);
+    assert.match(links[1], /7 Mbps.*Relay.*3 min ago/);
+    assert.deepEqual(links.slice(2), ['No recent rate', 'Unavailable', 'No recent rate', 'Paused', 'No recent rate', 'No recent rate']);
+    assert.doesNotMatch(map.innerHTML, /999|private|fixture-admin|real-name|https:/);
+    assert.match(box.textContent, /offline but still on your list/);
+    assert.equal(calls.filter(c => c.route === 'Availability/Rescan').length, 0);
+    q('#fedTabLibraries').click();
+    assert.equal(q('#fedHealth .fed-map'), null);
+});
+
+test('suggested matches preview compatible friend and Flex destinations and preserve custom, disabled and hidden choices', async t => {
+    let saved;
+    const source = (ServerId, RemoteLibraryId) => ({ ServerId, RemoteLibraryId });
+    const mapping = (name, srv, lib, auto = true) => ({
+        LocalLibraryName: name, MediaType: 'Movie', AutoManaged: auto,
+        RemoteLibrarySources: [source(srv, lib)], Enabled: true
+    });
+    const config = {
+        RemoteServers: [
+            { Id:'north', Kind:0, Enabled:true, Name:'North' },
+            { Id:'flex', Kind:3, Enabled:true, Name:'Flex 1' },
+            { Id:'disabled', Kind:0, Enabled:false, Name:'Paused' }
+        ],
+        LibraryMappings: [
+            mapping('Drama', 'north', 'hidden'),
+            mapping('My collection', 'north', 'custom', false),
+            mapping('Archive', 'disabled', 'offline')
+        ]
+    };
+    const lib = (id, name, collectionType) => ({ id, name, collectionType });
+    const { q, w } = await page(t, () => snapshot, {
+        Configuration: options => {
+            if (options.method === 'POST') saved = JSON.parse(options.body);
+            return config;
+        },
+        LocalLibraries: () => [lib('a','Kids','movies'), lib('b','Cinema','movies'), lib('c','TV Shows','tvshows')],
+        GetRemoteLibraries: () => ({ success:true, servers:[
+            { serverId:'north', serverName:'North <img>', libraries:[
+                lib('new','4K Films','movies'), lib('hidden','Drama','movies'),
+                lib('custom','Movie','movies'), lib('wrong','Films','tvshows'),
+                lib('unrelated','Personal videos','unknown')
+            ] },
+            { serverId:'flex', serverName:'Flex 1', libraries:[
+                lib('tv','TV-Series','Series'), lib('another','Movies','Movie'), lib('music','Music','MusicAlbum')
+            ] }
+        ] })
+    });
+    q('#fedTabLibraries').click();
+    const preview = () => [...w.document.querySelectorAll('#fedMatchList li')].map(n => n.textContent);
+    assert.deepEqual(preview(), ['North <img> · 4K Films→ Cinema', 'Flex 1 · TV-Series→ TV Shows', 'Flex 1 · Movies→ Cinema']);
+    assert.equal(q('#fedMatchList img'), null);
+    assert.equal(q('#fedBtnSave').disabled, true);
+    const input = q('#fedPickerSearch');
+    function search(term) { input.value = term; input.dispatchEvent(new w.Event('input', { bubbles:true })); }
+    search('4k');
+    q('#fedMatchButton').click();
+    assert.equal(q('.fedPickLib').checked, true);
+    assert.match(q('.fed-destination').textContent, /Cinema/);
+    search('tv-series');
+    q('#fedMatchButton').click();
+    search('');
+    assert.deepEqual(preview(), ['Flex 1 · Movies→ Cinema']);
+    assert.match(q('#fedMatchNotice').textContent, /2 matched.*Cinema, TV Shows/);
+    assert.equal(saved, undefined);
+    q('#fedBtnSave').click();
+    await settle();
+    const destinations = saved.LibraryMappings.flatMap(m => m.RemoteLibrarySources.map(s => [s.RemoteLibraryId, m.LocalLibraryName]));
+    assert.deepEqual(Object.fromEntries(destinations), { hidden:'Drama', custom:'My collection', offline:'Archive', new:'Cinema', tv:'TV Shows' });
+    assert.equal(saved.LibraryMappings.find(m => m.LocalLibraryName === 'My collection').AutoManaged, false);
+    assert.equal(q('#fedMatchNotice').textContent, '');
+});
+
+test('ambiguous matches and manual deselections stay untouched when adding other libraries', async t => {
+    const { q, w } = await page(t, () => snapshot, {
+        Configuration: () => ({ RemoteServers:[{ Id:'n', Kind:0, Name:'North', Enabled:true }] }),
+        LocalLibraries: () => [
+            { name:'Cinema', collectionType:'movies' }, { name:'Films', collectionType:'movies' },
+            { name:'TV', collectionType:'tvshows' }, { name:'Music', collectionType:'music' }
+        ],
+        GetRemoteLibraries: () => ({ success:true, servers:[{ serverId:'n', serverName:'North', libraries:[
+            { id:'x', name:'Movies', collectionType:'movies' },
+            { id:'y', name:'Series', collectionType:'unknown' },
+            { id:'z', name:'Albums', collectionType:'music' }
+        ] }] })
+    });
+    q('#fedTabLibraries').click();
+    const boxes = () => [...w.document.querySelectorAll('.fedPickLib')];
+    boxes()[2].click();
+    boxes()[2].click();
+    assert.equal(q('#fedMatchList').textContent, 'North · Series→ TV');
+    q('#fedMatchButton').click();
+    assert.deepEqual(boxes().map(el => el.checked), [false, true, false]);
+    assert.equal(q('.fedPickType').value, 'Series');
+});
+
+test('copy settings shortcut focuses the existing control without enabling it', async t => {
+    const { q, w, calls } = await page(t, () => snapshot);
+    q('#fedAdvancedSettings').open = false;
+    const opened = new Promise(resolve => q('#fedAdvancedSettings').addEventListener('toggle', resolve, { once: true }));
+    q('[data-fed-action="copy-settings"]').click();
+    await opened;
+    const control = q('#fedChkSmartSourceSelection');
+    assert.equal(w.document.activeElement, control);
+    assert.equal(control.checked, false);
+    assert.equal(q('#fedAdvancedSettings').open, true);
+    assert.equal(q('#fedTabAdvanced').getAttribute('aria-selected'), 'true');
+    assert.ok(!calls.some(c => c.route === 'Configuration' && c.options.method === 'POST'));
+});

@@ -78,8 +78,16 @@ def smoke():
         base, admin, viewer, viewer_id = receiver['base'], receiver['admin'], receiver['viewer'], receiver['viewer_id']
         def movies(url, headers):
             return qa.request(url, '/Items?Recursive=true&IncludeItemTypes=Movie&Fields=MediaSources,ProviderIds', headers)['Items']
-        qa.wait_for(lambda: [m for m in movies(friend['base'], friend['admin']) if len(m.get('MediaSources') or []) == 2],
-                    'The friend did not scan the title as one item with two versions')
+        attempts = 0
+        def scanned_versions():
+            nonlocal attempts
+            attempts += 1
+            # Jellyfin can finish its startup scan while the test library is
+            # being registered. Request a fresh scan if no versions arrived.
+            if attempts in (4, 16, 45):
+                qa.request(friend['base'], '/Library/Refresh', friend['admin'], method='POST', expected=204)
+            return [m for m in movies(friend['base'], friend['admin']) if len(m.get('MediaSources') or []) == 2]
+        qa.wait_for(scanned_versions, 'The friend did not scan the title as one item with two versions')
         stage = 'friendship and a shared library'
         qa.check(qa.request(base, '/Plugins/Federation/Friends/Send', admin, {'Url': friend['host']})['success'], 'Friend request failed')
         pending = qa.request(friend['base'], '/Plugins/Federation/Friends', friend['admin'])['incoming'][0]['Id']

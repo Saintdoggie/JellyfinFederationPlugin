@@ -3593,3 +3593,80 @@ test('owner conversion over a home link includes the receiving server in Playbac
   assert.equal(diagram.querySelectorAll('strong').length, 3);
   assert.match(diagram.textContent, /Cabin.*Converts.*This server.*home network.*This player/);
 });
+
+test('one recent row for permitted imports, including Flex, with safe local links', async t => {
+  const dom = new JSDOM('<div class="page homePage"><div class="padded-left padded-right"></div><div id="homeTab" class="is-active"></div></div>',
+    { runScripts: 'outside-only', url: 'https://fixture.invalid/web/index.html#/home', pretendToBeVisual: true });
+  const w = dom.window;
+  t.after(() => w.close());
+  w.setInterval = () => 0;
+  w.requestAnimationFrame = fn => w.setTimeout(fn, 0);
+  w.ApiClient = { accessToken: () => 'fixture', getCurrentUserId: () => 'viewer', serverId: () => 'here',
+    getCurrentUser: async () => ({ Policy: {} }) };
+  let requests = 0;
+  w.fetch = async input => {
+    const path = String(input);
+    let data = {};
+    if (path.includes('ClientCatalog')) data = { items: { a: 'Flex first', b: 'Cabin' }, unavailableIds: ['c'],
+      recentImports: true, hasFlex: true, hasFriends: true, offlineSources: 1 };
+    if (path.includes('/Items?')) {
+      requests++;
+      assert.match(path, /federationFriends=imports/);
+      assert.match(path, /UserId=viewer/);
+      data = { Items: [
+        { Name: 'Film <img>', Id: 'a', Type: 'Movie' }, { Name: 'Show', Id: 'b', Type: 'Series' },
+        { Name: 'Duplicate', Id: 'b', Type: 'Series' }, { Name: 'Offline', Id: 'c', Type: 'Movie' }] };
+    }
+    return { ok: true, json: async () => data };
+  };
+  w.eval(badgeScript);
+  await settleMany(15);
+  const root = w.document.querySelector('.federation-friend-latest');
+  assert.ok(root);
+  assert.equal(requests, 1);
+  assert.deepEqual([...root.querySelectorAll('a')].map(a => a.getAttribute('href')),
+    ['#/details?id=a&serverId=here', '#/details?id=b&serverId=here']);
+  assert.equal(root.querySelector('img'), null);
+  assert.match(root.textContent, /New from your servers/);
+  assert.equal(w.document.querySelector('.federation-offline-note').textContent, '1 source offline');
+  assert.equal(w.document.querySelector('[data-origin="friends"]').textContent, 'Imported');
+  w.sessionStorage.setItem('federation-origin-filter', 'local');
+  root.appendChild(w.document.createElement('div'));
+  await settleMany();
+  assert.equal(w.document.querySelector('.federation-friend-latest'), null);
+});
+
+test('playback advice distinguishes an actual low buffer from a stale speed sample', async t => {
+  for (const [seconds, age, message] of [[1, 5, /buffer is low/], [12, 5, /different audio/], [1, 70, /different audio/]]) {
+    const { dom } = makePlayerStats({ federated: true, friend: 'Cabin', route: 'friend-converts',
+      transcodeReasons: 'AudioCodecNotSupported', deliveredBitrate: 12000000,
+      routeBufferedSeconds: seconds, routeMbps: 4, routeMeasurementAgeSeconds: age });
+    t.after(() => dom.window.close());
+    await settleMany();
+    assert.match(dom.window.document.querySelector('.federation-doctor').textContent, message);
+  }
+});
+
+test('editions use only local detail links and labels never become markup', async t => {
+  const dom = new JSDOM('<div class="page itemDetailPage"><div class="itemMiscInfo-primary"></div><div class="trackSelections"></div></div>',
+    { runScripts: 'outside-only', url: 'https://fixture.invalid/web/index.html#/details?id=' + itemId });
+  const w = dom.window;
+  t.after(() => w.close());
+  w.setInterval = () => 0;
+  w.requestAnimationFrame = fn => w.setTimeout(fn, 0);
+  w.ApiClient = { accessToken: () => 'fixture', serverId: () => 'local', getCurrentUser: async () => ({ Policy: {} }) };
+  w.fetch = async input => {
+    let value = {};
+    if (String(input).includes('ClientCatalog')) value = { items: { [itemId]: 'Cabin' }, recentImports: true, hasFriends: true };
+    if (String(input).endsWith('/Editions/' + itemId)) value = [
+      {id: localItemId, label: 'Extended <b>', minutes: 112}, {id: 'https://invalid/', label: 'Unsafe'}];
+    return { ok: true, json: async () => value };
+  };
+  w.eval(badgeScript);
+  await settleMany(12);
+  const links = w.document.querySelectorAll('.federation-editions a');
+  assert.equal(links.length, 1);
+  assert.equal(links[0].getAttribute('href'), '#/details?id=' + localItemId + '&serverId=local');
+  assert.equal(links[0].textContent, 'Extended <b> · 112 min');
+  assert.equal(links[0].childElementCount, 0);
+});

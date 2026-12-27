@@ -141,6 +141,10 @@ def stage_home(browser, lab):
 
     page, _, errors = fb.signed_in_page(browser, base, 'qa-viewer')
     page.wait_for_selector('.federation-origin-tab', timeout=45000)
+    page.wait_for_function("n => document.querySelectorAll('#homeTab .federation-friend-latest a').length === n",
+                           arg=lab['counts']['friend_only'], timeout=30000)
+    qa.check(page.locator('#homeTab .federation-friend-latest h2').inner_text() == 'New from friends',
+             'The incoming home shelf was missing')
     seen = {}
     for label, unwanted in ((friend, 'QA Here'), ('This server', 'QA Friend')):
         page.locator('.federation-origin-tab', has_text=label).first.click()

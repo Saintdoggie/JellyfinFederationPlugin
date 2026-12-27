@@ -114,6 +114,23 @@ public sealed class JellyfinAccountCatalogProvider : IExternalCatalogProvider
             && (!_saved || Plugin.Instance?.Configuration?.RemoteServers?.Contains(server) == true);
     }
 
+    // A bounded change signal, never an authoritative catalog. No artwork,
+    // media streams, personal history or management credentials are needed.
+    internal async Task<Guid[]?> RecentIdsAsync(RemoteServer server, string libraryId, CancellationToken ct)
+    {
+        if (!Guid.TryParse(libraryId, out var parent) || parent == Guid.Empty || !Allowed(server, libraryId)) return null;
+        var read = new AccountRead(server);
+        if (!read.Current || read.Account.Kind != ServerKind.JellyfinAccount) return null;
+        var page = await GetAsync<ItemPage>(read.Account,
+            $"/Items?UserId={read.Account.UserId}&ParentId={parent:N}&Recursive=true&IncludeItemTypes=Movie,Series,Episode"
+            + "&SortBy=DateCreated&SortOrder=Descending&Limit=12&EnableImages=false&EnableTotalRecordCount=false&EnableUserData=false",
+            ct).ConfigureAwait(false);
+        if (!read.Current || !Allowed(server, libraryId) || page?.Items is not { Length: <= 12 } rows
+            || rows.Any(i => i == null || i.Id == Guid.Empty)) return null;
+        var ids = rows.Select(i => i.Id).Order().ToArray();
+        return ids.Distinct().Count() == ids.Length ? ids : null;
+    }
+
     public Task<IReadOnlyList<ExternalItem>?> GetItemsAsync(RemoteServer server, string libraryId, CancellationToken ct)
         => ReadLibraryAsync(server, libraryId, ct, forSync: true);
 
@@ -143,7 +160,7 @@ public sealed class JellyfinAccountCatalogProvider : IExternalCatalogProvider
             if (!Current()) return null;
             var page = await GetAsync<ItemPage>(account,
                 $"/Items?UserId={account.UserId}&ParentId={parent:N}&Recursive=true&IncludeItemTypes=Movie,Series,Season,Episode"
-                + $"&EnableUserData=false&Fields=Overview,ProviderIds,Genres,Studios,Tags,MediaStreams,MediaSources,DateCreated,ParentId&SortBy=SortName&StartIndex={start}&Limit={pageSize}"
+                + $"&EnableUserData=false&Fields=Overview,ProviderIds,Genres,Studios,Tags,MediaStreams,MediaSources,DateCreated,ParentId,PrimaryImageAspectRatio&SortBy=SortName&StartIndex={start}&Limit={pageSize}"
                 + (skipCount ? "&EnableTotalRecordCount=false" : string.Empty),
                 ct, catalogPageAllowed: Current).ConfigureAwait(false);
             if (!Current() || page?.Items is not { } rows || page.TotalRecordCount is not int total

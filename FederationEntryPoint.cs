@@ -37,6 +37,8 @@ namespace Jellyfin.Plugin.Federation
         private readonly SemaphoreSlim _reachabilityRescanGate = new(1, 1);
         private int _reachabilityRescanEpoch;
         private volatile bool _startupAvailabilityReady;
+        private CancellationTokenSource? _flexStop;
+        private Task? _flexWatch;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="FederationEntryPoint"/> class.
@@ -260,6 +262,9 @@ namespace Jellyfin.Plugin.Federation
                     await ApplyReachabilityRescanAsync(serverId, online, ct).ConfigureAwait(false);
                 };
 
+                _flexStop = CancellationTokenSource.CreateLinkedTokenSource(_appLifetime.ApplicationStopping);
+                _flexWatch = _syncService.WatchFlexAsync(_flexStop.Token);
+
                 // Kick off a background sync so federation items appear without
                 // waiting for the first scheduled task run. Fire-and-forget so
                 // server startup is not blocked by remote server round-trips.
@@ -315,10 +320,18 @@ namespace Jellyfin.Plugin.Federation
         }
 
         /// <inheritdoc />
-        public Task StopAsync(CancellationToken cancellationToken)
+        public async Task StopAsync(CancellationToken cancellationToken)
         {
             _changeNotifier.Dispose();
-            return Task.CompletedTask;
+            if (Interlocked.Exchange(ref _flexStop, null) is { } stop)
+            {
+                using (stop)
+                {
+                    stop.Cancel();
+                    try { if (_flexWatch != null) await _flexWatch.WaitAsync(cancellationToken).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { }
+                }
+            }
         }
 
         private async Task ApplyReachabilityRescanAsync(string serverId, bool online, CancellationToken cancellationToken)

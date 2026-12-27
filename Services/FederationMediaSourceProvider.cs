@@ -39,6 +39,7 @@ namespace Jellyfin.Plugin.Federation.Services
         private readonly TranscodePlacementService? _placement;
         private readonly PlaybackRouteMetrics? _routeMetrics;
         private readonly AdaptiveSourceRanking? _ranking;
+        private readonly PlaybackContinuity? _continuity;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="FederationMediaSourceProvider"/> class.
@@ -52,11 +53,13 @@ namespace Jellyfin.Plugin.Federation.Services
             ExternalCatalogRegistry? externalCatalogs = null,
             TranscodePlacementService? placement = null,
             PlaybackRouteMetrics? routeMetrics = null,
-            AdaptiveSourceRanking? ranking = null)
+            AdaptiveSourceRanking? ranking = null,
+            PlaybackContinuity? continuity = null)
         {
             _placement = placement;
             _routeMetrics = routeMetrics;
             _ranking = ranking;
+            _continuity = continuity;
             _logger = logger;
             _federationManager = federationManager;
             _httpContextAccessor = httpContextAccessor;
@@ -448,7 +451,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
                 }
 
-                if (playable.Count == 0 && named == null)
+                var hasLive = playable.Count > 0;
+                if (!hasLive && named == null)
                 {
                     // Live preflight failed for every candidate. Skipping them all
                     // leaves PlaybackInfo empty and the Play button dead; the
@@ -523,8 +527,34 @@ namespace Jellyfin.Plugin.Federation.Services
                         SourceCandidateFactory.Device(nativeIdentity.Client, nativeIdentity.Device, IsBrowserRequest()),
                         fits)
                     : null;
+                // A preference can only break a tie among live, authorized copies
+                // of the same timeline. Never rewrite a named pick or a seek.
+                var continuity = hasLive && deviceAwarePossible && entry.ItemType is ("Movie" or "Episode")
+                    ? _continuity?.Begin(_httpContextAccessor.HttpContext, localUserId, authorization?.DeviceId, item, automatic)
+                    : null;
+                // A Flex preference may only influence a Flex-only automatic
+                // choice. The original proxy path and all eligibility gates stay intact.
+                var tier = playable.Any(p => p.Automatic && p.Server.Kind != ServerKind.JellyfinAccount)
+                    ? ServerKind.Jellyfin : ServerKind.JellyfinAccount;
                 if (smart != null)
                 {
+                    if (continuity?.Preference != null && fits != null)
+                    {
+                        var eligible = smart.Ranked.Where(score =>
+                        {
+                            var file = playable[int.Parse(score.Candidate.Key, System.Globalization.CultureInfo.InvariantCulture)];
+                            return file.Automatic && file.Server.Kind == tier;
+                        }).ToList();
+                        var preferred = eligible.FirstOrDefault(score =>
+                        {
+                            var file = playable[int.Parse(score.Candidate.Key, System.Globalization.CultureInfo.InvariantCulture)];
+                            return continuity.Matches(PlaybackContinuity.Identify(file.Src, file.Remote))
+                                && PlaybackContinuity.Comparable(eligible[0], score);
+                        });
+                        if (preferred != null && preferred != eligible[0])
+                            smart = new SourceSelection(smart.Ranked.OrderByDescending(s => s == preferred).ToList(), true,
+                                "A comparable copy previously played on this device.");
+                    }
                     _logger.LogInformation("[Federation] Source order for {Name}: {Reason}", item.Name, smart.Reason);
                 }
 
@@ -597,6 +627,10 @@ namespace Jellyfin.Plugin.Federation.Services
                     var sourceId = replacesStatic
                         ? item.Id.ToString("N")
                         : candidate.SourceId;
+
+                    if (continuity != null && candidate.Automatic && candidate.Server.Kind == tier
+                        && Guid.TryParse(sourceId, out var selectorId))
+                        continuity.Copies[selectorId] = PlaybackContinuity.Identify(candidate.Src, remote);
 
                     // A single survivor bypasses device scoring. Its item id must
                     // not retain the viewer's old binding to a failed sibling.

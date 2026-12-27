@@ -757,8 +757,14 @@ namespace Jellyfin.Plugin.Federation.Api
         public ActionResult<object> GetClientCatalog()
         {
             var catalog = BuildClientCatalog();
-            var hasFriends = Plugin.Instance?.Configuration?.RemoteServers?.Any(FriendLibrary.Direct) == true;
-            return Ok(new { items = catalog.Items, unavailableIds = catalog.UnavailableIds, hasFriends });
+            var servers = Plugin.Instance?.Configuration?.RemoteServers ?? [];
+            var hasFriends = servers.Any(FriendLibrary.Direct);
+            var hasFlex = servers.Any(s => s.Enabled && FlexPrivacy.IsFlex(s));
+            var offlineSources = servers.Count(s => (FriendLibrary.Direct(s) || (s.Enabled && FlexPrivacy.IsFlex(s)))
+                && _availability.IsOffline(s.Id));
+            Response.Headers.CacheControl = "private, no-store";
+            return Ok(new { items = catalog.Items, unavailableIds = catalog.UnavailableIds,
+                hasFriends, hasFlex, offlineSources, recentImports = true });
         }
 
         private (Dictionary<string, string> Items, List<string> UnavailableIds) BuildClientCatalog()
@@ -4672,7 +4678,7 @@ namespace Jellyfin.Plugin.Federation.Api
         internal static TimeSpan StableOrderWait { get; set; } = TimeSpan.FromSeconds(20);
 
         private static readonly TimeSpan StableOrderReadLimit = TimeSpan.FromMinutes(10);
-        private static readonly TimeSpan StableOrderMinimumAge = TimeSpan.FromSeconds(45);
+        private static readonly TimeSpan StableOrderMinimumAge = TimeSpan.FromSeconds(8);
         private static readonly TimeSpan StableOrderStaleLimit = TimeSpan.FromHours(6);
 
         /// <summary>
@@ -5051,7 +5057,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 // callers that never send slim=true see byte-identical behavior.
                 (includeMediaSources ? "Fields=MediaSources," : "Fields=") + (slim
                     ? "ProviderIds,ProductionYear,DateCreated,ImageTags"
-                    : "BasicSyncInfo,Path,MediaStreams,Overview,Genres,Tags,Studios,People,ProviderIds,OriginalTitle,OfficialRating,CommunityRating,PremiereDate,ProductionYear,DateCreated,ImageTags,BackdropImageTags"),
+                    : "BasicSyncInfo,Path,MediaStreams,Overview,Genres,Tags,Studios,People,ProviderIds,OriginalTitle,OfficialRating,CommunityRating,PremiereDate,ProductionYear,DateCreated,ImageTags,BackdropImageTags,PrimaryImageAspectRatio"),
                 "EnableImageTypes=" + (slim ? "Primary" : "Primary,Backdrop,Banner,Thumb")
             };
             if (string.Equals(sortBy, "DateCreated", StringComparison.OrdinalIgnoreCase))

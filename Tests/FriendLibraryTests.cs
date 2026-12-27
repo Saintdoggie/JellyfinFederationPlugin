@@ -92,6 +92,7 @@ public sealed class FriendLibraryTests
             Settings = () => config, CacheOverride = cache, IsOffline = id => id == "b"
         };
         Assert.Equal(new[] { movies[0].Id }, filter.ItemIdsOnServer(null, null, null, true));
+        Assert.Equal(new[] { movies[0].Id, movies[5].Id }, filter.ItemIdsOnServer(null, null, null, true, true));
         filter.IsOffline = _ => false;
         Assert.Equal(movies.Take(2).Select(m => m.Id), filter.ItemIdsOnServer(null, null, null, true));
         FederationLocalOnlyItemsFilter.ResetMemo();

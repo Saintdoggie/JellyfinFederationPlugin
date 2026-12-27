@@ -129,6 +129,7 @@ namespace Jellyfin.Plugin.Federation.Services
             if (Get(context.HttpContext) != null
                 && executed.Result is Microsoft.AspNetCore.Mvc.ObjectResult { Value: MediaBrowser.Model.MediaInfo.PlaybackInfoResponse response })
             {
+                PlaybackContinuity.Publish(context.HttpContext, response);
                 NativeClientPlaybackPath.Rewrite(context.HttpContext.Request, response.MediaSources,
                     context.ActionArguments.TryGetValue("itemId", out var rawItem) && rawItem is Guid itemId ? itemId : null);
             }
@@ -163,6 +164,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         }
 
                         DivertOwnedTitlePick(context, argument);
+                        PlaybackContinuity.MarkResume(context.HttpContext, argument);
                         return;
                     }
                 }

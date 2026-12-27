@@ -118,6 +118,33 @@ public sealed class FlexSyncCooldownTests : IDisposable
         return provider;
     }
 
+    [Fact]
+    public async Task RecentFlexChangesRefreshTheMappedLibraryAndRecheckConsent()
+    {
+        using var handler = new TvHandler();
+        using var http = new HttpClient(handler);
+        StartTv(http);
+        var show = new { Id = Guid.NewGuid(), Type = "Series", Name = "First" };
+        var next = new { Id = Guid.NewGuid(), Type = "Series", Name = "Next" };
+        handler.Rows = [show];
+        Assert.True((await _sync.SyncServerAsync(_flex.Id)).Success);
+        await _sync.CheckFlexAsync(default);
+        Assert.Equal(2, handler.Calls); // warm snapshot, one small check only
+        handler.Rows = [next, show];
+        await _sync.CheckFlexAsync(default);
+        Assert.Equal(4, handler.Calls);
+        Assert.True(_cache.HoldsRemoteItem("More", _flex.Id, next.Id));
+        handler.Rows = [show, next];
+        await _sync.CheckFlexAsync(default);
+        Assert.Equal(5, handler.Calls); // tied ordering is not a change
+        handler.BeforeReply = () => _flex.AllowedExternalLibraryIds!.Clear();
+        handler.Rows = [next];
+        await _sync.CheckFlexAsync(default);
+        await _sync.CheckFlexAsync(default);
+        Assert.Equal(6, handler.Calls);
+        Assert.True(_cache.HoldsRemoteItem("More", _flex.Id, show.Id));
+    }
+
     [Theory]
     [InlineData("account")]
     [InlineData("mapping")]
