@@ -92,6 +92,37 @@ are also retained while the add-in is absent, but those sources cannot refresh o
 Manage a friend from the Friends tab to change what they can see, set per-viewer rules, or
 adjust connection settings.
 
+## Browsing and comparing libraries
+
+In Jellyfin Web, use **Friends only** to browse imported titles from direct friends.
+Choose a server by name to include titles you both own. **All** returns to the full
+library. The same choice applies to search and the standard home rows.
+
+Apps that display Jellyfin version counts can show available movie and episode
+copies on cards. Open a title to choose a version. Web uses the Video selector.
+Friends’ Popular and Favorites cards show your own watch progress. During
+playback, **Playback Info → Federation** shows the confirmed path from the
+friend to the player, including any relay or conversion. Speed and buffer
+figures appear when the server has measurements.
+
+In **Federation → Friends → Library comparison**, compare imported movies, shows,
+overlap and known 4K copies. Counts include offline direct friends and exclude local
+cards. This is an administrator view. In **Libraries**, search by library, friend or
+destination. **Select shown** and **Clear shown** affect only matching rows.
+Review the selected count and choose **Save library choices** to apply changes.
+
+Federation checks the saved index first on repeat syncs with compatible friends.
+When several metadata batches are needed, two can travel at once. They are
+applied in order. Incomplete replies are retried and cannot authorize removals.
+
+### Design credit
+
+Thanks to [LLukas22 and the Jellyswarrm contributors](https://github.com/LLukas22/Jellyswarrm)
+for inspiration on native version counts, comparing libraries, updating the catalog
+after changes and limiting concurrent work. Federation implements these ideas
+in its own plugin. See the [package credit and MIT notice](Jellyswarrm-MIT.txt).
+No Jellyswarrm server is required.
+
 ## Hide movies across pages
 
 Open **Federation → Hide titles**. Pick **This server’s library** to hide listings received from friends, or **Friends** to stop sharing local titles. Search if you want to narrow the list. **Select loaded** picks the posters already browsed. **Select all** includes all matches, even on pages you haven't opened. Changing the search keeps earlier picks for that destination.

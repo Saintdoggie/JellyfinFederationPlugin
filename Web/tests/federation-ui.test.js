@@ -158,12 +158,19 @@ test('federated copies use one Video dropdown and keep native audio, subtitles a
   ], 'the higher-quality linked copy is first');
   assert.equal(video.value, best);
   assert.equal(video.getAttribute('data-federation-copy-picker'), '1');
+  assert.equal(form.querySelector('.federation-version-count').textContent, '2 versions');
+  const summary = form.querySelector('.federation-copy-summary');
+  assert.equal(summary.previousElementSibling.className, 'selectVideoContainer');
+  assert.equal(summary.querySelector('span').textContent, '2160p · 45.2 Mbps · HEVC · VPS');
 
   video.value = lower;
   video.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
   await settle();
   await settle();
   assert.equal(sourceChanges, 1, 'one selection crosses the native boundary once');
+  assert.equal(form.querySelectorAll('.federation-copy-summary').length, 1);
+  assert.equal(summary.querySelector('span').textContent, '1080p · 8 Mbps · H264 · LOCAL');
+  assert.match(summary.querySelector('small').textContent, /2 of 2/);
   assert.equal(source.value, lower, 'Jellyfin receives the exact lower-copy mediaSourceId');
   assert.equal(audio.textContent, 'Commentary');
   assert.equal(subtitles.textContent, 'English');
@@ -189,6 +196,7 @@ test('ordinary local native version pickers stay unchanged', async () => {
   await settle();
   const video = form.querySelector('.selectVideo');
   assert.equal(video.getAttribute('data-federation-copy-picker'), null);
+  assert.equal(form.querySelector('.federation-copy-summary'), null);
   assert.equal(video.disabled, true);
   assert.equal(video.options.length, 1);
   assert.equal(form.querySelector('.selectSourceContainer').classList.contains('hide'), false);
@@ -3350,4 +3358,171 @@ test('the stored-session fallback reads the address fields jellyfin-web really w
   assert.equal(seen[0], 'MediaBrowser Token="stored-token"');
   assert.ok(asked.some((u) => u.endsWith('/Users/Me')), 'with no ApiClient yet, the server is asked who this is');
   dom.window.close();
+});
+
+test('catalog refresh coalesces, rejects late offline replies and starts over on a new login', async t => {
+  const dom = new JSDOM('<div class="page libraryPage"><div class="itemsContainer"><div class="card" data-id="' + itemId + '"></div></div></div>',
+    { runScripts: 'outside-only', url: 'http://localhost/web/index.html#/movies', pretendToBeVisual: true });
+  const w = dom.window;
+  t.after(() => w.close());
+  const polls = [], tasks = [], timeouts = [], subscriptions = [], calls = [];
+  let token = 'viewer-one';
+  const realTimer = w.setTimeout.bind(w);
+  w.setTimeout = (run, delay) => {
+    if (delay === 25000 || delay === 500) {
+      timeouts.push({ run, delay });
+      return 50000 + timeouts.length;
+    }
+    return realTimer(run, delay);
+  };
+  w.requestAnimationFrame = fn => realTimer(fn, 0);
+  w.setInterval = (run, delay) => tasks.push({ run, delay });
+  w.ApiClient = {
+    accessToken: () => token,
+    getCurrentUser: async () => ({ Policy: {} }),
+    subscribe: (types, fn) => subscriptions.push({ types, fn }),
+    getItems: async (user, query) => { calls.push(query); return { Items: [] }; }
+  };
+  w.fetch = async (url, opts) => {
+    if (url.includes('/ClientCatalog')) {
+      return new Promise(resolve => polls.push({ signal: opts.signal, reply: data => resolve({ ok: true, json: async () => data }) }));
+    }
+    calls.push(String(url));
+    return { ok: true, json: async () => ({}) };
+  };
+  w.eval(badgeScript);
+  const poll = tasks.find(t => t.delay === 30000).run;
+  const session = tasks.find(t => t.run.name === 'watchSession').run;
+  const titles = () => [...w.document.querySelectorAll('.federation-origin-tab')].map(t => t.textContent);
+  poll();
+  poll();
+  assert.equal(polls.length, 1);
+  timeouts.find(t => t.delay === 25000).run();
+  assert.ok(polls[0].signal.aborted);
+  poll();
+  polls[1].reply({ items: { [itemId]: 'Cabin' }, unavailableIds: [], hasFriends: true });
+  await settleMany();
+  polls[0].reply({ items: {}, unavailableIds: [itemId] });
+  await settleMany();
+  assert.deepEqual(titles(), ['All', 'This server', 'Friends only', 'Cabin']);
+  assert.equal(w.document.querySelector('.card').classList.contains('federation-origin-hidden'), false);
+  w.document.querySelector('.itemsContainer').notifyRefreshNeeded = () => {};
+  w.document.querySelector('[data-origin="friends"]').click();
+  await w.ApiClient.getItems('abc', {});
+  assert.equal(calls.at(-1).federationFriends, '1');
+  for (const url of ['/Items?searchTerm=movie', '/Items/Latest', '/UserItems/Resume', '/Shows/NextUp']) {
+    await w.fetch(url);
+    assert.match(calls.at(-1), /federationFriends=1/);
+  }
+  await w.fetch('/Items/123/PlaybackInfo');
+  assert.doesNotMatch(calls.at(-1), /federationFriends/);
+  session();
+  assert.equal(subscriptions.length, 1);
+  subscriptions[0].fn();
+  subscriptions[0].fn();
+  const burst = timeouts.filter(t => t.delay === 500);
+  assert.equal(burst.length, 1);
+  burst[0].run();
+  assert.equal(polls.length, 3);
+  token = 'viewer-two';
+  session();
+  assert.ok(polls[2].signal.aborted);
+  polls[3].reply({ items: { [itemId]: 'Other' }, unavailableIds: [] });
+  await settleMany();
+  polls[2].reply({ items: { [itemId]: 'Cabin' }, unavailableIds: [] });
+  await settleMany();
+  assert.deepEqual(titles(), ['All', 'This server', 'Other']);
+  poll();
+  polls[4].reply({});
+  await settleMany();
+  assert.deepEqual(titles(), ['All', 'This server', 'Other'], 'invalid reply leaves the last good list intact');
+});
+
+test('friend cards show the viewer’s watched state, progress and available versions', async t => {
+  const { dom, itemQueries } = makeFavoritesWindow([{ name: 'Friend', itemIds: ['aaa', 'bbb'] }], [
+    { Id: 'aaa', Type: 'Movie', Name: 'One', MediaSourceCount: 3, UserData: { Played: true } },
+    { Id: 'bbb', Type: 'Episode', Name: 'Two', RunTimeTicks: 400, UserData: { PlaybackPositionTicks: 100 } }
+  ]);
+  t.after(() => dom.window.close());
+  await settleMany();
+  const q = sel => dom.window.document.querySelector(sel);
+  assert.match(itemQueries[0].query.Fields, /MediaSourceCount/);
+  assert.equal(itemQueries[0].query.EnableUserData, true);
+  assert.equal(q('.federation-fav-count').textContent, '3');
+  assert.ok(q('[title="Played"]'));
+  assert.equal(q('[role="progressbar"]').getAttribute('aria-valuenow'), '25');
+});
+
+test('late friend metadata from a previous viewer is never painted', async t => {
+  const { dom, setUser } = makeFavoritesWindow([{ name: 'Friend', itemIds: ['aaa'] }], []);
+  const w = dom.window;
+  t.after(() => w.close());
+  const requests = [];
+  w.ApiClient.getItems = id => new Promise(resolve => requests.push({ id, resolve }));
+  await settleMany();
+  setUser('user-2');
+  w.document.body.appendChild(w.document.createElement('div'));
+  await settleMany();
+  assert.deepEqual(requests.map(r => r.id), ['user-1', 'user-2']);
+  requests[1].resolve({ Items: [{ Id: 'aaa', Type: 'Movie', Name: 'New' }] });
+  await settleMany();
+  requests[0].resolve({ Items: [{ Id: 'aaa', Type: 'Movie', Name: 'Old' }] });
+  await settleMany();
+  assert.equal(w.document.querySelector('.federation-fav-title').textContent, 'New');
+});
+
+test('library source tabs support keyboard previews, wrap around and keep the selection visible', async t => {
+  const { dom } = makeLibraryWindow();
+  t.after(() => dom.window.close());
+  await settleMany();
+  const w = dom.window, doc = w.document;
+  const bar = doc.querySelector('.federation-origin-filter');
+  const tabs = () => [...bar.querySelectorAll('[role=tab]')];
+  const press = key => doc.activeElement.dispatchEvent(new w.KeyboardEvent('keydown', { key, bubbles: true }));
+  let reloads = 0;
+  doc.querySelector('.itemsContainer').notifyRefreshNeeded = () => { reloads++; };
+  Object.defineProperties(bar, { scrollWidth: { value: 480 }, clientWidth: { value: 200 } });
+  bar.getBoundingClientRect = () => ({ left: 0, right: 200 });
+  tabs().forEach((tab, i) => { tab.getBoundingClientRect = () => ({ left: 110 * i, right: 110 * i + 95 }); });
+  assert.deepEqual(tabs().map(t => t.tabIndex), [0, -1, -1]);
+  tabs()[0].focus();
+  press('ArrowLeft');
+  assert.equal(doc.activeElement, tabs()[2]);
+  assert.ok(bar.scrollLeft > 0);
+  press('ArrowRight');
+  assert.equal(doc.activeElement, tabs()[0]);
+  press('End');
+  assert.equal(doc.activeElement, tabs()[2]);
+  press('Home');
+  assert.equal(doc.activeElement, tabs()[0]);
+  bar.style.direction = 'rtl';
+  press('ArrowRight');
+  assert.equal(doc.activeElement, tabs()[2]);
+  assert.equal(reloads, 0);
+  doc.activeElement.click();
+  assert.equal(reloads, 1);
+  assert.equal(doc.activeElement.getAttribute('aria-selected'), 'true');
+  assert.equal(doc.activeElement.textContent, 'Friend');
+  assert.deepEqual(tabs().map(t => t.tabIndex), [-1, -1, 0]);
+  press('Home');
+  doc.activeElement.blur();
+  assert.deepEqual(tabs().map(t => t.tabIndex), [-1, -1, 0]);
+});
+
+test('Playback Info traces only confirmed stream legs and keeps link and device measurements separate', async t => {
+  for (const [route, via, action] of [['direct', false, 'Original'], ['relay', true, 'Relays'],
+    ['friend-converts', false, 'Repackages'], ['converted-here', true, 'Converts'], ['unknown', false, null]]) {
+    const { dom } = makePlayerStats({ federated: true, friend: '<img src=x>', route, copyPlay: route === 'friend-converts',
+      linkMbps: 80, routeMbps: 26, routeBufferedSeconds: 8 });
+    t.after(() => dom.window.close());
+    await settleMany();
+    const diagram = dom.window.document.querySelector('.federation-route');
+    if (!action) { assert.equal(diagram, null); continue; }
+    assert.equal(diagram.querySelector('img'), null);
+    assert.equal(diagram.querySelectorAll('strong').length, via ? 3 : 2);
+    assert.equal(diagram.textContent.includes('This server'), via);
+    assert.equal(diagram.textContent.includes('80 Mbps'), via);
+    assert.ok(diagram.textContent.includes(action));
+    assert.match(diagram.textContent, /This player.*8.0 s buffered.*26 Mbps/);
+  }
 });

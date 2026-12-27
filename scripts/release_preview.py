@@ -52,6 +52,7 @@ See Companion-setup.md and the repository TODO for validation scope and limitati
         for rid in ('linux-x64', 'linux-arm64'):
             archive.write(ROOT / 'native' / rid / 'libmsquic.so.2', f'native/{rid}/libmsquic.so.2')
         archive.write(ROOT / 'native/LICENSE-msquic.txt', 'native/LICENSE-msquic.txt')
+        archive.write(ROOT / 'Jellyswarrm-MIT.txt', 'Jellyswarrm-MIT.txt')
         archive.writestr('PREVIEW.txt', notes)
     checksum = output / 'SHA256SUMS.txt'
     checksum.write_text(''.join(hashlib.sha256(path.read_bytes()).hexdigest() + '  ' + path.name + '\n' for path in [windows, plugin]))

@@ -23,6 +23,8 @@
     <EmbeddedResource Include="integrations\catalog.json" />
     <EmbeddedResource Include="Web\client\federation-badge.js" />
     <!-- The plugin's own dashboard page (FederationPluginPageFilter): picture and notes for installs made by hand. -->
+    <EmbeddedResource Include="Jellyswarrm-MIT.txt" />
+    <None Update="Jellyswarrm-MIT.txt" CopyToOutputDirectory="PreserveNewest" />
     <EmbeddedResource Include="logo.png" LogicalName="Jellyfin.Plugin.Federation.PluginPage.logo.png" />
     <EmbeddedResource Include="meta.json" LogicalName="Jellyfin.Plugin.Federation.PluginPage.meta.json" />
     <EmbeddedResource Include="Web\client\federation-adaptive.js" />

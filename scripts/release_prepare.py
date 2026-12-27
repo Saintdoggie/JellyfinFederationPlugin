@@ -79,7 +79,7 @@ def archive(tag, filename, update):
     manifest = json.loads(Path('manifest.json').read_text())
     entry = manifest[0]['versions'][0]
     require(entry['version'] == tag + '.0' and entry['sourceUrl'].endswith(f'/download/{tag}/Jellyfin.Federation.zip'), 'Wrong manifest target')
-    expected = {'logo.png', 'meta.json', 'Jellyfin.Plugin.Federation.dll', 'native/LICENSE-msquic.txt',
+    expected = {'Jellyswarrm-MIT.txt', 'logo.png', 'meta.json', 'Jellyfin.Plugin.Federation.dll', 'native/LICENSE-msquic.txt',
                 'native/linux-x64/libmsquic.so.2', 'native/linux-arm64/libmsquic.so.2'}
     with zipfile.ZipFile(filename) as z:
         require(sorted(z.namelist()) == sorted(expected) and z.testzip() is None, 'Unexpected package contents')

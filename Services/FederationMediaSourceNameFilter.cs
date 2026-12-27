@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.Federation.Configuration;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Net;
@@ -47,7 +48,12 @@ namespace Jellyfin.Plugin.Federation.Services
                     && (value is BaseItemDto or PlaybackInfoResponse or IEnumerable || value.GetType().GetProperty("Items") != null))
                 {
                     var info = await _authorization.GetAuthorizationInfo(context.HttpContext).ConfigureAwait(false);
-                    Visit(value, info?.UserId ?? Guid.Empty);
+                    var viewer = info?.UserId ?? Guid.Empty;
+                    Visit(value, viewer);
+                    if (viewer != Guid.Empty && value is MediaBrowser.Model.Querying.QueryResult<BaseItemDto> page)
+                        CountVideoVersions(page.Items, viewer);
+                    else if (viewer != Guid.Empty && value is IEnumerable<BaseItemDto> row)
+                        CountVideoVersions(row, viewer);
                 }
             }
             catch (Exception)
@@ -58,6 +64,37 @@ namespace Jellyfin.Plugin.Federation.Services
             await next().ConfigureAwait(false);
         }
 
+        // Only count copies for the videos on this authorized page. One bounded
+        // local lookup for lightweight grid DTOs. Never ask peers or expose URLs.
+        private void CountVideoVersions(IEnumerable<BaseItemDto> items, Guid viewer)
+        {
+            var config = Plugin.Instance?.Configuration;
+            if (!OwnedTitleFriendCopies.Listed(config) || _federation.Cache.Count == 0) return;
+            var cards = items.Where(i => i.Type is (BaseItemKind.Movie or BaseItemKind.Episode)
+                && i.MediaSources is not { Length: > 0 } && i.Id != Guid.Empty).Take(501).ToArray();
+            if (cards.Length == 0 || cards.Length > 500) return;
+            var videos = _libraryManager.GetItemList(new MediaBrowser.Controller.Entities.InternalItemsQuery
+            {
+                ItemIds = cards.Select(i => i.Id).Distinct().ToArray(),
+                IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode],
+                Recursive = true
+            }).ToLookup(movie => movie.Id);
+            foreach (var dto in cards)
+            {
+                if (videos[dto.Id].FirstOrDefault() is not { } item) continue;
+                var key = FederationLibraryManager.GetFederationKey(item);
+                var entry = key == null ? OwnedTitleFriendCopies.FindEntry(_federation.Cache, config!, item)
+                    : _federation.Cache.GetEntryByKey(key);
+                if (entry == null) continue;
+                var count = AvailableCopies(entry, viewer)
+                    .Where(c => key != null || c.Server.Kind == ServerKind.Jellyfin)
+                    .Select(c => (c.Source.ServerId, c.Source.RemoteItemId)).Distinct().Count();
+                if (count == 0) continue;
+                if (key == null) count += Math.Max(1, dto.MediaSourceCount ?? 1);
+                if (count > 1) dto.MediaSourceCount = count;
+            }
+        }
+
         private void Visit(object value, Guid viewer)
         {
             switch (value)
@@ -66,6 +103,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     if (Rename(dto.Id, dto.MediaSources, viewer, addAlternates: true) is { } withAlternates)
                     {
                         dto.MediaSources = withAlternates.ToArray();
+                        dto.MediaSourceCount = withAlternates.Count;
                     }
 
                     break;
@@ -380,6 +418,17 @@ namespace Jellyfin.Plugin.Federation.Services
             if (video?.Height is > 0)
             {
                 parts.Add(video.Height.Value + "p");
+            }
+
+            if (video?.Width >= 3840 && video.Height is > 0 and < 2160)
+            {
+                parts.Add("4K");
+            }
+
+            if (video != null && video.VideoRangeType is not (VideoRangeType.SDR or VideoRangeType.Unknown))
+            {
+                var range = video.VideoRangeType.ToString();
+                parts.Add(range.StartsWith("DOVI", StringComparison.Ordinal) ? "Dolby Vision" : range);
             }
 
             var bitrate = video?.BitRate is > 0 ? video.BitRate.Value : fileBitrate;

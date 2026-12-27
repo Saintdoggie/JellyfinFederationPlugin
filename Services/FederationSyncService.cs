@@ -6,6 +6,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.Federation.Configuration;
+using MediaBrowser.Model.Dto;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -2317,7 +2318,8 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             var key = $"{mapping.LocalLibraryName}|{server.Id}|{source.RemoteLibraryId}|{mediaType}";
 
-            var index = new Dictionary<Guid, string>();
+            var stored = _cache.GetSyncIndex(key);
+            var index = new Dictionary<Guid, string>(stored?.Items.Count ?? 0);
             int? cursor = null;
             for (var page = 0; ; page++)
             {
@@ -2328,10 +2330,10 @@ namespace Jellyfin.Plugin.Federation.Services
                     return null;
                 }
 
-                // The first request is a single entry: an older friend answers it
-                // with one full item, which is all it costs to find that out.
+                // Probe unfamiliar peers cheaply. A saved index already establishes
+                // support, so the common incremental pass starts with a full page.
                 var requestCursor = cursor;
-                var requestSize = page == 0 ? 1 : IndexPageSize;
+                var requestSize = page == 0 && stored == null ? 1 : IndexPageSize;
                 var indexPage = await WithRetriesAsync(
                     () => client.GetCatalogIndexPageAsync(mediaType, source.RemoteLibraryId, requestCursor, requestSize, cancellationToken),
                     "A title-list page",
@@ -2350,7 +2352,11 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 foreach (var (id, hash) in indexPage.Entries)
                 {
-                    index[id] = hash;
+                    if (id == Guid.Empty || !index.TryAdd(id, hash))
+                    {
+                        _logger.LogWarning("[Federation] Inconsistent title list from {Server}; keeping cached items", server.Name);
+                        return null;
+                    }
                 }
 
                 if (!indexPage.HasMore)
@@ -2358,7 +2364,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     break;
                 }
 
-                if (cursor == indexPage.NextCursor)
+                if (indexPage.NextCursor <= (cursor ?? 0))
                 {
                     _logger.LogWarning("[Federation] Catalog index for {Source} stopped advancing; keeping cached items", source.RemoteLibraryName);
                     return null;
@@ -2368,7 +2374,6 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var context = SyncContext(mapping, server, config, mediaType);
-            var stored = _cache.GetSyncIndex(key);
             var now = DateTime.UtcNow;
             var trusted = stored != null
                 && string.Equals(stored.Context, context, StringComparison.Ordinal)
@@ -2416,6 +2421,49 @@ namespace Jellyfin.Plugin.Federation.Services
             return new IndexPlanResult(true, plan);
         }
 
+        // Only explicit ID batches are independent. Cursor pages, media types and
+        // cache writes must stay ordered (series before episodes, albums before songs).
+        private async IAsyncEnumerable<List<BaseItemDto>?> DownloadBatchesAsync(
+            IndexPlan plan, RemoteServer server, RemoteLibrarySource source, RemoteServerClient client,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var pending = new Queue<Task<List<BaseItemDto>?>>();
+            Task<List<BaseItemDto>?> Fetch(Guid[] ids) => WithRetriesAsync(async () =>
+            {
+                var items = await client.GetItemsAsync(mediaType: plan.MediaType, parentId: source.RemoteLibraryId,
+                    ids: ids, limit: ids.Length, cancellationToken: stop.Token).ConfigureAwait(false);
+                // A truncated successful HTTP response can otherwise prune titles.
+                // Reject duplicates and unrelated IDs as well as a short list.
+                if (items == null || items.Count != ids.Length) return null;
+                var expected = ids.ToHashSet();
+                return items.All(item => expected.Remove(item.Id)) ? items : null;
+            }, "A download batch", server, stop.Token);
+
+            try
+            {
+                foreach (var ids in plan.ToFetch.Chunk(Math.Max(1, IdsBatchSize)))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    pending.Enqueue(Fetch(ids));
+                    if (pending.Count == 2) yield return await pending.Dequeue().ConfigureAwait(false);
+                }
+
+                if (pending.Count > 0) yield return await pending.Dequeue().ConfigureAwait(false);
+            }
+            finally
+            {
+                // Never leave a speculative request or its retries running after
+                // a failure, cancellation or a consumer that stopped early.
+                if (pending.Count > 0)
+                {
+                    stop.Cancel();
+                    try { await Task.WhenAll(pending).ConfigureAwait(false); }
+                    catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+                }
+            }
+        }
+
         /// <summary>
         /// Download phase for one planned item type: marks unchanged titles seen and
         /// fetches the rest by id. Titles missing from the complete list are simply
@@ -2444,83 +2492,87 @@ namespace Jellyfin.Plugin.Federation.Services
 
             var total = plan.Keep.Count;
             var batchNumber = 0;
-            foreach (var batch in plan.ToFetch.Chunk(Math.Max(1, IdsBatchSize)))
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
                 var bytesBefore = client.CatalogBytesReceived;
-                // Type and library go along: see the Ids query in Peer/Items.
-                var items = await WithRetriesAsync(
-                    () => client.GetItemsAsync(mediaType: plan.MediaType, parentId: source.RemoteLibraryId, ids: batch, limit: batch.Length, cancellationToken: cancellationToken),
-                    "A download batch",
-                    server,
-                    cancellationToken).ConfigureAwait(false);
-                var received = client.CatalogBytesReceived - bytesBefore;
-                Status.Update(statusKey, s => s.BytesReceived += received);
-                if (items == null)
+                await foreach (var items in DownloadBatchesAsync(plan, server, source, client, cancellationToken).ConfigureAwait(false))
                 {
-                    Status.Fail(statusKey, $"Downloading titles from {server.Name} failed part-way" + (client.LastCatalogFailure != null ? $" ({client.LastCatalogFailure})" : ".") + " Nothing was removed; the next sync continues.");
-                    return null;
-                }
-
-                foreach (var remoteItem in items)
-                {
-                    if (!plan.Index.TryGetValue(remoteItem.Id, out var hash))
+                    cancellationToken.ThrowIfCancellationRequested();
+                    // Both in-flight requests share a byte counter. Charge its delta once.
+                    var bytesNow = client.CatalogBytesReceived;
+                    var received = bytesNow - bytesBefore;
+                    bytesBefore = bytesNow;
+                    Status.Update(statusKey, s => s.BytesReceived += received);
+                    if (items == null)
                     {
-                        continue;
+                        Status.Fail(statusKey, $"Downloading titles from {server.Name} failed part-way" + (client.LastCatalogFailure != null ? $" ({client.LastCatalogFailure})" : ".") + " Nothing was removed; the next sync continues.");
+                        return null;
                     }
 
-                    try
+                    foreach (var remoteItem in items)
                     {
-                        if (!PeerCatalogPage.IsOwned(remoteItem)
-                            || !IncomingContentFilterService.IsAllowedByIncomingFilter(config.IncomingFilter, remoteItem, FederationRating.Resolve(_cache, server.Id, remoteItem.Id, remoteItem.OfficialRating)))
+                        if (!plan.Index.TryGetValue(remoteItem.Id, out var hash))
                         {
-                            plan.Next.Items[remoteItem.Id] = new SyncIndexItem { H = hash, Skip = true };
                             continue;
                         }
 
-                        if (UpsertRemoteItem(mapping, remoteItem, server, config, seen) != null)
+                        try
                         {
-                            seen.Add(remoteItem.Id);
-                            total++;
-                            var isEpisode = remoteItem.Type == Jellyfin.Data.Enums.BaseItemKind.Episode;
-                            var isSong = remoteItem.Type == Jellyfin.Data.Enums.BaseItemKind.Audio;
-                            plan.Next.Items[remoteItem.Id] = new SyncIndexItem
+                            if (!PeerCatalogPage.IsOwned(remoteItem)
+                                || !IncomingContentFilterService.IsAllowedByIncomingFilter(config.IncomingFilter, remoteItem, FederationRating.Resolve(_cache, server.Id, remoteItem.Id, remoteItem.OfficialRating)))
                             {
-                                H = hash,
-                                Season = isEpisode ? remoteItem.SeasonId : null,
-                                Series = isEpisode ? remoteItem.SeriesId : isSong ? remoteItem.AlbumId : null
-                            };
+                                plan.Next.Items[remoteItem.Id] = new SyncIndexItem { H = hash, Skip = true };
+                                continue;
+                            }
+
+                            if (UpsertRemoteItem(mapping, remoteItem, server, config, seen) != null)
+                            {
+                                seen.Add(remoteItem.Id);
+                                total++;
+                                var isEpisode = remoteItem.Type == Jellyfin.Data.Enums.BaseItemKind.Episode;
+                                var isSong = remoteItem.Type == Jellyfin.Data.Enums.BaseItemKind.Audio;
+                                plan.Next.Items[remoteItem.Id] = new SyncIndexItem
+                                {
+                                    H = hash,
+                                    Season = isEpisode ? remoteItem.SeasonId : null,
+                                    Series = isEpisode ? remoteItem.SeriesId : isSong ? remoteItem.AlbumId : null
+                                };
+                            }
+
+                            // else: an orphaned episode. Left out of the index so it is
+                            // fetched again next cycle, once its series may be present.
                         }
-
-                        // else: an orphaned episode. Left out of the index so it is
-                        // fetched again next cycle, once its series may be present.
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogWarning(ex, "[Federation] Failed to upsert item {Name}", remoteItem.Name);
+                            Status.Fail(statusKey, $"\"{remoteItem.Name}\" from {server.Name} couldn't be stored. Nothing was removed; the Log tab has details.");
+                            return null;
+                        }
                     }
-                    catch (OperationCanceledException)
+
+                    Status.Update(statusKey, s => s.Downloaded += items.Count);
+
+                    // Only publish immutable snapshots. A full dictionary copy per
+                    // batch grows quadratically. Copy at disk checkpoints instead.
+                    if (++batchNumber % Math.Max(1, SaveEveryBatches) == 0)
                     {
-                        throw;
+                        _cache.SetSyncIndex(plan.Key, CopyOf(plan.Next));
+                        await _cache.SaveAsync(cancellationToken).ConfigureAwait(false);
                     }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "[Federation] Failed to upsert item {Name}", remoteItem.Name);
-                        Status.Fail(statusKey, $"\"{remoteItem.Name}\" from {server.Name} couldn't be stored. Nothing was removed; the Log tab has details.");
-                        return null;
-                    }
-                }
-
-                Status.Update(statusKey, s => s.Downloaded += batch.Length);
-
-                // Record progress after every batch: everything kept or fetched so
-                // far is trusted next time, so a sync that fails or is interrupted
-                // later resumes with the titles still missing instead of starting
-                // over. The prune still waits for a complete, successful pass.
-                _cache.SetSyncIndex(plan.Key, CopyOf(plan.Next));
-                if (++batchNumber % Math.Max(1, SaveEveryBatches) == 0)
-                {
-                    await _cache.SaveAsync(cancellationToken).ConfigureAwait(false);
                 }
             }
+            finally
+            {
+                // An interrupted run can resume with every successfully imported
+                // item. This plan is no longer mutated after this point.
+                if (batchNumber > 0 || plan.ToFetch.Count == 0)
+                    _cache.SetSyncIndex(plan.Key, plan.Next);
+            }
 
-            _cache.SetSyncIndex(plan.Key, plan.Next);
             if (plan.ToFetch.Count > 0)
             {
                 _logger.LogInformation(

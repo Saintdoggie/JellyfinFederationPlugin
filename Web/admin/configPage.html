@@ -2,38 +2,46 @@
     <div data-role="content">
         <div class="content-primary">
             <style>
-                /* Plain text on this page (headings, hints, labels, roster rows) has no
-                   emby-* class carrying a colour of its own and relies on inheriting
-                   Jellyfin's theme text colour from an ancestor. On at least one real
-                   install that inheritance did not hold - text rendered browser-default
-                   black, illegible on the dark dashboard. Forced explicitly here, but
-                   wrapped in :where() so it contributes ZERO specificity: an ID
-                   selector's normal specificity would outrank Jellyfin's own
-                   .emby-button/.emby-select/etc rules and silently override colours
-                   those elements had deliberately set. With :where(), any more specific
-                   rule still wins; this only fills the gap where nothing else set one. */
-                :where(#federationConfigPage) { color: var(--theme-body-text-color, var(--primary-text-color, #eee)); }
-
-                /* Everything below fills gaps Jellyfin's own dashboard classes don't
-                   cover (tab row, roster rows, progress bar). Structure is still
-                   native sectionTitle/fieldDescription/inputContainer/emby-input/
-                   emby-select/emby-checkbox/raised/button-submit/button-flat, but
-                   roster rows and the summary cards now sit on soft translucent
-                   cards with status pills, skeletons and toasts (see the fed-card/
-                   fed-pill/fed-skeleton/fed-toast rules below). Every colour still
-                   comes from a CSS variable or a translucent gray that sits fine
-                   on both light and dark themes - the black-text-on-dark lesson
-                   from the :where() fix above is not relearned here. */
+                /* Local palette. Jellyfin's navigation and playback overlays keep their own theme. */
                 #federationConfigPage {
-                    --fed-accent: var(--theme-primary-color, var(--primary-accent-color, #00a4dc));
-                    --fed-border: rgba(128,128,128,0.30);
-                    --fed-border-soft: rgba(128,128,128,0.16);
-                    --fed-pick-bg: var(--theme-background-color, #202427);
-                    --fed-pick-fg: var(--theme-body-text-color, #f1f4f6);
-                    --fed-pick-action: var(--theme-primary-color, #67cef2);
-                    --fed-ok-text: #4fbf4a;
-                    --fed-err-text: #e06c6c;
-                    --fed-warn-text: #e0a04a;
+                    color-scheme:dark;
+                    --fed-canvas:#1e2023;
+                    --fed-surface:#292c30;
+                    --fed-surface-raised:#35393e;
+                    --fed-input-bg:#222529;
+                    --fed-text:#f9fafb;
+                    --fed-secondary:#c0c5cb;
+                    --fed-accent:#abd4ed;
+                    --fed-action-bg:#f2f4f5;
+                    --fed-action-ink:#22252a;
+                    --fed-border:#5e646c;
+                    --fed-border-soft:#41454b;
+                    --fed-pick-bg:var(--fed-surface);
+                    --fed-pick-fg:var(--fed-text);
+                    --fed-pick-action:var(--fed-accent);
+                    --fed-ok-text:#a0dbbf;
+                    --fed-err-text:#ffb1aa;
+                    --fed-warn-text:#f6d295;
+                    background-color:var(--fed-canvas);
+                    color:var(--fed-text);
+                }
+                :is(html,body)[data-theme="light"] #federationConfigPage,
+                html:has(link[rel="stylesheet"][href*="/light/"],link[rel="stylesheet"][href*="light.theme."]) #federationConfigPage {
+                    color-scheme:light;
+                    --fed-canvas:#f1f2f4;
+                    --fed-surface:#fff;
+                    --fed-surface-raised:#e6e9ed;
+                    --fed-input-bg:#f7f8fa;
+                    --fed-text:#171a1e;
+                    --fed-secondary:#505862;
+                    --fed-accent:#18597c;
+                    --fed-action-bg:#292c30;
+                    --fed-action-ink:#fff;
+                    --fed-border:#838b96;
+                    --fed-border-soft:#cfd4db;
+                    --fed-ok-text:#166641;
+                    --fed-err-text:#982b25;
+                    --fed-warn-text:#7a4a09;
                 }
 
                 /* Section rhythm (matches the dashboard's verticalSection spacing) */
@@ -49,17 +57,17 @@
                    (muted labels, accent underline on the active tab) without wiring
                    into its SPA view router, which a single static plugin page has no
                    clean way to hook into. */
-                #federationConfigPage .fed-tabs { position:sticky; top:0; z-index:20; display:flex; flex-wrap:nowrap; gap:.35em; overflow-x:auto; overflow-y:hidden; overscroll-behavior-x:contain; scroll-padding-inline:.5em; scrollbar-width:none; -webkit-overflow-scrolling:touch; border:1px solid var(--fed-border-soft); border-radius:.8em; margin:0 0 1.4em; padding:.3em; background:var(--theme-background-color, rgba(20,20,20,.96)); box-shadow:0 .35em 1.2em rgba(0,0,0,.12); }
+                #federationConfigPage .fed-tabs { position:sticky; top:0; z-index:20; display:flex; flex-wrap:nowrap; gap:.35em; overflow-x:auto; overflow-y:hidden; overscroll-behavior-x:contain; scroll-padding-inline:.5em; scrollbar-width:none; -webkit-overflow-scrolling:touch; border:1px solid var(--fed-border-soft); border-radius:.8em; margin:0 0 1.4em; padding:.3em; background:var(--fed-surface); }
                 #federationConfigPage .fed-tabs::-webkit-scrollbar { display:none; }
                 #federationConfigPage .fed-tab-btn {
-                    flex:0 0 auto; white-space:nowrap; background:transparent; border:0; border-radius:.55em;
-                    color:inherit; opacity:.68; font-family:inherit; font-size:inherit; font-weight:600;
+                    flex:1 0 auto; display:inline-flex; align-items:center; justify-content:center; gap:.55em; white-space:nowrap; background:transparent; border:0; border-radius:.55em;
+                    color:var(--fed-secondary); font-family:inherit; font-size:.94em; font-weight:600;
                     margin:0; min-height:2.75em; padding:.58em .95em; cursor:pointer;
                     transition:background-color 150ms ease,color 150ms ease,opacity 150ms ease;
                 }
                 #federationConfigPage .fed-tab-btn:hover { opacity:1; background:rgba(128,128,128,.14); }
                 #federationConfigPage .fed-tab-btn:focus-visible { outline:2px solid var(--fed-accent); outline-offset:-2px; opacity:1; }
-                #federationConfigPage .fed-tab-btn.fed-tab-btn-active { opacity:1; color:var(--fed-accent); background:rgba(128,128,128,.18); box-shadow:inset 0 -2px 0 var(--fed-accent); }
+                #federationConfigPage .fed-tab-btn.fed-tab-btn-active { opacity:1; color:var(--fed-text); background:var(--fed-surface-raised); box-shadow:inset 0 -2px 0 var(--fed-accent); }
                 #federationConfigPage .fed-tabpanel { display: none; }
                 #federationConfigPage .fed-tabpanel.fed-tabpanel-active { display: block; }
 
@@ -213,10 +221,22 @@
                 #federationConfigPage .fed-librow:hover { background: rgba(128,128,128,0.08); }
                 #federationConfigPage .fed-libmeta { opacity: 0.55; font-size: 0.85em; }
                 #federationConfigPage .fed-libtype { width: auto; max-width: 12em; font-size: 0.9em; }
-                #federationConfigPage .fed-picker-actions { margin: 0.4em 0 0.8em; font-size: 0.92em; display: flex; gap: 1.2em; }
-                #federationConfigPage .fed-picker-actions a { color: var(--fed-accent); cursor: pointer; text-decoration: none; }
-                #federationConfigPage .fed-picker-actions a:hover,
-                #federationConfigPage .fed-picker-actions a:focus-visible { text-decoration: underline; }
+                #fedPickerTools[hidden] { display:none; }
+                #fedPickerTools .fed-picker-filters, #fedPickerTools .fed-picker-actions { display:flex; flex-wrap:wrap; align-items:center; gap:.6em; margin-top:.7em; }
+                #fedPickerTools .fed-picker-filters > * { min-width:0; max-width:100%; margin:0; box-sizing:border-box; }
+                #fedPickerSearch { flex:2 1 14em; }
+                #fedPickerFilter { flex:1 1 11em; }
+                #fedPickerTools .fed-picker-filters > select { color:inherit; background-color:var(--fed-surface-raised); border:1px solid var(--fed-border); border-radius:.3em; padding:.55em; }
+                #fedPickerFilter option { background:Canvas; color:CanvasText; }
+                #fedPickerSummary { flex:1 1 15em; font-size:.92em; font-variant-numeric:tabular-nums; }
+                #fedPickerTools button { margin:0; font-size:.9em; }
+                #fedPickerList .fed-libgroup + .fed-libgroup { border-top:1px solid var(--fed-border-soft); padding-top:1em; }
+                #fedPickerList .fed-libgroup { overflow-wrap:anywhere; }
+                #fedPickerList .fed-librow { gap:.3em .7em; padding:.6em; }
+                #fedPickerList .fed-librow > .fed-library-name { flex:1 1 10em; }
+                #fedPickerList .fed-librow .fed-libmeta { opacity:.8; }
+                #fedPickerList .fed-librow:has(input:checked) { background:var(--fed-surface-raised); }
+                #fedPickerList .fed-destination { font-weight:600; }
                 #federationConfigPage .fed-liblist { max-height: 18em; overflow-y: auto; border: 1px solid var(--fed-border-soft); border-radius: 0.35em; padding: 0.75em; margin-top: 0.65em; }
                 #federationConfigPage .fed-selected { margin-top: 0.75em; font-size: 0.9em; color: var(--fed-ok-text); }
                 #federationConfigPage .fed-mapping { border-bottom: 1px solid var(--fed-border-soft); padding: 1em 0; }
@@ -425,6 +445,21 @@
                 #federationConfigPage #fedHealth { overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
                 #fedHealth, #fedHealth summary, #fedHealth button { scroll-margin-block-start:5em; }
                 #fedHealth summary:focus-visible, #fedHealth button:focus-visible { outline:2px solid var(--fed-accent); outline-offset:3px; }
+                #fedLibraryStats { overflow-wrap:anywhere; }
+                #fedLibraryStats table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+                #fedLibraryStats th, #fedLibraryStats td { padding:.6em .35em; text-align:end; border-bottom:1px solid var(--fed-border-soft); }
+                #fedLibraryStats tr > :first-child { text-align:start; }
+                #fedLibraryStatsRows { overflow-x:auto; }
+                #fedLibraryStatsStatus { display:flex; gap:.75em 2em; flex-wrap:wrap; }
+                #fedLibraryStatsStatus strong { display:block; font-size:1.35em; font-variant-numeric:tabular-nums; }
+                #fedLibraryStatsRows small { display:block; font-weight:400; }
+                #fedLibraryStats table { min-width:30em; }
+                #fedLibraryStats table th:first-child { min-width:6em; }
+                #fedLibraryStats tbody tr:hover { background:var(--fed-surface-raised); }
+                #fedFriendList .fed-server-head strong { min-width:0; overflow-wrap:anywhere; }
+                #fedFriendList .fed-server-head .fed-health[data-state="offline-hidden"] { color:var(--fed-warn-text); }
+                #fedFriendList .fed-server-head .fed-pill:empty { display:none; }
+                #fedFriendList { margin-bottom:1.2em; }
                 #fedHealthSummary { font-size:.9em; font-weight:400; margin-inline-start:.6em; }
                 #fedHealth .fed-health-line { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.25em 1em; }
                 #fedHealth .fed-health-line > * { margin:0; min-width:0; }
@@ -461,7 +496,7 @@
                 /* Premium pass: a restrained surface hierarchy, compact status
                    cards and a stable scrollable tab rail. Motion only reinforces
                    navigation/selection and is disabled when the OS requests it. */
-                #federationConfigPage { --fed-surface: rgba(128,128,128,.055); --fed-surface-raised: rgba(128,128,128,.09); max-width:76rem; margin-inline:auto; }
+                #federationConfigPage { max-width:76rem; margin-inline:auto; }
                 #federationConfigPage .fed-tabpanel > .verticalSection,
                 #federationConfigPage .fed-tabpanel > details.fed-details { background:var(--fed-surface); border:1px solid var(--fed-border-soft); border-radius:.85em; padding:clamp(1em,2.4vw,1.6em); box-shadow:0 .5em 1.7em rgba(0,0,0,.10); }
                 #federationConfigPage .fed-statusstrip { display:grid; grid-template-columns:repeat(3,minmax(8em,1fr)) auto; align-items:stretch; gap:.65em; }
@@ -525,10 +560,10 @@
                 #federationConfigPage .fed-savebar { display:flex; flex-wrap:wrap; align-items:center; gap:.6em 1em; margin:0 0 1em; padding:.7em 1em; border:1px solid var(--fed-border-soft); border-radius:.75em; background:var(--fed-surface); }
                 #federationConfigPage .fed-savebar-text { flex:1 1 14em; }
                 #federationConfigPage .fed-savebar[data-dirty="false"] { display:none; }
-                #federationConfigPage .fed-savebar[data-dirty="true"] { position:sticky; bottom:.8em; z-index:15; border-color:var(--fed-accent); background:var(--theme-background-color, #181818); box-shadow:0 .4em 1.4em rgba(0,0,0,.3); }
+                #federationConfigPage .fed-savebar[data-dirty="true"] { position:sticky; bottom:.8em; z-index:15; border-color:var(--fed-accent); background:var(--fed-surface-raised); box-shadow:0 .4em 1.4em rgba(0,0,0,.3); }
                 #federationConfigPage .fed-savebar[data-dirty="true"] .fed-savebar-text { opacity:1; font-weight:600; }
                 /* The one save notice for the whole page. */
-                #federationConfigPage .fed-savemsg { position:fixed; right:1.2em; bottom:1.2em; z-index:1000; max-width:min(26em, calc(100vw - 2.4em)); padding:.65em 1.05em; border:1px solid var(--fed-border); border-radius:.6em; background:var(--theme-background-color, #202020); box-shadow:0 .4em 1.4em rgba(0,0,0,.35); opacity:0; pointer-events:none; transform:translateY(.4em); transition:opacity 150ms ease, transform 150ms ease; }
+                #federationConfigPage .fed-savemsg { position:fixed; right:1.2em; bottom:1.2em; z-index:1000; max-width:min(26em, calc(100vw - 2.4em)); padding:.65em 1.05em; border:1px solid var(--fed-border); border-radius:.6em; background:var(--fed-surface-raised); box-shadow:0 .4em 1.4em rgba(0,0,0,.35); opacity:0; pointer-events:none; transform:translateY(.4em); transition:opacity 150ms ease, transform 150ms ease; }
                 #federationConfigPage .fed-savemsg.fed-savemsg-show { opacity:1; transform:none; }
                 @keyframes fed-panel-in { from { opacity:0; transform:translateY(.25em); } to { opacity:1; transform:none; } }
                 @media (max-width:44em) {
@@ -557,6 +592,88 @@
                     #federationConfigPage .fed-tab-btn { min-height:3em; padding-inline:1.05em; }
                     #federationConfigPage .emby-button { min-height:2.8em; }
                 }
+                /* The header shares one status strip. Keep separate cards for actionable sections. */
+                #federationConfigPage .content-primary { min-width:0; }
+                #federationConfigPage #fedConfigForm { max-width:none; width:100%; }
+                #federationConfigPage .fed-head { gap:1em 1.5em; margin-block:.5em 1em; }
+                #federationConfigPage .fed-head-text { display:grid; grid-template-columns:auto 1fr; align-items:center; column-gap:.85em; }
+                #federationConfigPage .fed-mark { grid-row:span 2; width:2.1em; height:2.1em; padding:.48em; background:var(--fed-surface-raised); color:var(--fed-accent); border-radius:.82em; }
+                #federationConfigPage .fed-head-text h2.sectionTitle { font-size:1.8em; font-weight:650; line-height:1.15; }
+                #federationConfigPage .fed-head-text .fieldDescription { font-size:.9em; }
+                #federationConfigPage .fed-head .fed-statusstrip { flex:1 1 35em; max-width:none; border:1px solid var(--fed-border-soft); border-radius:.85em; background:var(--fed-surface); padding:.8em 1em; gap:.45em 0; grid-template-columns:1fr 1fr 1.45fr auto; }
+                #federationConfigPage .fed-stat { flex-direction:column-reverse; background:none; border:0; border-radius:0; min-height:0; padding:.05em .9em; gap:.3em; font-variant-numeric:tabular-nums; }
+                #federationConfigPage .fed-stat + .fed-stat { border-inline-start:1px solid var(--fed-border-soft); }
+                #federationConfigPage .fed-stat:first-child { padding-inline-start:0; }
+                #federationConfigPage .fed-stat span { letter-spacing:.015em; font-size:.88em; }
+                #federationConfigPage .fed-stat strong { font-size:1.28em; margin:0; }
+                #federationConfigPage #fedStatRefresh { font-size:1.03em; font-weight:600; line-height:1.45; }
+                #federationConfigPage .fed-synchealth-ok { font-size:.88em; color:var(--fed-secondary); }
+                #federationConfigPage .fed-synchealth-ok::before, #fedFriendList .fed-health::before {
+                    content:""; background:currentColor; width:.52em; height:.52em; display:inline-block; border-radius:50%; margin-inline-end:.55em; vertical-align:.1em;
+                }
+                #federationConfigPage .fed-synchealth-ok::before { background:var(--fed-ok-text); }
+                #federationConfigPage .fed-nav-icon { width:1.22em; height:1.22em; flex-shrink:0; pointer-events:none; }
+                #federationConfigPage .fed-tab-btn-active .fed-nav-icon { color:var(--fed-accent); }
+                #federationConfigPage .fed-panel-head { gap:.6em 1em; margin-block:1.5em 1em; align-items:center; }
+                #federationConfigPage .fed-panel-head .sectionTitle { font-size:1.36em; font-weight:650; margin:0 0 .22em; }
+                #federationConfigPage .sectionTitle, #federationConfigPage .inputLabel { color:var(--fed-text); }
+                #federationConfigPage :is(.fed-stat span,.fieldDescription,.fed-muted,.fed-syncrow-meta,.fed-summary-hint,.fed-hint,.fed-server-url,.fed-libmeta,#fedHealthSummary,#fedPickerSummary) {
+                    color:var(--fed-secondary); opacity:1; line-height:1.45;
+                }
+                #federationConfigPage .fieldDescription { font-size:.935em; }
+                #federationConfigPage .fed-tabpanel > details.fed-details { margin-bottom:.65em; padding:.95em 1.15em; }
+                #federationConfigPage .fed-tabpanel > details.fed-details > summary { list-style:none; position:relative; padding-inline-start:1.55em; display:flex; align-items:center; gap:.4em .8em; flex-wrap:wrap; font-size:1em; }
+                #federationConfigPage .fed-tabpanel > details.fed-details > summary::-webkit-details-marker { display:none; }
+                #federationConfigPage .fed-tabpanel > details.fed-details > summary::before { content:""; position:absolute; inset-inline-start:0; top:.47em; width:.43em; height:.43em; border-inline-end:2px solid var(--fed-secondary); border-bottom:2px solid var(--fed-secondary); transform:rotate(-45deg); margin-inline:.1em .2em; }
+                #federationConfigPage .fed-tabpanel > details.fed-details[open] > summary::before { transform:rotate(45deg); }
+                #federationConfigPage .fed-tabpanel > details.fed-details[open] > summary { padding-bottom:.9em; margin-bottom:.95em; border-bottom:1px solid var(--fed-border-soft); }
+                #federationConfigPage .fed-details > summary span { margin:0; }
+                #federationConfigPage .fed-card, #federationConfigPage #fedNewFriend { background:var(--fed-surface); border:1px solid var(--fed-border-soft); border-radius:.85em; padding:1.25em; }
+                #federationConfigPage .fed-card-title { font-size:1.1em; margin-bottom:.65em; }
+                #federationConfigPage .fed-list-head { margin:.35em 0; }
+                #fedFriendList .fed-server { padding:1em; margin:.55em 0; }
+                #fedFriendList .fed-server-head { gap:.55em .85em; }
+                #fedFriendList .fed-server-head strong { order:-1; font-size:1.08em; }
+                #fedFriendList .fed-server-head .fed-health { background:var(--fed-input-bg); border:0; margin:0; font-size:.84em; text-align:center; white-space:normal; opacity:1; }
+                #fedFriendList .fed-server-head .fed-server-url { color:var(--fed-secondary); font-size:.88em; }
+                #federationConfigPage .fed-seg { background:var(--fed-input-bg); }
+                #federationConfigPage .fed-seg-btn.fed-seg-btn-active { background:var(--fed-surface-raised); color:var(--fed-text); }
+                #federationConfigPage .emby-button { min-height:2.55em; border-radius:.5em; text-shadow:none; font-weight:600; font-size:.94em; }
+                #federationConfigPage .emby-button.raised, #federationConfigPage .fed-head-action {
+                    padding:.62em 1.05em; background:var(--fed-surface-raised); border:1px solid var(--fed-border); color:var(--fed-text); box-shadow:none;
+                }
+                #federationConfigPage .fed-head-action { display:inline-flex; align-items:center; justify-content:center; gap:.52em; margin:0; }
+                #federationConfigPage .emby-button.button-flat:not(.fed-head-action) { color:var(--fed-accent); border:0; background:transparent; }
+                #federationConfigPage #fedNewFriendOpen, #federationConfigPage .button-submit.raised { color:var(--fed-action-ink); background:var(--fed-action-bg); border-color:transparent; }
+                #federationConfigPage .emby-button:not(:disabled):hover { box-shadow:inset 0 0 0 1px var(--fed-accent); }
+                #federationConfigPage :is(.emby-input, .emby-select), #fedPickerTools .fed-picker-filters > select {
+                    background-color:var(--fed-input-bg); color:var(--fed-text); border:1px solid var(--fed-border); border-radius:.5em;
+                    min-height:2.65em; padding-block:.58em; padding-inline-start:.8em; font:inherit; box-sizing:border-box;
+                }
+                #federationConfigPage .emby-input::placeholder { opacity:1; color:var(--fed-secondary); }
+                #federationConfigPage :is(.emby-input,.emby-select):focus { border-color:var(--fed-accent); }
+                #federationConfigPage #fedPickerList .fed-librow, #federationConfigPage .fed-syncrow { background:var(--fed-input-bg); border-radius:.55em; padding:.8em 1em; margin-block:.4em; }
+                #federationConfigPage #fedPickerList .fed-librow:has(input:checked), #federationConfigPage #fedPickerList .fed-librow:hover { background:var(--fed-surface-raised); }
+                #federationConfigPage #fedPickerList .fed-librow input { margin:0; width:1.2em; height:1.2em; }
+                #federationConfigPage #fedPickerList .fed-libgroup:last-child { margin-bottom:0; }
+                #federationConfigPage #fedPickerList .fed-destination { color:var(--fed-accent); }
+                #federationConfigPage #fedLibraryStatsStatus { gap:1em; }
+                #federationConfigPage #fedLibraryStatsStatus > span { flex:1 1 8em; padding:.8em 1em; border-radius:.55em; background:var(--fed-input-bg); color:var(--fed-secondary); }
+                #fedLibraryStatsStatus strong { color:var(--fed-text); }
+                #fedLibraryStats thead { color:var(--fed-secondary); }
+                #fedLibraryStats tbody { font-variant-numeric:tabular-nums; }
+                #fedLibraryStats th, #fedLibraryStats td { padding:.8em .55em; }
+                @media (max-width:48em) {
+                    #federationConfigPage .fed-head .fed-statusstrip { grid-template-columns:repeat(2,minmax(0,1fr)); gap:.8em 0; padding:.8em; }
+                    #federationConfigPage .fed-statusstrip .fed-stat:nth-child(3) { padding:0; border:0; grid-column:auto; }
+                    #federationConfigPage .fed-statusstrip > .emby-button { grid-column:auto; justify-self:end; width:auto; }
+                    #federationConfigPage .fed-head-text { font-size:.9em; }
+                    #federationConfigPage .fed-tabpanel > details.fed-details, #federationConfigPage .fed-card { padding:.9em; }
+                    #federationConfigPage .fed-tabpanel > details.fed-details > summary span { flex-basis:100%; margin-inline-start:0; }
+                    #fedFriendList .fed-server-head .fed-server-url { flex-basis:100%; order:2; }
+                    #federationConfigPage .fed-catalog-toolbar, #federationConfigPage .fed-download-toolbar { grid-template-columns:1fr; }
+                    #federationConfigPage .fed-stat { overflow-wrap:anywhere; }
+                }
                 @media (prefers-reduced-motion:reduce) {
                     #federationConfigPage *, #federationConfigPage *::before, #federationConfigPage *::after { animation-duration:.01ms !important; transition-duration:.01ms !important; }
                 }
@@ -573,14 +690,15 @@
 
             <div class="fed-head">
                 <div class="fed-head-text">
+                    <svg class="fed-mark" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M15 5a3 3 0 1 1-6 0a3 3 0 1 1 6 0 M8 18a3 3 0 1 1-6 0a3 3 0 1 1 6 0 M22 18a3 3 0 1 1-6 0a3 3 0 1 1 6 0 M8 18h8 M10.5 8l-4 7M13.5 8l4 7"/></svg>
                     <h2 class="sectionTitle">Federation</h2>
-                    <p class="fieldDescription">Watch your friends' libraries on this server and share yours with them.</p>
+                    <p class="fieldDescription">Manage friends and shared libraries.</p>
                 </div>
                 <div class="fed-statusstrip" id="fedStatusCard">
-                    <div class="fed-stat"><strong id="fedStatServers">–</strong><span>friends connected</span></div>
-                    <div class="fed-stat"><strong id="fedStatItems">–</strong><span>titles from friends</span></div>
-                    <div class="fed-stat"><strong id="fedStatRefresh">–</strong><span>last sync</span></div>
-                    <button is="emby-button" type="button" class="emby-button button-flat fed-head-action" data-fed-action="refresh-cache">Sync now</button>
+                    <div class="fed-stat"><strong id="fedStatServers">–</strong><span>Servers enabled</span></div>
+                    <div class="fed-stat"><strong id="fedStatItems">–</strong><span>Indexed items</span></div>
+                    <div class="fed-stat"><strong id="fedStatRefresh">–</strong><span>Last sync</span></div>
+                    <button is="emby-button" type="button" class="emby-button button-flat fed-head-action" data-fed-action="refresh-cache"><svg class="fed-nav-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M20 10a8 8 0 0 0-14-4L3 9m0-5v5h5M4 14a8 8 0 0 0 14 4l3-3m0 5v-5h-5"/></svg>Sync now</button>
                 </div>
             </div>
 
@@ -605,33 +723,23 @@
                 removes titles.
             -->
             <div class="fed-tabs" id="fedTabs" role="tablist" aria-label="Federation">
-                <button id="fedTabFriends" aria-controls="fedPanelFriends" tabindex="0" is="emby-button" type="button" class="fed-tab-btn fed-tab-btn-active" data-fed-action="switch-tab" data-tab="friends" role="tab" aria-selected="true">Friends</button>
-                <button id="fedTabLibraries" aria-controls="fedPanelLibraries" tabindex="-1" is="emby-button" type="button" class="fed-tab-btn" data-fed-action="switch-tab" data-tab="libraries" role="tab" aria-selected="false">Libraries</button>
-                <button id="fedTabCatalog" aria-controls="fedPanelCatalog" tabindex="-1" is="emby-button" type="button" class="fed-tab-btn" data-fed-action="switch-tab" data-tab="catalog" role="tab" aria-selected="false">Hide titles</button>
-                <button id="fedTabBrowse" aria-controls="fedPanelBrowse" tabindex="-1" is="emby-button" type="button" class="fed-tab-btn" data-fed-action="switch-tab" data-tab="browse" role="tab" aria-selected="false">Downloads</button>
-                <button id="fedTabStorage" aria-controls="fedPanelStorage" tabindex="-1" is="emby-button" type="button" class="fed-tab-btn" data-fed-action="switch-tab" data-tab="storage" role="tab" aria-selected="false">Free up space</button>
-                <button id="fedTabAdvanced" aria-controls="fedPanelAdvanced" tabindex="-1" is="emby-button" type="button" class="fed-tab-btn" data-fed-action="switch-tab" data-tab="advanced" role="tab" aria-selected="false">Settings</button>
-                <button id="fedTabLog" aria-controls="fedPanelLog" tabindex="-1" is="emby-button" type="button" class="fed-tab-btn" data-fed-action="switch-tab" data-tab="log" role="tab" aria-selected="false">Log <span id="fedLogBadge" class="fed-log-badge"></span></button>
+                <button id="fedTabFriends" aria-controls="fedPanelFriends" tabindex="0" is="emby-button" type="button" class="fed-tab-btn fed-tab-btn-active" data-fed-action="switch-tab" data-tab="friends" role="tab" aria-selected="true"><svg class="fed-nav-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M15 20v-2a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v2 M12 7a3.5 3.5 0 1 0-7 0a3.5 3.5 0 1 0 7 0 M16 4a3.5 3.5 0 0 1 0 6.5 M18 14a4.5 4.5 0 0 1 4 4.5V20"/></svg>Friends</button>
+                <button id="fedTabLibraries" aria-controls="fedPanelLibraries" tabindex="-1" is="emby-button" type="button" class="fed-tab-btn" data-fed-action="switch-tab" data-tab="libraries" role="tab" aria-selected="false"><svg class="fed-nav-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M4 4h4v16H4z M11 4v16 M15 5l3-1 4 15-3 1z"/></svg>Libraries</button>
+                <button id="fedTabCatalog" aria-controls="fedPanelCatalog" tabindex="-1" is="emby-button" type="button" class="fed-tab-btn" data-fed-action="switch-tab" data-tab="catalog" role="tab" aria-selected="false"><svg class="fed-nav-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M3 3l18 18 M10 5.25C15 4 20 8 22 12q-1 2-3 4 M6 6q-3 2-4 6c2 4 7 8 14 6 M9 9a4 4 0 0 0 6 6"/></svg>Hide titles</button>
+                <button id="fedTabBrowse" aria-controls="fedPanelBrowse" tabindex="-1" is="emby-button" type="button" class="fed-tab-btn" data-fed-action="switch-tab" data-tab="browse" role="tab" aria-selected="false"><svg class="fed-nav-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>Downloads</button>
+                <button id="fedTabStorage" aria-controls="fedPanelStorage" tabindex="-1" is="emby-button" type="button" class="fed-tab-btn" data-fed-action="switch-tab" data-tab="storage" role="tab" aria-selected="false"><svg class="fed-nav-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M3 14l3-10h12l3 10v6H3z M3 14h18 M16 17h2"/></svg>Free up space</button>
+                <button id="fedTabAdvanced" aria-controls="fedPanelAdvanced" tabindex="-1" is="emby-button" type="button" class="fed-tab-btn" data-fed-action="switch-tab" data-tab="advanced" role="tab" aria-selected="false"><svg class="fed-nav-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M4 6h8m5 0h3M4 12h2m5 0h9M4 18h8m5 0h3M16 6a2 2 0 1 1-4 0a2 2 0 1 1 4 0M10 12a2 2 0 1 1-4 0a2 2 0 1 1 4 0M16 18a2 2 0 1 1-4 0a2 2 0 1 1 4 0"/></svg>Settings</button>
+                <button id="fedTabLog" aria-controls="fedPanelLog" tabindex="-1" is="emby-button" type="button" class="fed-tab-btn" data-fed-action="switch-tab" data-tab="log" role="tab" aria-selected="false"><svg class="fed-nav-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M5 3h14v18H5z M9 8h6 M9 12h6 M9 16h4"/></svg>Log <span id="fedLogBadge" class="fed-log-badge"></span></button>
             </div>
 
             <div id="fedPanelFriends" aria-labelledby="fedTabFriends" class="fed-tabpanel fed-tabpanel-active" data-tab-panel="friends" role="tabpanel">
                 <div class="fed-panel-head">
                     <div class="fed-panel-head-text">
                         <h3 class="sectionTitle">Friends</h3>
-                        <p class="fieldDescription">Servers you're connected with. Their shared titles show up in your libraries. Open Manage to choose what a friend can see of yours.</p>
+                        <p class="fieldDescription">Use Manage to choose what you share. Choose what to receive in Libraries.</p>
                     </div>
                     <button is="emby-button" type="button" class="raised emby-button" data-fed-action="new-friend-open" id="fedNewFriendOpen">Add a friend</button>
                 </div>
-
-                <details id="fedHealth" class="fed-details">
-                    <summary>Federation health <span id="fedHealthSummary" role="status" aria-live="polite"></span></summary>
-                    <div class="fed-health-line">
-                        <span id="fedHealthLocal"></span>
-                        <button type="button" is="emby-button" class="emby-button button-flat" id="fedHealthRefresh">Refresh snapshot</button>
-                    </div>
-                    <p>Direct Jellyfin friends only. Refresh reads saved measurements without contacting friends.</p>
-                    <div id="fedHealthRows"></div>
-                </details>
 
                 <div id="fedNewFriend" class="fed-subcard" style="display:none;">
                     <h4 class="fed-subhead">Add a friend</h4>
@@ -647,7 +755,20 @@
                         <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="new-friend-cancel">Cancel</button>
                     </div>
                 </div>
-                <details class="fed-subcard">
+                <div id="fedFriendStatus" class="fed-srvstatus" style="display:none;"></div>
+
+                <div id="fedFriendIncoming"></div>
+                <div id="fedPoolInvitesIncoming"></div>
+                <div id="fedFriendOutgoing"></div>
+
+                <div class="fed-list-head">
+                    <span class="fed-hint" id="fedAvailabilityHint">Offline titles stay in the index and return when the friend reconnects.</span>
+                    <span id="fedAvailabilityStatus" class="fed-muted" role="status"></span>
+                    <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="rescan-availability">Check all now</button>
+                </div>
+                <div id="fedFriendList"></div>
+
+                <details class="fed-details">
                     <summary>Add a Jellyfin login (Flex server)</summary>
                     <p class="fed-hint">No remote plugin required. Flex servers are used only after regular sources, or when they have the only copy. Nothing is shared back.</p>
                     <div class="inputContainer"><label class="inputLabel" for="fedAccountUrl">Server address</label><input id="fedAccountUrl" type="url" class="emby-input" placeholder="https://jellyfin.example.com" /></div>
@@ -656,18 +777,26 @@
                     <label class="fed-check-label"><input id="fedAccountConsent" type="checkbox" class="fed-check" /> The server owner permits this account to be connected to my server.</label>
                     <button id="fedAccountAdd" is="emby-button" type="button" class="raised emby-button" data-fed-action="add-account-server">Add Flex server</button>
                 </details>
-                <div id="fedFriendStatus" class="fed-srvstatus" style="display:none;"></div>
 
-                <div id="fedFriendIncoming"></div>
-                <div id="fedPoolInvitesIncoming"></div>
-                <div id="fedFriendOutgoing"></div>
 
-                <div class="fed-list-head">
-                    <span class="fed-hint" id="fedAvailabilityHint">A friend that can't be reached has its titles hidden until it's back. Nothing is deleted.</span>
-                    <span id="fedAvailabilityStatus" class="fed-muted" role="status"></span>
-                    <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="rescan-availability">Check all now</button>
-                </div>
-                <div id="fedFriendList"></div>
+                <details id="fedHealth" class="fed-details">
+                    <summary>Federation health <span id="fedHealthSummary" role="status" aria-live="polite"></span></summary>
+                    <div class="fed-health-line">
+                        <span id="fedHealthLocal"></span>
+                        <button type="button" is="emby-button" class="emby-button button-flat" id="fedHealthRefresh">Refresh snapshot</button>
+                    </div>
+                    <p>Direct Jellyfin friends only. Refresh reads saved measurements without contacting friends.</p>
+                    <div id="fedHealthRows"></div>
+                </details>
+
+                <details id="fedLibraryStats" class="fed-details">
+                    <summary>Library comparison <span class="fed-summary-hint">Imports, overlap and 4K</span></summary>
+                    <p id="fedLibraryStatsStatus" role="status"></p>
+                    <div id="fedLibraryStatsRows"></div>
+                    <p class="fieldDescription">Each imported movie or show counts once per friend. “Only here” means it appears on one direct friend’s server. Counts include offline friends and exclude disabled servers and local titles. The 4K column lists confirmed matches.</p>
+                    <button id="fedLibraryStatsRefresh" type="button" is="emby-button" class="emby-button button-flat">Refresh counts</button>
+                </details>
+
 
                 <details class="fed-details" id="fedMovieRequestsAdmin">
                     <summary>Movie requests <span class="fed-summary-hint">inbox and trusted owners</span></summary>
@@ -910,13 +1039,28 @@
                     <div class="fed-panel-head">
                         <div class="fed-panel-head-text">
                             <h3 class="sectionTitle">Libraries</h3>
-                            <p class="fieldDescription">Pick which of your friends' libraries come into this server. Checked libraries are added into your existing Movies and Shows folders by type. Cover art and details come from the friend's server.</p>
+                            <p class="fieldDescription">Checked libraries are added into your existing Movies and Shows folders by type. Choose Save library choices to apply changes.</p>
                         </div>
                     </div>
 
                     <div id="fedLibraryPicker" class="fed-card">
                         <h4 class="fed-card-title">Friends' libraries</h4>
                         <p class="fieldDescription" id="fedPickerHint">Loading remote libraries…</p>
+                        <div id="fedPickerTools" hidden>
+                            <div class="fed-picker-filters">
+                                <input id="fedPickerSearch" type="search" class="emby-input" autocomplete="off" placeholder="Find a friend, library or destination" aria-label="Find a friend, library or destination" aria-controls="fedPickerList" />
+                                <select id="fedPickerFilter" class="emby-select" aria-label="Filter library choices" aria-controls="fedPickerList">
+                                    <option value="">All libraries</option>
+                                    <option value="selected">Selected</option>
+                                    <option value="unselected">Not selected</option>
+                                </select>
+                            </div>
+                            <div class="fed-picker-actions">
+                                <span id="fedPickerSummary" role="status" aria-live="polite"></span>
+                                <button type="button" class="emby-button button-flat" data-fed-action="picker-all" id="fedPickerAll">Select shown</button>
+                                <button type="button" class="emby-button button-flat" data-fed-action="picker-none" id="fedPickerNone">Clear shown</button>
+                            </div>
+                        </div>
                         <div id="fedPickerList"></div>
                     </div>
 
@@ -3620,6 +3764,74 @@
                     /* Federation health dashboard. Local snapshot only; never render names, errors or addresses. */
                     var fedHealth = (function () {
                         var owner, box, summary, local, rows, refresh, pending;
+                        var stats, statsRequest;
+                        function clearStats() {
+                            if (statsRequest) { statsRequest.abort(); statsRequest = null; }
+                            if (!stats) { return; }
+                            stats.querySelector('#fedLibraryStatsRows').textContent = '';
+                            stats.querySelector('#fedLibraryStatsStatus').textContent = '';
+                            stats.querySelector('button').disabled = false;
+                        }
+                        function loadStats() {
+                            if (!stats || !stats.open || statsRequest || !current()) { return; }
+                            var request = statsRequest = new AbortController();
+                            var target = stats.querySelector('#fedLibraryStatsRows');
+                            var status = stats.querySelector('#fedLibraryStatsStatus');
+                            var button = stats.querySelector('button');
+                            button.disabled = true;
+                            status.textContent = 'Counting local library cards…';
+                            var timer = setTimeout(function () { request.abort(); }, 20000);
+                            fedFetch('/Plugins/Federation/FriendLibrary', { cache: 'no-store', signal: request.signal })
+                                .then(readJson).then(function (data) {
+                                    if (statsRequest !== request || !current()) { return; }
+                                    function number(row, label) {
+                                        var value = field(row, label);
+                                        if (!count(value)) { throw new Error(); }
+                                        return value.toLocaleString();
+                                    }
+                                    var friends = field(data, 'friends');
+                                    if (!Array.isArray(friends)) { throw new Error(); }
+                                    var table = document.createElement('table');
+                                    table.setAttribute('aria-label', 'Imported titles per friend');
+                                    var head = add(add(table, 'thead'), 'tr');
+                                    ['Friend', 'Movies', 'Shows', 'Only here', '4K movies'].forEach(function (label) {
+                                        add(head, 'th', label).scope = 'col';
+                                    });
+                                    var body = add(table, 'tbody');
+                                    friends.forEach(function (row, i) {
+                                        var server = currentConfig.RemoteServers.find(function (s) { return s.Id === field(row, 'serverId'); });
+                                        var tr = add(body, 'tr');
+                                        add(tr, 'th', server && server.Name || 'Friend ' + (i + 1)).scope = 'row';
+                                        ['movies', 'shows', 'exclusive'].forEach(function (label) {
+                                            add(tr, 'td', number(row, label));
+                                        });
+                                        var movies = field(row, 'movies'), known = field(row, 'knownResolution'), uhd = field(row, 'movies4K');
+                                        if (!count(known) || known > movies || !count(uhd) || uhd > known) { throw new Error(); }
+                                        var quality = add(tr, 'td', !movies ? '—' : !known ? 'Unknown' : uhd.toLocaleString());
+                                        if (known && known < movies) {
+                                            add(quality, 'small', (movies - known).toLocaleString() + ' unknown');
+                                        }
+                                    });
+                                    status.textContent = friends.length ? '' : 'No enabled direct friends.';
+                                    if (friends.length) {
+                                        [['movies', 'Movies'], ['shows', 'Shows'], ['shared', 'On multiple servers']].forEach(function (pair) {
+                                            var metric = add(status, 'span');
+                                            add(metric, 'strong', number(data, pair[0]));
+                                            add(metric, 'span', pair[1]);
+                                        });
+                                    }
+                                    target.textContent = '';
+                                    if (friends.length) { target.appendChild(table); }
+                                }).catch(function () {
+                                    if (statsRequest === request && current()) {
+                                        target.textContent = '';
+                                        status.textContent = 'Counts unavailable. Try refreshing after the library sync.';
+                                    }
+                                }).finally(function () {
+                                    clearTimeout(timer);
+                                    if (statsRequest === request) { statsRequest = null; button.disabled = false; }
+                                });
+                        }
                         var fixes = {
                             AccessDenied: 'Access denied. Confirm sharing with the other admin. If a server was reinstalled, review Reconnect under Manage → Connection.',
                             MissingEndpoint: 'Plugin endpoint not found. Verify the plugin is enabled and check the server base path.',
@@ -3733,6 +3945,12 @@
                                 refresh.onclick = null;
                                 box.open = false;
                             }
+                            clearStats();
+                            if (stats) {
+                                stats.ontoggle = stats.querySelector('button').onclick = null;
+                                stats.open = false;
+                                stats = null;
+                            }
                             owner = box = rows = summary = refresh = local = null;
                         }
                         function session() {
@@ -3784,6 +4002,11 @@
                             refresh.removeAttribute('aria-disabled');
                             refresh.hidden = !owner;
                             if (!owner) { summary.textContent = 'Sign in as an administrator to see diagnostics.'; return; }
+                            stats = activePage.querySelector('#fedLibraryStats');
+                            if (stats) {
+                                stats.ontoggle = function () { if (stats && stats.open) { loadStats(); } else { clearStats(); } };
+                                stats.querySelector('button').onclick = loadStats;
+                            }
                             refresh.onclick = function () { load(); };
                             load();
                         }
@@ -3825,10 +4048,13 @@
                     // keyed by server id. Never fan out to peers to render badges.
                     // A manual Rescan still posts first for an immediate round.
                     var availabilityState = {};
+                    var availabilityRequest = 0;
                     function loadAvailability() {
+                        var request = ++availabilityRequest;
                         return fedFetch('/Plugins/Federation/Availability')
                         .then(function (r) { return readJson(r); })
                         .then(function (rows) {
+                            if (request !== availabilityRequest) { return; }
                             (rows || []).forEach(function (row) {
                                 var id = row && (row.serverId || row.ServerId);
                                 if (!id) { return; }
@@ -6440,7 +6666,12 @@
                         return defaultLocalLibraryName(mediaType);
                     }
 
+                    var pickerErrors = [];
+                    var pickerRequest = 0;
                     function loadLibraryPicker(onLoaded) {
+                        var request = ++pickerRequest;
+                        q('#fedPickerTools').hidden = true;
+                        pickerErrors = [];
                         var hint = q('#fedPickerHint');
                         var list = q('#fedPickerList');
                         if (!hint || !list) {
@@ -6451,7 +6682,7 @@
                             pickerLoaded = false;
                             pickerLibs = [];
                             pickerUnavailableServerIds = [];
-                            hint.textContent = 'Add a friend above and their libraries will appear here.';
+                            hint.textContent = 'Connect a server in Friends to see its libraries here.';
                             hint.style.display = 'block';
                             list.innerHTML = '';
                             return;
@@ -6464,6 +6695,7 @@
                         fedFetch('/Plugins/Federation/GetRemoteLibraries')
                         .then(function (r) { return readJson(r); })
                         .then(function (res) {
+                            if (request !== pickerRequest) { return; }
                             if (!res.success || !res.servers || res.servers.length === 0) {
                                 if (typeof onLoaded === 'function') { onLoaded(); }
                                 pickerLoaded = false;
@@ -6545,6 +6777,7 @@
                             }
                         })
                         .catch(function (e) {
+                            if (request !== pickerRequest) { return; }
                             pickerLoaded = false;
                             pickerUnavailableServerIds = [];
                             hint.textContent = 'Could not load remote libraries: ' + e.message;
@@ -6552,13 +6785,42 @@
                         });
                     }
 
+                    function pickerMatches() {
+                        var query = q('#fedPickerSearch').value.trim().toLowerCase();
+                        var filter = q('#fedPickerFilter').value;
+                        return function (lib) {
+                            if (filter && lib.selected !== (filter === 'selected')) { return false; }
+                            return !query || [lib.serverName, lib.libraryName, localDestinationName(lib.mediaType)]
+                                .some(function (name) { return String(name || '').toLowerCase().indexOf(query) !== -1; });
+                        };
+                    }
+
+                    function updatePickerSummary(shown) {
+                        var total = pickerLibs.filter(function (lib) { return lib.selected; }).length;
+                        var checked = shown.filter(function (lib) { return lib.selected; }).length;
+                        q('#fedPickerSummary').textContent = total + ' of ' + pickerLibs.length + ' selected · ' + shown.length + ' shown';
+                        q('#fedPickerAll').disabled = shown.length === checked;
+                        q('#fedPickerNone').disabled = checked === 0;
+                    }
+
+                    function selectShownLibraries(value) {
+                        var shown = pickerLibs.filter(pickerMatches());
+                        if (!shown.some(function (lib) { return lib.selected !== value; })) { return; }
+                        shown.forEach(function (lib) { lib.selected = value; });
+                        renderPicker();
+                        setLibrariesDirty(true);
+                    }
+
                     function renderPicker(errors) {
+                        if (errors) { pickerErrors = errors; }
+                        errors = pickerErrors;
                         var hint = q('#fedPickerHint');
                         var list = q('#fedPickerList');
                         if (!hint || !list) {
                             return;
                         }
 
+                        q('#fedPickerTools').hidden = pickerLibs.length === 0;
                         if (pickerLibs.length === 0) {
                             hint.textContent = (errors && errors.length)
                                 ? 'Could not reach every friend. Existing library selections were kept.'
@@ -6576,11 +6838,13 @@
                             html += '<div class="fed-notice" style="margin:0 0 0.8em;">' + errors.map(escapeHtml).join('<br/>') + '</div>';
                         }
 
-                        html += '<div class="fed-picker-actions"><a data-fed-action="picker-all">Select all</a><a data-fed-action="picker-none">Clear</a></div>';
-
-                        var byServer = {};
+                        var matches = pickerMatches();
+                        var shown = [];
+                        var byServer = Object.create(null);
                         var order = [];
                         pickerLibs.forEach(function (lib, idx) {
+                            if (!matches(lib)) { return; }
+                            shown.push(lib);
                             if (!byServer[lib.serverId]) {
                                 byServer[lib.serverId] = { name: lib.serverName, items: [] };
                                 order.push(lib.serverId);
@@ -6589,6 +6853,10 @@
                             byServer[lib.serverId].items.push(idx);
                         });
 
+                        updatePickerSummary(shown);
+                        if (!shown.length) {
+                            html += '<p>No matching libraries. <button type="button" class="emby-button button-flat" data-fed-action="picker-reset">Reset filters</button></p>';
+                        }
                         order.forEach(function (sid) {
                             var group = byServer[sid];
                             html += '<div class="fed-libgroup"><strong>' + escapeHtml(group.name || 'Server') + '</strong>';
@@ -6604,8 +6872,9 @@
                                 meta.push('→ ' + localDestinationName(lib.mediaType));
                                 html += '<label class="fed-librow">';
                                 html += '<input type="checkbox" class="fed-check fedPickLib" data-idx="' + idx + '"' + (lib.selected ? ' checked' : '') + ' />';
-                                html += '<span>' + escapeHtml(lib.libraryName) + '</span>';
-                                html += '<span class="fed-libmeta">' + escapeHtml(meta.join(' · ')) + '</span>';
+                                html += '<span class="fed-library-name">' + escapeHtml(lib.libraryName) + '</span>';
+                                html += '<span class="fed-libmeta">' + escapeHtml(meta.slice(0, -1).join(' · ')) + '</span>';
+                                html += '<span class="fed-destination">' + escapeHtml(meta[meta.length - 1]) + '</span>';
                                 if (!lib.knownType) {
                                     html += '<select class="emby-select fed-select fed-libtype fedPickType" data-idx="' + idx + '">';
                                     PICKER_TYPES.forEach(function (t) {
@@ -8638,6 +8907,7 @@
                         }, true);
 
                         page.addEventListener('input', function (e) {
+                            if (e.target && e.target.id === 'fedPickerSearch') { renderPicker(); return; }
                             if (e.target && e.target.id === 'fedCatalogSearch') { updateCatalogBulkControls(); }
                             if (e.target && e.target.id === 'fedSettingsFilter') {
                                 runSettingsFilter();
@@ -8671,6 +8941,11 @@
                         }, true);
 
                         page.addEventListener('keydown', function (e) {
+                            if (e.target && e.target.id === 'fedPickerSearch') {
+                                if (e.key === 'Enter') { e.preventDefault(); }
+                                if (e.key === 'Escape') { e.target.value = ''; renderPicker(); }
+                                return;
+                            }
                             if (e.target && e.target.id === 'fedSettingsFilter') {
                                 // The box sits inside the settings form: Enter must not save it.
                                 if (e.key === 'Enter') {
@@ -9045,14 +9320,13 @@
                                     applyCatalogHideUser();
                                     break;
                                 case 'picker-all':
-                                    pickerLibs.forEach(function (lib) { lib.selected = true; });
-                                    renderPicker();
-                                    setLibrariesDirty(true);
-                                    break;
                                 case 'picker-none':
-                                    pickerLibs.forEach(function (lib) { lib.selected = false; });
+                                    selectShownLibraries(t.getAttribute('data-fed-action') === 'picker-all');
+                                    break;
+                                case 'picker-reset':
+                                    q('#fedPickerSearch').value = q('#fedPickerFilter').value = '';
                                     renderPicker();
-                                    setLibrariesDirty(true);
+                                    q('#fedPickerSearch').focus();
                                     break;
                                 case 'libraries-discard':
                                     discardLibraryChanges();
@@ -9168,6 +9442,8 @@
                                 return;
                             }
 
+                            if (t.id === 'fedPickerFilter') { renderPicker(); return; }
+                            if (t.id === 'fedPickerSearch') { return; }
                             if (t.classList.contains('fed-link-direction')) {
                                 setLinkDirection(t.getAttribute('data-id'), t.value);
                                 return;
@@ -9332,6 +9608,13 @@
                                 var idx = parseInt(t.getAttribute('data-idx'), 10);
                                 if (pickerLibs[idx]) {
                                     pickerLibs[idx].selected = t.checked;
+                                    if (q('#fedPickerFilter').value) {
+                                        renderPicker();
+                                        var next = q('.fedPickLib[data-idx="' + idx + '"]') || q('.fedPickLib') || q('#fedPickerFilter');
+                                        next.focus();
+                                    } else {
+                                        updatePickerSummary(pickerLibs.filter(pickerMatches()));
+                                    }
                                 }
 
                                 return;
@@ -9341,6 +9624,8 @@
                                 var tidx = parseInt(t.getAttribute('data-idx'), 10);
                                 if (pickerLibs[tidx]) {
                                     pickerLibs[tidx].mediaType = t.value;
+                                    renderPicker();
+                                    (q('.fedPickType[data-idx="' + tidx + '"]') || q('#fedPickerSearch')).focus();
                                 }
 
                                 return;
@@ -9598,6 +9883,8 @@
                         browseLoading = false;
                         clearInterval(downloadsPollInterval);
                         clearInterval(watchingPollInterval);
+                        if (typeof availabilityRequest !== 'undefined') { availabilityRequest++; }
+                        if (typeof pickerRequest !== 'undefined') { pickerRequest++; }
                         clearInterval(healthPollInterval);
                         clearInterval(logPollInterval);
                         clearInterval(syncStatusPollInterval);

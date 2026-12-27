@@ -821,9 +821,21 @@
       // jellyfin-web's own mediaInfoItem class, so it gets the same spacing,
       // colour and font as the year/runtime entries around it in any theme.
       // Inline svg sized off the surrounding font so it stays proportional.
+      '.federation-version-count{display:inline-block;font-size:.82em;line-height:1.5;white-space:nowrap;margin-inline-start:.6em;color:var(--fed-text);background:var(--fed-hover);border:1px solid var(--fed-border);border-radius:var(--fed-radius-pill);padding:.08em .65em;}',
+      '.federation-copy-summary{display:none;}',
+      '.trackSelections [data-federation-copy-picker="1"]{padding-inline-end:1.9em;text-overflow:ellipsis;}',
+      '@media(max-width:38em){.federation-version-count{display:none;}',
+      '.federation-copy-summary{display:block;box-sizing:border-box;max-width:100%;overflow-wrap:anywhere;background:var(--fed-hover);border-inline-start:2px solid var(--fed-accent-strong);color:var(--fed-text);border-radius:var(--fed-radius);padding:.55em .8em;margin:.4em 0 .8em;font-size:.86em;line-height:1.45;}',
+      '.federation-copy-summary small{display:block;font-size:.95em;color:var(--fed-text-muted);}}',
+      '.selectVideoContainer>.federation-version-count{display:none;}',
       '.federation-source-tag{display:inline-flex;align-items:center;gap:.3em;vertical-align:middle;}',
       '.federation-source-tag svg{display:block;width:1em;height:1em;flex-shrink:0;opacity:.85;}',
       '.federation-download-ring svg{display:block;}',
+      '.federation-route{display:flex;align-items:stretch;gap:.4em;flex-wrap:wrap;margin:.5em 0 .8em;color:var(--fed-osd-text);font-variant-numeric:tabular-nums;}',
+      '.federation-route-stop{flex:1 1 5em;min-width:0;display:flex;flex-direction:column;justify-content:center;gap:.24em;padding:.6em;border-radius:.55em;border:1px solid var(--fed-osd-border);background:var(--fed-osd-surface);overflow-wrap:anywhere;}',
+      '.federation-route-stop small{font-size:.85em;line-height:1.3;}',
+      '.federation-route-hop{align-self:center;color:var(--fed-osd-accent);}',
+      '@media(max-width:38em){.federation-route{flex-direction:column;gap:.15em;}.federation-route-stop{flex:auto;flex-direction:row;justify-content:space-between;flex-wrap:wrap;}.federation-route-hop{transform:rotate(90deg);line-height:1;}}',
       '.federation-actionsheet-item{display:flex;align-items:center;min-height:3em;text-align:start;}',
       '.federation-action-icon{display:flex;align-items:center;justify-content:center;flex:0 0 1.5em;width:1.5em;height:1.5em;margin-inline-end:1em;line-height:1;}',
       '.federation-action-icon svg{display:block;width:1.2em;height:1.2em;transform:none;}',
@@ -831,18 +843,17 @@
       '@media(forced-colors:active){.federation-badge-corner,.federation-server-label,#federation-loading-overlay,.federation-party-notice{background:Canvas;color:CanvasText;border:1px solid CanvasText;}',
       '.federation-ring-bg{fill:Canvas;stroke:CanvasText;}.federation-ring-fg{stroke:Highlight;}.federation-ring-text{fill:CanvasText;}}',
 
-      // Library origin tabs: All / this server / each federated friend.
-      // One quiet row of pills above the grid; it scrolls sideways on a narrow
-      // screen instead of wrapping into a block.
-      '.federation-origin-filter{display:flex;flex-wrap:nowrap;align-items:center;gap:.5em;box-sizing:border-box;width:100%;margin:0;padding-top:.3em;padding-bottom:1em;overflow-x:auto;scrollbar-width:none;font-family:var(--fed-font);}',
-      '.federation-origin-filter::-webkit-scrollbar{display:none;}',
+      // A single source strip. A thin accent underlines the current source.
+      '.federation-origin-filter{display:flex;align-items:center;gap:.35em;box-sizing:border-box;min-width:0;width:100%;margin:0;padding-top:.35em;padding-bottom:.9em;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:thin;scrollbar-color:var(--fed-border) transparent;font-family:var(--fed-font);}',
       '.federation-origin-filter[data-empty="1"]{display:none;}',
-      '.federation-origin-label{flex:0 0 auto;margin-inline-end:.25em;font-size:.78em;letter-spacing:.08em;text-transform:uppercase;color:var(--fed-text-muted);}',
-      '.federation-origin-tab{flex:0 0 auto;box-sizing:border-box;border:1px solid transparent;background:var(--fed-hover);color:inherit;font:inherit;font-size:.92em;line-height:1.2;white-space:nowrap;padding:.5em 1.05em;border-radius:var(--fed-radius-pill);cursor:pointer;opacity:.8;transition:opacity .12s ease,background-color .12s ease,border-color .12s ease;}',
-      '.federation-origin-tab:hover{opacity:1;}',
-      '.federation-origin-tab[aria-selected="true"]{opacity:1;font-weight:600;color:var(--fed-accent-on-soft);background:var(--fed-accent-soft);border-color:var(--fed-accent-on-soft);}',
-      '.federation-origin-tab:focus-visible{outline:2px solid var(--fed-accent-strong);outline-offset:2px;}',
-      '@media(prefers-reduced-motion:reduce){.federation-origin-tab{transition:none;}}',
+      '.federation-origin-label{flex:none;margin-inline-end:.65em;font-size:.84em;font-weight:500;color:var(--fed-text-muted);}',
+      '.federation-origin-tab{position:relative;flex:none;box-sizing:border-box;border:1px solid transparent;background:transparent;color:var(--fed-text-muted);font:inherit;font-size:.94em;line-height:1.35;max-width:min(24em,75vw);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:.57em 1em;border-radius:.55em;cursor:pointer;}',
+      '.federation-origin-tab:hover{background:var(--fed-hover);color:var(--fed-text);}',
+      '.federation-origin-tab[aria-selected="true"]{font-weight:600;color:var(--fed-text);background:var(--fed-hover);border-color:var(--fed-border);}',
+      '.federation-origin-tab[aria-selected="true"]::after{content:"";position:absolute;bottom:0;inset-inline:26%;height:2px;border-radius:var(--fed-radius-pill);background:var(--fed-accent-strong);}',
+      '.federation-origin-tab:focus-visible{outline:2px solid var(--fed-text);outline-offset:1px;}',
+      '@media(max-width:38em){.federation-origin-label{display:none;}.federation-origin-tab{padding:.65em .8em;min-height:2.85em;}.federation-origin-filter{gap:.2em;padding-bottom:.7em;}}',
+      '@media(forced-colors:active){.federation-origin-tab[aria-selected="true"]{border-color:Highlight;text-decoration:underline;}.federation-origin-tab:focus-visible{outline-color:CanvasText;}}',
       '.card.federation-origin-hidden,.listItem.federation-origin-hidden{display:none!important;}',
       '.federation-origin-empty{display:none;padding:1.4em .2em;opacity:.7;}',
       '.federation-origin-empty[data-show="1"]{display:block;}',
@@ -855,20 +866,26 @@
 
       // Friends' favorites rows on the Favorites tab: a sideways-scrolling row
       // of plain cards under jellyfin-web's own section heading.
-      '.federation-favorites-row{display:flex;gap:1em;overflow-x:auto;overscroll-behavior-x:contain;scroll-snap-type:x proximity;padding-top:.3em;padding-bottom:1.2em;}',
-      '.federation-fav-card{flex:0 0 auto;display:flex;flex-direction:column;gap:.25em;color:inherit;text-decoration:none;scroll-snap-align:start;border-radius:var(--fed-radius);}',
+      '.federation-favorites-row{display:flex;gap:clamp(.75em,1.3vw,1.25em);overflow-x:auto;overscroll-behavior-x:contain;scroll-snap-type:x proximity;scroll-padding-inline:1.5em;scrollbar-width:thin;scrollbar-color:var(--fed-border) transparent;padding-top:.3em;padding-bottom:1.2em;}',
+      '.federation-fav-card{flex:0 0 auto;display:flex;flex-direction:column;gap:.25em;color:var(--fed-text);text-decoration:none;scroll-snap-align:start;border-radius:var(--fed-radius);}',
       '.federation-fav-portrait{width:clamp(7.5em,14vw,11em);}',
       '.federation-fav-backdrop{width:clamp(13em,24vw,19em);}',
       '.federation-fav-square{width:clamp(8.5em,15vw,12em);}',
-      '.federation-fav-art{display:block;position:relative;width:100%;border-radius:var(--fed-radius);overflow:hidden;background:var(--fed-placeholder);}',
+      '.federation-fav-art{display:block;position:relative;width:100%;margin-bottom:.25em;border-radius:max(.5em,var(--fed-radius));overflow:hidden;background:var(--fed-placeholder);}',
       '.federation-fav-portrait .federation-fav-art{aspect-ratio:2/3;}',
       '.federation-fav-backdrop .federation-fav-art{aspect-ratio:16/9;}',
       '.federation-fav-square .federation-fav-art{aspect-ratio:1/1;}',
+      '.federation-fav-state{position:absolute;inset-block-start:.45em;inset-inline-end:.45em;background:var(--fed-osd-surface);color:var(--fed-osd-text);font-size:.8em;font-weight:600;border-radius:var(--fed-radius-pill);padding:.22em .6em;}',
+      '.federation-fav-count{inset-inline-end:auto;inset-inline-start:.45em;}',
+      '.federation-fav-progress{position:absolute;inset-inline:0;bottom:0;background:var(--fed-osd-surface);height:.35em;}',
+      '.federation-fav-progress span{display:block;height:100%;background:var(--fed-osd-accent);}',
       '.federation-fav-art img{display:block;width:100%;height:100%;object-fit:cover;}',
       '.federation-fav-noart{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:.6em;opacity:.75;font-size:.9em;}',
       '.federation-fav-title,.federation-fav-sub{display:block;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
-      '.federation-fav-sub{opacity:.6;font-size:.9em;}',
-      '.federation-fav-card:hover .federation-fav-art,.federation-fav-card:focus-visible .federation-fav-art{outline:3px solid var(--fed-accent-strong);outline-offset:-3px;}',
+      '.federation-fav-title{font-size:.97em;font-weight:500;line-height:1.35;}',
+      '.federation-fav-sub{color:var(--fed-text-muted);font-size:.88em;}',
+      '@media(forced-colors:active){.federation-fav-progress span{background:Highlight;forced-color-adjust:none;}.federation-fav-state{border:1px solid CanvasText;}}',
+      '.federation-fav-card:hover .federation-fav-art,.federation-fav-card:focus-visible .federation-fav-art{outline:2px solid var(--fed-text);outline-offset:-2px;}',
       '.federation-fav-card:focus-visible{outline:none;}',
 
       // Watch-party status line (bottom centre, solid colours), painted like
@@ -941,7 +958,9 @@
   // enabling admin-only polling/actions, otherwise every non-admin browser
   // sends a forbidden /Downloads request every three seconds indefinitely.
   function resolveAdminState() {
+    var epoch = sessionEpoch;
     function apply(user) {
+      if (epoch !== sessionEpoch || sessionToken !== (getToken() || '')) { return; }
       currentUserIsAdmin = !!(user && user.Policy && user.Policy.IsAdministrator);
     }
 
@@ -969,14 +988,42 @@
     return askServer();
   }
 
+  // Concurrent polls share a single request. A timed-out response must
+  // never replace a newer catalog, even if a browser ignores cancellation.
+  var catalogRequest = null;
+  var catalogNames = [];
+  var lastCatalogAt = 0;
+  function cancelCatalog() {
+    var request = catalogRequest;
+    catalogRequest = null;
+    if (request) {
+      clearTimeout(request.timer);
+      if (request.controller) { request.controller.abort(); }
+    }
+  }
+
   function refreshFederatedIds() {
-    return federationFetch('/Plugins/Federation/ClientCatalog', { credentials: 'same-origin' })
+    if (catalogRequest) { return catalogRequest.done; }
+    var token = getToken() || '';
+    if (token !== sessionToken) { return Promise.resolve(); }
+    var request = catalogRequest = {
+      controller: window.AbortController ? new window.AbortController() : null
+    };
+    request.timer = setTimeout(function () {
+      if (catalogRequest === request) { cancelCatalog(); }
+    }, 25000);
+    var options = { credentials: 'same-origin', cache: 'no-store' };
+    if (request.controller) { options.signal = request.controller.signal; }
+    request.done = federationFetch('/Plugins/Federation/ClientCatalog', options)
       .then(function (res) {
         if (!res.ok) { throw new Error('Catalog unavailable'); }
         return res.json();
       })
       .then(function (catalog) {
-        var data = catalog.items || {};
+        if (catalogRequest !== request || token !== (getToken() || '')) { return; }
+        if (!catalog || !catalog.items || typeof catalog.items !== 'object'
+            || (catalog.unavailableIds !== undefined && !Array.isArray(catalog.unavailableIds))) { return; }
+        var data = catalog.items;
         var next = new Map();
         if (Array.isArray(data)) {
           // Older servers returned a bare id list; still honour it so a
@@ -984,10 +1031,14 @@
           data.forEach(function (id) { next.set(normalizeId(id), ''); });
         } else {
           Object.keys(data || {}).forEach(function (id) {
-            next.set(normalizeId(id), data[id] || '');
+            if (typeof data[id] !== 'string') { throw new Error('Invalid source label'); }
+            next.set(normalizeId(id), data[id]);
           });
         }
 
+        // Older servers send the inventory without an offline list.
+        var offline = new Set((catalog.unavailableIds || []).map(normalizeId));
+        lastCatalogAt = Date.now();
         document.querySelectorAll('.card[data-id], .listItem[data-id]').forEach(function (card) {
           var id = normalizeId(card.getAttribute('data-id'));
           if (federatedIds.get(id) !== next.get(id)) {
@@ -996,14 +1047,47 @@
           }
         });
         federatedIds = next;
-        unavailableIds = new Set((catalog.unavailableIds || []).map(normalizeId));
+        unavailableIds = offline;
+        // Build the name list once per reply, not on every DOM mutation.
+        var names = new Set();
+        next.forEach(function (name) { names.add(name.trim() || ORIGIN_OTHER); });
+        catalogNames = Array.from(names).sort(function (a, b) { return a.localeCompare(b); });
+        hasDirectFriends = catalog.hasFriends === true;
         catalogLoaded = true;
         rememberFriendNames();
         scheduleScan();
       })
       .catch(function () {
-        // Leave the previous set in place; try again on the next interval.
+        // Keep the last good reply until the next refresh.
+      })
+      .then(function () {
+        if (catalogRequest === request) {
+          clearTimeout(request.timer);
+          catalogRequest = null;
+        }
       });
+    return request.done;
+  }
+
+  var catalogEventTimer;
+  var watchedClients = new WeakSet();
+  function queueCatalogRefresh() {
+    if (!getToken() || catalogEventTimer) { return; }
+    catalogEventTimer = setTimeout(function () {
+      catalogEventTimer = null;
+      if (getToken()) { refreshFederatedIds(); }
+    }, 500);
+  }
+
+  function watchLibraryChanges() {
+    var api = window.ApiClient;
+    if (!api || typeof api.subscribe !== 'function' || watchedClients.has(api)) { return; }
+    watchedClients.add(api);
+    try {
+      api.subscribe(['LibraryChanged'], function () {
+        if (window.ApiClient === api) { queueCatalogRefresh(); }
+      });
+    } catch (e) { /* Older clients still get regular polls. */ }
   }
 
   // Simple loading bar shown while a federated title is still starting (see the
@@ -1082,12 +1166,13 @@
       return;
     }
 
+    var epoch = sessionEpoch;
     federationFetch('/Plugins/Federation/Sharing/DisabledIds', { credentials: 'same-origin' })
       .then(function (res) { return res.ok ? res.json() : []; })
       .then(function (ids) {
         var next = new Set();
         (ids || []).forEach(function (id) { next.add(normalizeId(id)); });
-        sharingDisabledIds = next;
+        if (epoch === sessionEpoch && currentUserIsAdmin) { sharingDisabledIds = next; }
       })
       .catch(function () {
         // Leave the previous set in place; try again on the next interval.
@@ -2158,6 +2243,7 @@
   // request has come back. Names only; replaced by every catalogue answer.
   var ORIGIN_NAMES_KEY = 'federationOriginNames';
   var catalogLoaded = false;
+  var hasDirectFriends = false;
 
   function rememberedFriendNames() {
     try {
@@ -2188,21 +2274,7 @@
   }
 
   function uniqueFriendNames() {
-    if (!catalogLoaded && federatedIds.size === 0) {
-      return rememberedFriendNames();
-    }
-
-    var names = [];
-    var seen = {};
-    federatedIds.forEach(function (name) {
-      var label = (name || '').trim() || ORIGIN_OTHER;
-      if (!seen[label]) {
-        seen[label] = true;
-        names.push(label);
-      }
-    });
-    names.sort(function (a, b) { return a.localeCompare(b); });
-    return names;
+    return catalogLoaded ? catalogNames : rememberedFriendNames();
   }
 
   function originModeForCard(id) {
@@ -2230,37 +2302,20 @@
     return /^#!?\/(home|search|movies|tv|list|music)(\.html)?(?=[?\/#]|$)/i.test(window.location.hash || '');
   }
 
-  function cardMatchesOrigin(el) {
-    if (unavailableIds.has(normalizeId(el.getAttribute('data-id')))) {
-      return false;
-    }
-    var mode = getOriginFilter();
-    if (mode === 'all' || !originFilterActive()) {
-      return true;
-    }
-
-    if (mode.indexOf('friend:') === 0 && originServerFiltered()) {
-      return true;
-    }
-
-    var id = normalizeId(el.getAttribute('data-id'));
-    var cardMode = originModeForCard(id);
-    if (mode === 'local') {
-      return cardMode === 'local';
-    }
-
-    return cardMode === mode;
-  }
-
   function applyOriginVisibility() {
-    var mode = getOriginFilter();
+    // Read the route and session storage once for the whole grid. Server
+    // tabs already contain local titles with other copies on that server.
+    var mode = originFilterActive() ? getOriginFilter() : 'all';
+    var serverFiltered = (mode === 'friends' || mode.indexOf('friend:') === 0) && originServerFiltered();
     document.querySelectorAll('.card[data-id], .listItem[data-id]').forEach(function (el) {
-      el.classList.toggle('federation-origin-hidden', !cardMatchesOrigin(el));
+      var id = normalizeId(el.getAttribute('data-id'));
+      var hide = unavailableIds.has(id) || (mode !== 'all' && !serverFiltered && originModeForCard(id) !== mode);
+      el.classList.toggle('federation-origin-hidden', hide);
     });
 
     document.querySelectorAll('.itemsContainer').forEach(function (container) {
       var empty = container.querySelector(':scope > .federation-origin-empty');
-      if (mode === 'all' || !originFilterActive()) {
+      if (mode === 'all') {
         if (empty) {
           empty.setAttribute('data-show', '0');
         }
@@ -2268,15 +2323,16 @@
         return;
       }
 
-      var visibleCards = container.querySelectorAll(':scope > .card[data-id]:not(.federation-origin-hidden), :scope > .listItem[data-id]:not(.federation-origin-hidden)');
+      var visibleCard = container.querySelector(':scope > .card[data-id]:not(.federation-origin-hidden), :scope > .listItem[data-id]:not(.federation-origin-hidden)');
       if (!empty) {
         empty = document.createElement('p');
         empty.className = 'federation-origin-empty';
         container.appendChild(empty);
       }
 
-      empty.textContent = 'No titles from this source in the current view.';
-      empty.setAttribute('data-show', visibleCards.length === 0 ? '1' : '0');
+      // Replacing identical text wakes the MutationObserver forever.
+      if (!empty.textContent) { empty.textContent = 'No titles from this source in the current view.'; }
+      empty.setAttribute('data-show', visibleCard ? '0' : '1');
     });
   }
 
@@ -2313,7 +2369,9 @@
       return;
     }
 
-    if (mode.indexOf('friend:') === 0) {
+    if (mode === 'friends') {
+      options.federationFriends = '1';
+    } else if (mode.indexOf('friend:') === 0) {
       options.federationOrigin = mode.slice(7);
     }
   }
@@ -2345,6 +2403,8 @@
       var parsed = new URL(url, window.location.origin);
       if (mode === 'local') {
         parsed.searchParams.set('ExcludeItemTags', joinQueryTag(parsed.searchParams.get('ExcludeItemTags'), 'Federated'));
+      } else if (mode === 'friends') {
+        parsed.searchParams.set('federationFriends', '1');
       } else if (mode.indexOf('friend:') === 0) {
         parsed.searchParams.set('federationOrigin', mode.slice(7));
       }
@@ -2537,6 +2597,15 @@
       || page.querySelector('.padded-left.padded-right');
   }
 
+  function revealSource(bar, tab) {
+    if (!tab || bar.scrollWidth <= bar.clientWidth) { return; }
+    // Move only the strip, never the whole home page.
+    var box = bar.getBoundingClientRect();
+    var item = tab.getBoundingClientRect();
+    if (item.left < box.left + 6) { bar.scrollLeft += item.left - box.left - 6; }
+    else if (item.right > box.right - 6) { bar.scrollLeft += item.right - box.right + 6; }
+  }
+
   function renderOriginFilter() {
     hookOriginQueries();
     var page = originHostPage();
@@ -2553,12 +2622,13 @@
 
     var friends = uniqueFriendNames();
     var mode = getOriginFilter();
-    if (mode.indexOf('friend:') === 0 && friends.indexOf(mode.slice(7)) < 0) {
+    if (catalogLoaded && ((mode === 'friends' && !hasDirectFriends)
+        || (mode.indexOf('friend:') === 0 && friends.indexOf(mode.slice(7)) < 0))) {
       setOriginFilter('all');
       mode = 'all';
       reloadLibraryItems();
     }
-    var signature = friends.join('\t') + '|' + mode;
+    var signature = hasDirectFriends + '|' + friends.join('\t') + '|' + mode;
     var bar = page.querySelector(':scope .federation-origin-filter');
     var grid = originGrid(page);
     if (bar && grid && grid.parentNode && bar.nextElementSibling !== grid) {
@@ -2584,6 +2654,34 @@
         toolbar.parentNode.insertBefore(bar, toolbar.nextSibling);
       }
 
+      // Arrow keys preview a tab. Enter or Space confirms so arrowing past
+      // several friends does not reload the grid for each one.
+      bar.addEventListener('keydown', function (event) {
+        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) { return; }
+        var tabs = bar.querySelectorAll('[role="tab"]');
+        var current = Array.prototype.indexOf.call(tabs, event.target);
+        if (current < 0) { return; }
+        var index;
+        if (event.key === 'Home') { index = 0; }
+        else if (event.key === 'End') { index = tabs.length - 1; }
+        else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+          var rtl = window.getComputedStyle(bar).direction === 'rtl';
+          var step = (event.key === 'ArrowRight') !== rtl ? 1 : -1;
+          index = (current + step + tabs.length) % tabs.length;
+        } else { return; }
+        event.stopPropagation();
+        event.preventDefault();
+        tabs[current].tabIndex = -1;
+        tabs[index].tabIndex = 0;
+        tabs[index].focus({ preventScroll: true });
+        revealSource(bar, tabs[index]);
+      });
+      bar.addEventListener('focusout', function (event) {
+        if (bar.contains(event.relatedTarget)) { return; }
+        bar.querySelectorAll('[role="tab"]').forEach(function (tab) {
+          tab.tabIndex = tab.getAttribute('aria-selected') === 'true' ? 0 : -1;
+        });
+      });
       bar.addEventListener('click', function (event) {
         var tab = event.target.closest('.federation-origin-tab');
         if (!tab) {
@@ -2598,8 +2696,18 @@
           } catch (e) { /* keep encoded value */ }
         }
 
+        if (next === getOriginFilter()) {
+          bar.querySelectorAll('[role="tab"]').forEach(function (el) { el.tabIndex = el === tab ? 0 : -1; });
+          revealSource(bar, tab);
+          return;
+        }
+        var restoreFocus = document.activeElement === tab;
         setOriginFilter(next);
         renderOriginFilter();
+        if (restoreFocus) {
+          var active = bar.querySelector('[aria-selected="true"]');
+          if (active) { active.focus({ preventScroll: true }); }
+        }
         if (!reloadLibraryItems() && originServerFiltered()) {
           // Nothing on this page can be asked to load again: load the page
           // again, the choice is kept for the session.
@@ -2614,20 +2722,24 @@
     }
 
     var tabs = [{ origin: 'all', label: 'All' }, { origin: 'local', label: 'This server' }];
+    if (hasDirectFriends) {
+      tabs.push({ origin: 'friends', label: 'Friends only', hint: 'Imported titles from direct friends, excluding local copies' });
+    }
     friends.forEach(function (name) {
       tabs.push({ origin: 'friend:' + encodeURIComponent(name), label: name });
     });
 
     bar.setAttribute('data-signature', signature);
-    bar.setAttribute('data-empty', friends.length === 0 ? '1' : '0');
-    bar.innerHTML = '<span class="federation-origin-label" aria-hidden="true">From</span>' + tabs.map(function (tab) {
-      var selected = tab.origin === 'all' ? mode === 'all'
-        : tab.origin === 'local' ? mode === 'local'
-          : mode === 'friend:' + decodeURIComponent(tab.origin.slice(7));
+    bar.setAttribute('data-empty', friends.length === 0 && !hasDirectFriends ? '1' : '0');
+    bar.innerHTML = '<span class="federation-origin-label" aria-hidden="true">Source</span>' + tabs.map(function (tab) {
+      var selected = tab.origin.indexOf('friend:') === 0
+        ? mode === 'friend:' + decodeURIComponent(tab.origin.slice(7)) : mode === tab.origin;
       return '<button type="button" class="federation-origin-tab" role="tab" data-origin="'
-        + tab.origin + '" aria-selected="' + (selected ? 'true' : 'false') + '">'
+        + tab.origin + '" aria-selected="' + (selected ? 'true' : 'false') + '"'
+        + ' tabindex="' + (selected ? '0' : '-1') + '" title="' + escapeHtml(tab.hint || tab.label) + '">'
         + tab.label.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</button>';
     }).join('');
+    revealSource(bar, bar.querySelector('[aria-selected="true"]'));
     applyOriginVisibility();
   }
 
@@ -2635,11 +2747,35 @@
   // the same choice. Present that choice once, in Video, as resolution / bitrate /
   // codec / server. Keep Jellyfin's native selectSource in sync: its change handler
   // refreshes audio and subtitles, and play uses its value as mediaSourceId.
+  // Let the native select own all choices. On narrow screens only, show its
+  // selected label below the control so the source at the end stays readable.
+  function syncCopySummary(form, source) {
+    var container = form.querySelector('.selectVideoContainer');
+    var summary = form.querySelector('.federation-copy-summary');
+    var selected = source && source.options[source.selectedIndex];
+    if (!container || !selected) {
+      if (summary) { summary.remove(); }
+      return;
+    }
+    if (!summary) {
+      summary = document.createElement('div');
+      summary.className = 'federation-copy-summary';
+      summary.setAttribute('role', 'status');
+      summary.appendChild(document.createElement('small'));
+      summary.appendChild(document.createElement('span'));
+      container.parentNode.insertBefore(summary, container.nextSibling);
+    }
+    var count = 'Selected version · ' + (source.selectedIndex + 1) + ' of ' + source.options.length;
+    if (summary.firstChild.textContent !== count) { summary.firstChild.textContent = count; }
+    if (summary.lastChild.textContent !== selected.textContent) { summary.lastChild.textContent = selected.textContent; }
+  }
+
   function syncVideoCopyPickers() {
     document.querySelectorAll('.trackSelections').forEach(function (form) {
       var source = form.querySelector('.selectSource');
       var video = form.querySelector('.selectVideo');
       if (!source || !video) {
+        syncCopySummary(form, null);
         return;
       }
 
@@ -2651,8 +2787,11 @@
       });
       var sourceContainer = form.querySelector('.selectSourceContainer');
       if (!enriched) {
+        syncCopySummary(form, null);
         if (video.getAttribute('data-federation-copy-picker') === '1') {
           video.removeAttribute('data-federation-copy-picker');
+          var oldCount = form.__fedVersionCount;
+          if (oldCount) { oldCount.remove(); form.__fedVersionCount = null; }
           video.__federationCopyValues = null;
           if (sourceContainer && options.length < 2) {
             sourceContainer.classList.add('hide');
@@ -2667,7 +2806,23 @@
         sourceContainer.classList.add('hide');
       }
 
-      var values = options.map(function (option) { return option.value; });
+      // The Video control reserves its right edge for the dropdown arrow.
+      // Put this by the runtime so a phone keeps the full width of the picker.
+      var page = form.closest('.itemDetailPage');
+      var container = (page && page.querySelector('.itemMiscInfo-primary')) || form.querySelector('.selectVideoContainer');
+      if (container) {
+        var count = container.querySelector('.federation-version-count');
+        if (!count) {
+          count = document.createElement('span');
+          count.className = 'federation-version-count';
+          container.appendChild(count);
+        }
+        if (form.__fedVersionCount && form.__fedVersionCount !== count) { form.__fedVersionCount.remove(); }
+        form.__fedVersionCount = count;
+        var label = options.length + ' versions';
+        if (count.textContent !== label) { count.textContent = label; }
+      }
+      var values = options.map(function (option) { return option.value + '|' + option.textContent; });
       var unchanged = video.__federationCopyValues
         && video.__federationCopyValues.join('\n') === values.join('\n')
         && video.options.length === options.length
@@ -2685,6 +2840,7 @@
         video.__federationCopyValues = values;
       }
 
+      syncCopySummary(form, source);
       video.removeAttribute('disabled');
       if (!video.__federationCopyPickerBound) {
         video.__federationCopyPickerBound = true;
@@ -2693,9 +2849,12 @@
             return;
           }
 
-          source.value = video.value;
-          if (source.value === video.value) {
-            source.dispatchEvent(new window.Event('change', { bubbles: true }));
+          var activeSource = form.querySelector('.selectSource');
+          if (!activeSource) { return; }
+          activeSource.value = video.value;
+          if (activeSource.value === video.value) {
+            syncCopySummary(form, activeSource);
+            activeSource.dispatchEvent(new window.Event('change', { bubbles: true }));
           }
         });
       }
@@ -2928,8 +3087,8 @@
     refreshDownloadRingsOnCards();
     updateDetailPageRing();
     renderOriginFilter();
-    renderFriendFavorites();
-    renderFriendPopular();
+    renderFriendRows(friendFavorites);
+    renderFriendRows(friendPopular);
     injectSyncPlayMenu();
     injectPlaybackConnection();
   }
@@ -3042,10 +3201,12 @@
     var stats = document.querySelector('.playerStats:not(.hide) .playerStats-stats');
     if (!stats) {
       connection.panel = null;
+      connection.pending = null;
       return;
     }
 
     if (connection.panel !== stats) {
+      connection.pending = null;
       // Newly opened panel: forget the previous title's answer.
       connection.panel = stats;
       connection.data = null;
@@ -3053,12 +3214,13 @@
     }
 
     if (!connection.pending && Date.now() - connection.fetchedAt > 10000) {
-      connection.pending = true;
+      var request = connection.pending = { epoch: sessionEpoch };
       federationFetch('/Plugins/Federation/Playback/Connection', { credentials: 'same-origin' })
         .then(function (res) { return res.ok ? res.json() : null; })
         .catch(function () { return null; })
         .then(function (data) {
-          connection.pending = false;
+          if (request !== connection.pending || request.epoch !== sessionEpoch || connection.panel !== stats) { return; }
+          connection.pending = null;
           connection.fetchedAt = Date.now();
           connection.data = data;
           if (connection.panel) { renderPlaybackConnection(connection.panel); }
@@ -3102,6 +3264,50 @@
     return rows;
   }
 
+  // Only draw observed legs. A direct stream never travels over the
+  // inter-server link, even when that link has a recent speed sample.
+  function appendRouteDiagram(block, data) {
+    var via = data.route === 'relay' || data.route === 'converted-here';
+    if (!via && data.route !== 'direct' && data.route !== 'friend-converts') { return; }
+    var diagram = document.createElement('div');
+    diagram.className = 'federation-route';
+    diagram.setAttribute('role', 'group');
+    diagram.setAttribute('aria-label', 'Playback path');
+    function add(parent, tag, text) {
+      var el = document.createElement(tag);
+      el.textContent = text;
+      parent.appendChild(el);
+      return el;
+    }
+    function stop(name, action) {
+      if (diagram.children.length) {
+        var hop = add(diagram, 'span', '→');
+        hop.setAttribute('aria-hidden', 'true');
+        hop.className = 'federation-route-hop';
+      }
+      var card = add(diagram, 'div', '');
+      card.className = 'federation-route-stop';
+      add(card, 'strong', name);
+      if (action) { add(card, 'small', action); }
+      return card;
+    }
+    function speed(card, value) {
+      if (Number.isFinite(value) && value > 0) {
+        add(card, 'small', value.toFixed(value < 10 ? 1 : 0) + ' Mbps measured');
+      }
+    }
+    var origin = stop(data.friend || 'Friend', data.route === 'friend-converts'
+      ? (data.copyPlay ? 'Repackages' : 'Converts') : 'Original');
+    if (via) {
+      speed(origin, data.linkMbps);
+      stop('This server', data.route === 'converted-here' ? 'Converts' : 'Relays');
+    }
+    var player = stop('This player', Number.isFinite(data.routeBufferedSeconds) && data.routeBufferedSeconds >= 0
+      ? data.routeBufferedSeconds.toFixed(1) + ' s buffered' : '');
+    speed(player, data.routeMbps);
+    block.appendChild(diagram);
+  }
+
   function renderPlaybackConnection(stats) {
     var existing = stats.querySelector('.federation-stats');
     var rows = playbackConnectionRows(connection.data);
@@ -3110,7 +3316,7 @@
       return;
     }
 
-    var signature = JSON.stringify(rows);
+    var signature = JSON.stringify([rows, connection.data.route, connection.data.copyPlay]);
     if (existing && existing.getAttribute('data-signature') === signature) {
       return;
     }
@@ -3134,6 +3340,7 @@
     }
 
     row('Federation', '', true);
+    appendRouteDiagram(block, connection.data);
     rows.forEach(function (r) { row(r[0], r[1], false); });
     if (existing) {
       existing.parentNode.replaceChild(block, existing);
@@ -3281,7 +3488,8 @@
   // the row scrolls sideways like the native ones.
   // ---------------------------------------------------------------------
   var FRIEND_FAVORITES_TTL_MS = 5 * 60 * 1000;
-  var friendFavorites = { userId: '', at: 0, loading: false, html: '' };
+  var friendFavorites = { tab: 'favoritesTab', host: 'federation-friend-favorites', endpoint: 'FriendFavorites', ttl: FRIEND_FAVORITES_TTL_MS };
+  var friendPopular = { tab: 'homeTab', host: 'federation-friend-popular', endpoint: 'FriendPopular', ttl: 10 * 60 * 1000 };
 
   function escapeHtml(value) {
     return String(value == null ? '' : value)
@@ -3318,6 +3526,27 @@
     });
   }
 
+  function favoriteIndicators(item) {
+    var data = item.UserData || {};
+    var count = item.MediaSourceCount;
+    var html = Number.isSafeInteger(count) && count > 1
+      ? '<span class="federation-fav-state federation-fav-count" title="' + count + ' versions" aria-label="' + count + ' versions">' + count + '</span>' : '';
+    if (data.Played === true) {
+      return html + '<span class="federation-fav-state" title="Played" aria-label="Played">✓</span>';
+    }
+
+    var percent = data.PlayedPercentage;
+    if (!Number.isFinite(percent) && item.RunTimeTicks > 0) {
+      percent = 100 * data.PlaybackPositionTicks / item.RunTimeTicks;
+    }
+    if (percent > 0 && percent < 100) {
+      var done = Math.max(1, Math.min(99, Math.round(percent)));
+      html += '<span class="federation-fav-progress" role="progressbar" aria-label="Your progress" aria-valuenow="' + done + '">'
+        + '<span style="width:' + done + '%"></span></span>';
+    }
+    return html;
+  }
+
   function favoriteCardHtml(item, serverId) {
     var shape = favoriteCardShape(item);
     var image = favoriteImageUrl(item, shape);
@@ -3330,13 +3559,14 @@
     return '<a class="federation-fav-card federation-fav-' + shape + '" href="' + href + '" data-id="' + escapeHtml(item.Id) + '" title="' + escapeHtml(item.Name) + '">'
       + '<span class="federation-fav-art">'
       + (image ? '<img loading="lazy" decoding="async" alt="" src="' + escapeHtml(image) + '">' : '<span class="federation-fav-noart">' + escapeHtml(item.Name) + '</span>')
-      + '</span>'
+      + favoriteIndicators(item) + '</span>'
       + '<span class="federation-fav-title">' + escapeHtml(item.Name) + '</span>'
       + (subtitle ? '<span class="federation-fav-sub">' + escapeHtml(subtitle) + '</span>' : '')
       + '</a>';
   }
 
-  function friendFavoritesHtml(sections, itemsById, serverId) {
+  function friendRowsHtml(feed, sections, itemsById, serverId) {
+    var favorites = feed === friendFavorites;
     return sections.map(function (section) {
       var cards = (section.itemIds || [])
         .map(function (id) { return itemsById[normalizeId(id)]; })
@@ -3346,33 +3576,85 @@
         return '';
       }
 
-      return '<div class="verticalSection federation-favorites-section" data-server-id="' + escapeHtml(section.serverId) + '">'
+      return '<div class="verticalSection ' + (favorites ? 'federation-favorites-section' : 'federation-popular-section') + '" data-server-id="' + escapeHtml(section.serverId) + '">'
         + '<div class="sectionTitleContainer sectionTitleContainer-cards padded-left">'
-        + '<h2 class="sectionTitle sectionTitle-cards">Favorites on ' + escapeHtml(section.name) + '</h2>'
+        + '<h2 class="sectionTitle sectionTitle-cards">' + (favorites ? 'Favorites on ' : 'Popular on ') + escapeHtml(section.name) + '</h2>'
         + '</div>'
         + '<div class="federation-favorites-row padded-left padded-right">' + cards.join('') + '</div>'
         + '</div>';
     }).join('');
   }
 
-  function loadFriendFavorites(userId) {
-    friendFavorites.loading = true;
-    federationFetch('/Plugins/Federation/FriendFavorites', { credentials: 'same-origin' })
+  function clearFriendRows(feed) {
+    if (feed.request) {
+      clearTimeout(feed.request.timer);
+      if (feed.request.controller) { feed.request.controller.abort(); }
+    }
+    feed.request = null;
+    feed.html = '';
+    feed.next = 0;
+    feed.owner = null;
+    document.querySelectorAll('.' + feed.host).forEach(function (el) { el.remove(); });
+  }
+
+  // Both feeds use metadata authorized by the local server. Bind each reply
+  // to this account and source tab, even if the client ignores cancellation.
+  function renderFriendRows(feed) {
+    var tab = document.getElementById(feed.tab);
+    if (!tab) { return; }
+    var user = currentUserId();
+    var token = getToken();
+    var mode = getOriginFilter();
+    var owner = feed.owner;
+    if (!owner || owner.user !== user || owner.token !== token || owner.mode !== mode) {
+      clearFriendRows(feed);
+      feed.owner = owner = { user: user, token: token, mode: mode };
+    }
+    if (!user || !token || (!tab.classList.contains('is-active') && tab.offsetParent === null)) { return; }
+
+    var host = tab.querySelector(':scope > .' + feed.host);
+    if (!host && feed.html) {
+      host = document.createElement('div');
+      host.className = feed.host;
+      tab.appendChild(host);
+    }
+    if (host && host.__federationHtml !== feed.html) {
+      host.innerHTML = feed.html;
+      host.__federationHtml = feed.html;
+    }
+    if (feed.request || Date.now() < feed.next) { return; }
+
+    var request = feed.request = { controller: window.AbortController ? new window.AbortController() : null };
+    function current() {
+      return feed.request === request && owner === feed.owner && getToken() === token
+        && currentUserId() === user && getOriginFilter() === mode;
+    }
+    request.timer = setTimeout(function () {
+      if (feed.request !== request) { return; }
+      feed.request = null;
+      feed.next = Date.now() + 30000;
+      if (request.controller) { request.controller.abort(); }
+    }, 25000);
+
+    var options = { credentials: 'same-origin', cache: 'no-store' };
+    if (request.controller) { options.signal = request.controller.signal; }
+    federationFetch('/Plugins/Federation/' + feed.endpoint, options)
       .then(function (res) {
-        if (!res.ok) { throw new Error('Friends\' favorites unavailable'); }
+        if (!res.ok) { throw new Error('Friend row unavailable'); }
         return res.json();
       })
       .then(function (data) {
+        if (!current()) { return; }
         var sections = (data && data.enabled !== false && data.sections) || [];
-        var ids = [];
-        sections.forEach(function (section) { (section.itemIds || []).forEach(function (id) { ids.push(id); }); });
-        if (ids.length === 0 || !window.ApiClient || typeof window.ApiClient.getItems !== 'function') {
+        var ids = new Set();
+        sections.forEach(function (section) { (section.itemIds || []).forEach(function (id) { ids.add(id); }); });
+        if (!ids.size || !window.ApiClient || typeof window.ApiClient.getItems !== 'function') {
           return { sections: sections, items: [] };
         }
-
-        return Promise.resolve(window.ApiClient.getItems(userId, {
-          Ids: ids.join(','),
-          Fields: 'PrimaryImageAspectRatio',
+        return Promise.resolve(window.ApiClient.getItems(user, {
+          Ids: Array.from(ids).join(','),
+          Fields: 'PrimaryImageAspectRatio,MediaSourceCount',
+          EnableUserData: true,
           EnableImageTypes: 'Primary',
           ImageTypeLimit: 1,
           EnableTotalRecordCount: false
@@ -3381,193 +3663,24 @@
         });
       })
       .then(function (result) {
-        var itemsById = {};
-        result.items.forEach(function (item) { itemsById[normalizeId(item.Id)] = item; });
+        if (!current() || !result) { return; }
+        var items = Object.create(null);
+        result.items.forEach(function (item) { items[normalizeId(item.Id)] = item; });
         var serverId = '';
-        try { serverId = window.ApiClient.serverId(); } catch (e) { /* links still open on this server */ }
-        friendFavorites.html = friendFavoritesHtml(result.sections, itemsById, serverId);
-        friendFavorites.userId = userId;
-        friendFavorites.at = Date.now();
+        try { serverId = window.ApiClient.serverId(); } catch (e) { /* local link */ }
+        feed.html = friendRowsHtml(feed, result.sections, items, serverId);
+        feed.next = Date.now() + feed.ttl;
       })
       .catch(function () {
-        // Keep what was shown; try again on the next visit to the tab.
-        // userId is recorded too, or the next scan sees "another viewer" and asks again at once.
-        friendFavorites.userId = userId;
-        friendFavorites.at = Date.now() - FRIEND_FAVORITES_TTL_MS + 30 * 1000;
+        if (current()) { feed.next = Date.now() + 30000; }
       })
       .then(function () {
-        friendFavorites.loading = false;
-        paintFriendFavorites();
-      });
-  }
-
-  function paintFriendFavorites() {
-    var tab = document.getElementById('favoritesTab');
-    if (!tab) {
-      return;
-    }
-
-    var host = tab.querySelector(':scope > .federation-friend-favorites');
-    if (!host) {
-      host = document.createElement('div');
-      host.className = 'federation-friend-favorites';
-      tab.appendChild(host);
-    }
-
-    if (host.getAttribute('data-html-at') !== String(friendFavorites.at)) {
-      host.innerHTML = friendFavorites.html;
-      host.setAttribute('data-html-at', String(friendFavorites.at));
-    }
-  }
-
-  function renderFriendFavorites() {
-    var tab = document.getElementById('favoritesTab');
-    if (!tab) {
-      return;
-    }
-
-    paintFriendFavorites();
-    var userId = currentUserId();
-    var visible = tab.classList.contains('is-active') || tab.offsetParent !== null;
-    if (!userId || !visible || friendFavorites.loading) {
-      return;
-    }
-
-    if (friendFavorites.userId !== userId) {
-      // Another viewer signed in on this browser: never show the last one's rows.
-      friendFavorites.html = '';
-      friendFavorites.at = 0;
-      paintFriendFavorites();
-    }
-
-    if (friendFavorites.userId !== userId || Date.now() - friendFavorites.at > FRIEND_FAVORITES_TTL_MS) {
-      loadFriendFavorites(userId);
-    }
-  }
-
-  // ---------------------------------------------------------------------
-  // Popular on friends' servers
-  //
-  // On the Home tab, one row per friend: "Popular on <friend>", the titles
-  // most played there in the last 30 days, most popular first. Same cards and
-  // row as the friends' favorites; the server only lists titles this viewer can
-  // open here. A friend with nothing to show (or an older one) gets no row.
-  // ---------------------------------------------------------------------
-  var FRIEND_POPULAR_TTL_MS = 10 * 60 * 1000;
-  var friendPopular = { userId: '', at: 0, loading: false, html: '' };
-
-  function friendPopularHtml(sections, itemsById, serverId) {
-    return sections.map(function (section) {
-      var cards = (section.itemIds || [])
-        .map(function (id) { return itemsById[normalizeId(id)]; })
-        .filter(Boolean)
-        .map(function (item) { return favoriteCardHtml(item, serverId); });
-      if (cards.length === 0) {
-        return '';
-      }
-
-      return '<div class="verticalSection federation-popular-section" data-server-id="' + escapeHtml(section.serverId) + '">'
-        + '<div class="sectionTitleContainer sectionTitleContainer-cards padded-left">'
-        + '<h2 class="sectionTitle sectionTitle-cards">Popular on ' + escapeHtml(section.name) + '</h2>'
-        + '</div>'
-        + '<div class="federation-favorites-row padded-left padded-right">' + cards.join('') + '</div>'
-        + '</div>';
-    }).join('');
-  }
-
-  function loadFriendPopular(userId) {
-    friendPopular.loading = true;
-    federationFetch('/Plugins/Federation/FriendPopular', { credentials: 'same-origin' })
-      .then(function (res) {
-        if (!res.ok) { throw new Error('Popular titles unavailable'); }
-        return res.json();
-      })
-      .then(function (data) {
-        var sections = (data && data.enabled !== false && data.sections) || [];
-        var ids = [];
-        sections.forEach(function (section) { (section.itemIds || []).forEach(function (id) { ids.push(id); }); });
-        if (ids.length === 0 || !window.ApiClient || typeof window.ApiClient.getItems !== 'function') {
-          return { sections: sections, items: [] };
+        clearTimeout(request.timer);
+        if (feed.request === request) {
+          feed.request = null;
+          scheduleScan();
         }
-
-        return Promise.resolve(window.ApiClient.getItems(userId, {
-          Ids: ids.join(','),
-          Fields: 'PrimaryImageAspectRatio',
-          EnableImageTypes: 'Primary',
-          ImageTypeLimit: 1,
-          EnableTotalRecordCount: false
-        })).then(function (result) {
-          return { sections: sections, items: (result && result.Items) || [] };
-        });
-      })
-      .then(function (result) {
-        var itemsById = {};
-        result.items.forEach(function (item) { itemsById[normalizeId(item.Id)] = item; });
-        var serverId = '';
-        try { serverId = window.ApiClient.serverId(); } catch (e) { /* links still open on this server */ }
-        friendPopular.html = friendPopularHtml(result.sections, itemsById, serverId);
-        friendPopular.userId = userId;
-        friendPopular.at = Date.now();
-      })
-      .catch(function () {
-        // Keep what was shown; try again shortly.
-        // userId is recorded too, or the next scan sees "another viewer" and asks again at once.
-        friendPopular.userId = userId;
-        friendPopular.at = Date.now() - FRIEND_POPULAR_TTL_MS + 30 * 1000;
-      })
-      .then(function () {
-        friendPopular.loading = false;
-        paintFriendPopular();
       });
-  }
-
-  function paintFriendPopular() {
-    var tab = document.getElementById('homeTab');
-    if (!tab) {
-      return;
-    }
-
-    var host = tab.querySelector(':scope > .federation-friend-popular');
-    if (!host) {
-      if (!friendPopular.html) {
-        return;
-      }
-
-      host = document.createElement('div');
-      host.className = 'federation-friend-popular';
-      tab.appendChild(host);
-    }
-
-    if (host.getAttribute('data-html-at') !== String(friendPopular.at)) {
-      host.innerHTML = friendPopular.html;
-      host.setAttribute('data-html-at', String(friendPopular.at));
-    }
-  }
-
-  function renderFriendPopular() {
-    var tab = document.getElementById('homeTab');
-    if (!tab) {
-      return;
-    }
-
-    paintFriendPopular();
-    var userId = currentUserId();
-    var visible = tab.classList.contains('is-active') || tab.offsetParent !== null;
-    if (!userId || !visible || friendPopular.loading) {
-      return;
-    }
-
-    if (friendPopular.userId !== userId) {
-      // Another viewer signed in on this browser: never show the last one's rows.
-      friendPopular.html = '';
-      friendPopular.at = 0;
-      var stale = tab.querySelector(':scope > .federation-friend-popular');
-      if (stale) { stale.innerHTML = ''; stale.removeAttribute('data-html-at'); }
-    }
-
-    if (friendPopular.userId !== userId || Date.now() - friendPopular.at > FRIEND_POPULAR_TTL_MS) {
-      loadFriendPopular(userId);
-    }
   }
 
   // ---------------------------------------------------------------------
@@ -4266,9 +4379,13 @@
   // script started was never recognised as an administrator. So this runs at
   // start and again whenever the token appears or changes.
   var sessionToken = '';
+  var sessionEpoch = 0;
   function loadSession() {
+    var epoch = ++sessionEpoch;
     sessionToken = getToken() || '';
+    watchLibraryChanges();
     return Promise.all([refreshFederatedIds(), refreshClientSettings(), resolveAdminState()]).then(function () {
+      if (epoch !== sessionEpoch || sessionToken !== (getToken() || '')) { return; }
       if (currentUserIsAdmin) {
         refreshSharingDisabledIds();
         resumeActiveDownloads();
@@ -4282,25 +4399,44 @@
   function watchSession() {
     var token = getToken() || '';
     if (token === sessionToken) {
+      watchLibraryChanges();
       return;
     }
 
     recoveryClear();
-    if (!token) {
-      // Signed out: nothing of the last person's stays.
-      sessionToken = '';
-      currentUserIsAdmin = false;
-      federatedIds = new Map();
-      unavailableIds = new Set();
-      catalogLoaded = false;
-      return;
-    }
-
-    loadSession();
+    cancelCatalog();
+    connection.panel = connection.data = connection.pending = null;
+    routeTelemetry.samples.length = 0;
+    document.querySelectorAll('.federation-stats').forEach(function (node) { node.remove(); });
+    clearTimeout(catalogEventTimer);
+    catalogEventTimer = null;
+    sessionEpoch++;
+    if (sessionToken) { setOriginFilter('all'); }
+    sessionToken = '';
+    currentUserIsAdmin = false;
+    sharingDisabledIds = new Set();
+    federatedIds = new Map();
+    unavailableIds = new Set();
+    catalogNames = [];
+    lastCatalogAt = 0;
+    hasDirectFriends = false;
+    catalogLoaded = false;
+    clearFriendRows(friendFavorites);
+    clearFriendRows(friendPopular);
+    document.querySelectorAll('.federation-source-tag,.federation-badge-corner,.federation-origin-filter').forEach(function (el) { el.remove(); });
+    document.querySelectorAll('[data-federation-badge]').forEach(function (el) { el.removeAttribute('data-federation-badge'); });
+    if (token) { loadSession(); }
+    scheduleScan();
   }
 
   loadSession();
-  setInterval(refreshFederatedIds, 30 * 1000);
+  window.addEventListener('online', queueCatalogRefresh);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && Date.now() - lastCatalogAt > 15000) { queueCatalogRefresh(); }
+  });
+  setInterval(function refreshCatalogIfVisible() {
+    if (!document.hidden && getToken()) { return refreshFederatedIds(); }
+  }, 30 * 1000);
   setInterval(refreshClientSettings, 5 * 60 * 1000);
   setInterval(refreshSharingDisabledIds, 5 * 60 * 1000);
 

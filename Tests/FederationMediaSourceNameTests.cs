@@ -80,6 +80,15 @@ public class FederationMediaSourceNameTests
     }
 
     [Fact]
+    public void CroppedUhdMovieShowsTheFullWidthClassAndActualHeight()
+    {
+        var clip = Copy(1608, 1);
+        clip.MediaStreams![0].Width = 3840;
+        Assert.Equal("1608p · 4K · 8 Mbps · HEVC · VPS",
+            FederationMediaSourceNameFilter.AlternateName(clip, "vps", false, true));
+    }
+
+    [Fact]
     public void AlternateName_OfflineServer_IsMarked()
     {
         Assert.Equal("1080p · 8 Mbps · HEVC · PS · offline", FederationMediaSourceNameFilter.AlternateName(Copy(1080, 1), "plex-source", offline: true, needsDetail: false));

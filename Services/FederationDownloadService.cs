@@ -1358,8 +1358,11 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             try
             {
-                var root = Path.GetPathRoot(Path.GetFullPath(path));
-                return string.IsNullOrEmpty(root) ? null : new DriveInfo(root).AvailableFreeSpace;
+                // On Unix the root can be a read-only system image while the
+                // destination is a writable mount. The file may not exist yet.
+                var directory = Path.GetDirectoryName(Path.GetFullPath(path));
+                if (directory == null) return null;
+                return new DriveInfo(OperatingSystem.IsWindows() ? Path.GetPathRoot(directory)! : directory).AvailableFreeSpace;
             }
             catch (Exception)
             {

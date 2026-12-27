@@ -62,6 +62,20 @@ public class FederationDownloadServiceTests : IDisposable
     public void Dispose() => _plugin.Dispose();
 
     [Fact]
+    public void AvailableSpaceUsesDestinationBeforePartialFileExists()
+    {
+        var directory = Path.GetFullPath(Path.GetTempPath());
+        var volume = new DriveInfo(OperatingSystem.IsWindows() ? Path.GetPathRoot(directory)! : directory);
+        var path = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".partial");
+        var available = _service.FreeSpaceProvider(path);
+        Assert.NotNull(available);
+        Assert.InRange(available.Value, 0, volume.TotalSize);
+        if (volume.AvailableFreeSpace > 1024 * 1024)
+            Assert.True(available.Value > 0);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
     public void StartDownload_InvalidItemId_Fails()
     {
         var (success, message, operationId) = _service.StartDownload("not-a-guid");

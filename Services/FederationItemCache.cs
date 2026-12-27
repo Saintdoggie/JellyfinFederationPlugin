@@ -196,7 +196,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             if (_remoteIndex.TryGetValue((serverId, remoteItemId), out var key)
                 && _entries.TryGetValue(key, out var entry)
-                && entry.GetSourcesSnapshot().Any(s => s.ServerId == serverId && s.RemoteItemId == remoteItemId))
+                && entry.HasSource(serverId, remoteItemId))
             {
                 return key;
             }
@@ -1127,8 +1127,19 @@ namespace Jellyfin.Plugin.Federation.Services
         }
 
         /// <summary>
-        /// Gets a thread-safe snapshot of the sources list.
+        /// Checks source membership while holding the entry lock.
         /// </summary>
+        internal bool HasSource(string serverId, Guid remoteItemId)
+        {
+            // The unchanged-index path only needs membership, not a copied list.
+            lock (_sync)
+            {
+                foreach (var source in Sources)
+                    if (source.ServerId == serverId && source.RemoteItemId == remoteItemId) return true;
+                return false;
+            }
+        }
+
         public FederatedSource[] GetSourcesSnapshot()
         {
             lock (_sync)

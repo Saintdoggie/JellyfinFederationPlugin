@@ -19,7 +19,7 @@ const snapshot = {
 };
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-async function page(t, reply) {
+async function page(t, reply, routes = {}) {
     const dom = new JSDOM(html, { url: 'https://fixture.invalid/base/web/index.html', runScripts: 'outside-only', pretendToBeVisual: true });
     const w = dom.window;
     t.after(() => { w.__federationDisposePage?.(); w.close(); });
@@ -31,6 +31,7 @@ async function page(t, reply) {
     w.fetch = async (url, options) => {
         const route = url.split('/Plugins/Federation/')[1];
         calls.push({ url, route, options });
+        if (Object.hasOwn(routes, route)) { return Response.json(await routes[route](options)); }
         if (route === 'Health') {
             const result = await reply();
             return result instanceof Response ? result : Response.json(result);
@@ -161,4 +162,105 @@ test('an explicit availability rescan supersedes an older in-flight snapshot', a
     assert.equal(box.open, true);
     assert.match(q('#fedHealthSummary').textContent, /1 offline/);
     assert.doesNotMatch(box.innerHTML, /27 ms/);
+});
+
+test('library comparison is local and on demand, distinguishes unknown 4K coverage and ignores late data after leaving', async t => {
+    let reply = { Movies: 9, Shows: 3, Shared: 2, Friends: [
+        { ServerId: id, Movies: 8, Shows: 3, Exclusive: 9, Movies4K: 2, KnownResolution: 5 },
+        { ServerId: 'test', Movies: 3, Shows: 0, Exclusive: 1, Movies4K: 0, KnownResolution: 0 }
+    ] };
+    const { q, calls } = await page(t, () => snapshot, { FriendLibrary: () => reply });
+    const requests = () => calls.filter(c => c.route === 'FriendLibrary');
+    assert.equal(requests().length, 0);
+    const box = q('#fedLibraryStats');
+    const toggled = new Promise(resolve => box.addEventListener('toggle', resolve, { once: true }));
+    box.open = true;
+    await toggled;
+    await settle();
+    assert.equal(requests().length, 1);
+    assert.equal(requests()[0].options.cache, 'no-store');
+    assert.deepEqual([...box.querySelectorAll('strong')].map(n => n.textContent), ['9', '3', '2']);
+    assert.equal(box.querySelector('tbody th').textContent, 'private-friend');
+    assert.match(box.querySelector('tbody tr td:last-child').textContent, /^2.*3 unknown$/);
+    assert.equal(box.querySelector('tbody tr:last-child td:last-child').textContent, 'Unknown');
+    assert.doesNotMatch(box.innerHTML, /private\.example|fixture-admin/);
+    let finish;
+    reply = new Promise(resolve => { finish = resolve; });
+    q('#fedLibraryStatsRefresh').click();
+    q('#fedTabLibraries').click();
+    assert.equal(requests().at(-1).options.signal.aborted, true);
+    finish({ movies: 5, shows: 3, shared: 1, friends: [] });
+    await settle();
+    assert.equal(q('#fedLibraryStatsRows').textContent, '');
+    assert.equal(q('#fedLibraryStatsStatus').textContent, '');
+});
+
+test('library filters change only the displayed rows and explicit save keeps hidden and offline choices', async t => {
+    let saved;
+    const config = {
+        RemoteServers: [{ Id: 'north', Name: 'North', Kind: 0, Enabled: true }, { Id: 'west', Name: 'West', Kind: 0, Enabled: true }],
+        LibraryMappings: [{ LocalLibraryName: 'Cinema', MediaType: 'Movie', AutoManaged: true, RemoteLibrarySources: [
+            { ServerId: 'north', RemoteLibraryId: 'a', RemoteLibraryName: 'Action' },
+            { ServerId: 'west', RemoteLibraryId: 'b', RemoteLibraryName: 'Offline' }
+        ] }]
+    };
+    const { q, w } = await page(t, () => snapshot, {
+        Configuration: options => {
+            if (options.method === 'POST') { saved = JSON.parse(options.body); }
+            return config;
+        },
+        LocalLibraries: () => [{ name: 'Cinema', collectionType: 'movies' }, { name: 'TV', collectionType: 'tvshows' }],
+        GetRemoteLibraries: () => ({ success: true, servers: [
+            { serverName: 'North', serverId: 'north', libraries: [
+                { name: 'Action', collectionType: 'movies', id: 'a' },
+                { name: 'Cartoons', collectionType: 'tvshows', id: 'c' },
+                { name: 'Crime', collectionType: 'tvshows', id: 'd' }
+            ] },
+            { serverName: 'West', serverId: 'west', error: 'Offline' }
+        ] })
+    });
+    q('#fedTabLibraries').click();
+    const input = q('#fedPickerSearch');
+    const filter = q('#fedPickerFilter');
+    const rows = () => [...w.document.querySelectorAll('.fed-librow .fed-library-name')].map(n => n.textContent);
+    function search(value) { input.value = value; input.dispatchEvent(new w.Event('input', { bubbles: true })); }
+    function setFilter(value) { filter.value = value; filter.dispatchEvent(new w.Event('change', { bubbles: true })); }
+    assert.deepEqual(rows(), ['Action', 'Cartoons', 'Crime']);
+    search('north');
+    setFilter('selected');
+    assert.deepEqual(rows(), ['Action']);
+    setFilter('');
+    search('tv');
+    assert.deepEqual(rows(), ['Cartoons', 'Crime']);
+    assert.ok(q('#fedBtnSave').disabled);
+    const enter = new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    input.dispatchEvent(enter);
+    assert.equal(enter.defaultPrevented, true);
+    q('#fedPickerAll').click();
+    assert.equal(q('#fedPickerSummary').textContent, '3 of 3 selected · 2 shown');
+    assert.equal(q('#fedBtnSave').disabled, false);
+    search('cartoon');
+    q('#fedPickerNone').click();
+    search('unmatched');
+    assert.ok(q('#fedPickerAll').disabled && q('#fedPickerNone').disabled);
+    q('[data-fed-action="picker-reset"]').click();
+    setFilter('selected');
+    assert.deepEqual(rows(), ['Action', 'Crime']);
+    assert.match(q('#fedPickerList').textContent, /West.*Offline/);
+    assert.equal(saved, undefined);
+    q('#fedBtnSave').click();
+    await settle();
+    assert.deepEqual(saved.LibraryMappings.flatMap(m => m.RemoteLibrarySources.map(s => s.RemoteLibraryId)).sort(), ['a', 'b', 'd']);
+});
+
+test('a slow availability check cannot hide an online friend after a later rescan', async t => {
+    let late;
+    let value = new Promise(resolve => { late = resolve; });
+    const { q } = await page(t, () => snapshot, { Availability: () => value });
+    value = [{ serverId: id, reachability: 'Online' }];
+    q('[data-fed-action="rescan-availability"]').click();
+    await settle();
+    late([{ serverId: id, reachability: 'Offline' }]);
+    await settle();
+    assert.equal(q('[data-server-health]').textContent, 'Online');
 });

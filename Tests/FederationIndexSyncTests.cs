@@ -21,6 +21,105 @@ namespace Jellyfin.Plugin.Federation.Tests;
 public partial class FederationSyncServiceTests
 {
     [Fact]
+    public async Task KnownPeerStartsAtFullSizeAndKeepsUnchangedTitles()
+    {
+        var peer = new IndexedPeerHandler();
+        for (int i = 0; i < 7; i++) peer.Add("Movie", "Film " + i);
+        var (sync, cache, mapping, config, _) = CreateMovieSync(peer);
+        sync.IndexPageSize = 10;
+        await InvokeRefreshMappingAsync(sync, mapping, config);
+        Assert.Equal(new[] { 1, 10 }, peer.IndexLimits);
+        peer.IndexLimits.Clear();
+        peer.Fetched.Clear();
+        await InvokeRefreshMappingAsync(sync, mapping, config);
+        Assert.Equal(new[] { 10 }, peer.IndexLimits);
+        Assert.Empty(peer.Fetched);
+        Assert.Equal(7, cache.Count);
+    }
+
+    [Theory]
+    [InlineData("short")]
+    [InlineData("duplicate")]
+    public async Task IncompleteBatchIsRetriedAndNeverPrunes(string problem)
+    {
+        var peer = new IndexedPeerHandler();
+        var ids = Enumerable.Range(0, 5).Select(i => peer.Add("Movie", "Film " + i)).ToArray();
+        var (sync, cache, mapping, config, _) = CreateMovieSync(peer);
+        await RunWithStatusAsync(sync, mapping, config);
+        peer.Change(ids[0], "First");
+        peer.Change(ids[1], "Second");
+        peer.Remove(ids[2]);
+        peer.Malformed = problem;
+        peer.Fetched.Clear();
+        for (int i = 0; i < 2; i++)
+        {
+            var status = await RunWithStatusAsync(sync, mapping, config);
+            Assert.Equal(FederationSyncStatus.Failed, status.State);
+            Assert.Equal(5, cache.Count);
+            Assert.Equal(0, status.Downloaded);
+        }
+        Assert.Equal(6, peer.Fetched.Count(id => id == ids[0]));
+        peer.Malformed = null;
+        var done = await RunWithStatusAsync(sync, mapping, config);
+        Assert.Equal(2, done.Downloaded);
+        Assert.Equal(FederationSyncStatus.Done, done.State);
+    }
+
+    private sealed class BatchTimingHandler(IndexedPeerHandler inner, bool failFirst) : DelegatingHandler(inner)
+    {
+        private readonly TaskCompletionSource _second = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _sent;
+        public bool Drained { get; private set; }
+        public int Simultaneous { get; private set; }
+        private int _active;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (request.RequestUri?.Query.Contains("ids=", StringComparison.Ordinal) != true)
+                return await base.SendAsync(request, token);
+            var number = Interlocked.Increment(ref _sent);
+            Simultaneous = Math.Max(Simultaneous, Interlocked.Increment(ref _active));
+            try
+            {
+                if (number == 1)
+                {
+                    await _second.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+                    if (failFirst) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                }
+                if (number == 2)
+                {
+                    _second.TrySetResult();
+                    if (failFirst)
+                    {
+                        try { await Task.Delay(TimeSpan.FromSeconds(5), token); }
+                        finally { Drained = token.IsCancellationRequested; }
+                    }
+                }
+                return await base.SendAsync(request, token);
+            }
+            finally { Interlocked.Decrement(ref _active); }
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BatchOverlapIsBoundedAndCancelledOnFailure(bool failFirst)
+    {
+        var peer = new IndexedPeerHandler();
+        for (int i = 0; i < 6; i++) peer.Add("Movie", "Film " + i);
+        using var delayed = new BatchTimingHandler(peer, failFirst);
+        var (sync, cache, mapping, config, _) = CreateMovieSync(delayed);
+        sync.IdsBatchSize = 1;
+        sync.RetryDelays = Array.Empty<TimeSpan>();
+        var result = await RunWithStatusAsync(sync, mapping, config);
+        Assert.Equal(2, delayed.Simultaneous);
+        Assert.Equal(failFirst, delayed.Drained);
+        Assert.Equal(failFirst ? FederationSyncStatus.Failed : FederationSyncStatus.Done, result.State);
+        Assert.Equal(failFirst ? 0 : 6, cache.Count);
+    }
+
+    [Fact]
     public async Task IndexSync_DownloadsOnlyNewAndChangedTitles_AndPrunesRemovedOnes()
     {
         var peer = new IndexedPeerHandler();
@@ -63,6 +162,7 @@ public partial class FederationSyncServiceTests
         await InvokeRefreshMappingAsync(sync, mapping, config);
 
         peer.Remove(movies[0]);
+        sync.IndexPageSize = 1; // Make the incremental scan span two pages.
         peer.FailIndexAfterFirstPage = true;
         await InvokeRefreshMappingAsync(sync, mapping, config);
 
@@ -588,6 +688,8 @@ public partial class FederationSyncServiceTests
         private readonly List<(Guid Id, string Type, string Name, Guid? Series, Guid? Season, int Version)> _items = new();
         private readonly Dictionary<Guid, string> _tvdb = new();
 
+        public List<int> IndexLimits { get; } = new();
+        public string? Malformed { get; set; }
         public bool SupportsIndex { get; set; } = true;
 
         public bool FailIndexAfterFirstPage { get; set; }
@@ -671,7 +773,9 @@ public partial class FederationSyncServiceTests
 
                 var wanted = ids.Split(',').Select(Guid.Parse).ToHashSet();
                 var found = _items.Where(x => wanted.Contains(x.Id)).ToList();
-                Fetched.AddRange(found.Select(x => x.Id));
+                lock (Fetched) Fetched.AddRange(found.Select(x => x.Id));
+                if (Malformed == "short") found.RemoveAt(found.Count - 1);
+                if (Malformed == "duplicate") found[^1] = found[0];
                 return Json(Page(found.Select(ItemJson), false, 0));
             }
 
@@ -691,6 +795,7 @@ public partial class FederationSyncServiceTests
                     return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
                 }
 
+                IndexLimits.Add(limit);
                 var slice = rows.Skip(cursor).Take(limit).ToList();
                 var next = cursor + slice.Count;
                 return Json(Page(slice.Select(x => $"[\"{x.Id:N}\",\"{x.Name.GetHashCode():x}-{x.Version}\"]"), next < rows.Count, next));

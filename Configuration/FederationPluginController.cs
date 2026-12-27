@@ -757,47 +757,16 @@ namespace Jellyfin.Plugin.Federation.Api
         public ActionResult<object> GetClientCatalog()
         {
             var catalog = BuildClientCatalog();
-            return Ok(new { items = catalog.Items, unavailableIds = catalog.UnavailableIds });
+            var hasFriends = Plugin.Instance?.Configuration?.RemoteServers?.Any(FriendLibrary.Direct) == true;
+            return Ok(new { items = catalog.Items, unavailableIds = catalog.UnavailableIds, hasFriends });
         }
 
         private (Dictionary<string, string> Items, List<string> UnavailableIds) BuildClientCatalog()
         {
-            var config = Plugin.Instance?.Configuration;
-
-            // Carries the source server's display name alongside each id so the
-            // in-page badge can say *which* server a title comes from, rather than
-            // only that it is "from somewhere else" - that is the useful half of the
-            // information and what makes showing a badge worth the pixels.
-            var items = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var unavailableIds = new List<string>();
-            foreach (var entry in _federationManager.Cache.GetEntriesForAvailability())
-            {
-                var id = _federationManager.ComputeItemId(entry).ToString("N");
-                if (items.ContainsKey(id))
-                {
-                    continue;
-                }
-
-                // Hidden only when every server holding it is switched off or known
-                // to be offline. A server not checked yet (just after a restart)
-                // hides nothing: its titles used to vanish until the first check.
-                var live = entry.GetSourcesSnapshot()
-                    .Where(source => config?.RemoteServers?.Any(server => server.Id == source.ServerId && server.Enabled) == true
-                        && !_availability.IsOffline(source.ServerId))
-                    .ToList();
-                var primary = live.FirstOrDefault(source => _availability.GetAvailability(source.ServerId)?.Reachability == ServerReachability.Online)
-                    ?? live.FirstOrDefault();
-                if (primary == null)
-                {
-                    unavailableIds.Add(id);
-                    continue;
-                }
-
-                var server = config?.RemoteServers?.FirstOrDefault(s => s.Id == primary.ServerId);
-                items[id] = server?.Name ?? string.Empty;
-            }
-
-            return (items, unavailableIds);
+            return CatalogProjection.Build(_federationManager.Cache.GetEntriesForAvailability(),
+                Plugin.Instance?.Configuration?.RemoteServers ?? new List<RemoteServer>(),
+                id => _availability.GetAvailability(id)?.Reachability ?? ServerReachability.Unknown,
+                _federationManager.ComputeItemId);
         }
 
         /// <summary>
@@ -6098,6 +6067,16 @@ namespace Jellyfin.Plugin.Federation.Api
         #endregion
 
         #region Status / Progress
+
+        [HttpGet("FriendLibrary")]
+        [Authorize(Policy = "RequiresElevation")]
+        public IActionResult GetFriendLibrary(CancellationToken cancellationToken)
+        {
+            Response.Headers.CacheControl = "private, no-store";
+            var config = Plugin.Instance?.Configuration;
+            if (config == null) return StatusCode(503);
+            return Ok(FriendLibrary.Count(config, _cache, _libraryManager, _federationManager.ComputeItemId, cancellationToken));
+        }
 
         [HttpGet("Status")]
         [Authorize(Policy = "RequiresElevation")]

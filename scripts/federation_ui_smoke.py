@@ -73,11 +73,13 @@ def stage_tabs(browser, lab):
     grid = page.evaluate(GRID)
     qa.check(len(grid['names']) == everything and grid['hidden'] == 0, f'All: {len(grid["names"])} cards shown, {grid["hidden"]} hidden, expected {everything} and 0')
     shot(page, 'tabs-all')
-    for label, expected in (('This server', counts['here_only'] + counts['shared']), (lab['friend_name'], counts['friend_only'] + counts['shared'])):
+    for label, expected in (('This server', counts['here_only'] + counts['shared']),
+                            ('Friends only', counts['friend_only']),
+                            (lab['friend_name'], counts['friend_only'] + counts['shared'])):
         grid = pick_tab(page, label, expected)
         qa.check(len(grid['names']) == expected and grid['hidden'] == 0,
                  f'{label}: {len(grid["names"])} cards shown, {grid["hidden"]} hidden in the page, expected {expected} and 0')
-        shot(page, 'tabs-' + ('here' if label == 'This server' else 'friend'))
+        shot(page, 'tabs-' + {'This server': 'here', 'Friends only': 'imports'}.get(label, 'friend'))
     pick_tab(page, 'All', everything)
     qa.check(not errors, 'Page errors on the library page: ' + '; '.join(errors[:3]))
     page.context.close()
@@ -239,7 +241,7 @@ def stage_offline(browser, lab):
             return qa.request(base, listing, viewer)['TotalRecordCount'] == own or None
         qa.wait_for(left_out, 'Titles of the offline server are still counted in the library list', 90)
         page, _, errors = fb.signed_in_page(browser, base, 'qa-viewer')
-        # No server tabs are drawn while no other server is reachable.
+        # Only local cards should be listed during the outage.
         library_grid(page, base, library_id, own, tabs=False)
         page.wait_for_timeout(2500)
         grid = page.evaluate(GRID)

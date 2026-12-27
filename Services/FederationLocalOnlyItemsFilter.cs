@@ -78,23 +78,25 @@ namespace Jellyfin.Plugin.Federation.Services
         public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
         {
             var origin = context.HttpContext.Request.Query[OriginParameter].FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
+            // Separate flag so a friend can have any display name.
+            var friendsOnly = context.HttpContext.Request.Query["federationFriends"] == "1";
             if (IsHomeRow(context))
             {
-                await AnswerHomeRowAsync(context, next, origin?.Trim()).ConfigureAwait(false);
+                await AnswerHomeRowAsync(context, next, origin?.Trim(), friendsOnly).ConfigureAwait(false);
                 return;
             }
 
             var args = context.ActionArguments;
             var originalIds = args.TryGetValue("ids", out var idsArg) ? idsArg as Guid[] : null;
             var originalExclusions = args.TryGetValue("excludeItemIds", out var excludedArg) ? excludedArg as Guid[] : null;
-            if (origin != null && IsItemsQuery(context) && context.ActionArguments.ContainsKey("ids"))
+            if ((friendsOnly || origin != null) && IsItemsQuery(context) && context.ActionArguments.ContainsKey("ids"))
             {
                 try
                 {
                     var onServer = ItemIdsOnServer(
-                        origin.Trim(),
+                        origin?.Trim(),
                         context.ActionArguments.TryGetValue("parentId", out var parent) ? parent as Guid? : null,
-                        context.ActionArguments.TryGetValue("includeItemTypes", out var kinds) ? kinds as BaseItemKind[] : null);
+                        context.ActionArguments.TryGetValue("includeItemTypes", out var kinds) ? kinds as BaseItemKind[] : null, friendsOnly);
                     var ids = NarrowTo(context.ActionArguments["ids"] as Guid[], onServer);
                     context.ActionArguments["ids"] = ids;
 
@@ -166,13 +168,13 @@ namespace Jellyfin.Plugin.Federation.Services
 
             // A search does not honour the id list (Jellyfin answers it from the
             // search index), so a server tab's search is narrowed in the answer.
-            if (origin != null && IsItemsQuery(context)
+            if ((friendsOnly || origin != null) && IsItemsQuery(context)
                 && context.HttpContext.Request.Query.Any(q => string.Equals(q.Key, "searchTerm", StringComparison.OrdinalIgnoreCase) && q.Value.Any(v => !string.IsNullOrWhiteSpace(v)))
                 && executed.Result is Microsoft.AspNetCore.Mvc.ObjectResult { Value: MediaBrowser.Model.Querying.QueryResult<BaseItemDto> found } answer)
             {
                 try
                 {
-                    if (HomeRowRule(origin.Trim(), false) is { } keep)
+                    if (HomeRowRule(origin?.Trim(), false, friendsOnly: friendsOnly) is { } keep)
                     {
                         var items = NarrowRow(found.Items, keep, null);
                         answer.Value = new MediaBrowser.Model.Querying.QueryResult<BaseItemDto>(found.StartIndex, items.Count, items);
@@ -371,7 +373,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// Every title of the asked kinds, under the asked library, that the named
         /// server has: shown from it, or owned here and also held there.
         /// </summary>
-        internal Guid[] ItemIdsOnServer(string serverName, Guid? parentId, BaseItemKind[]? kinds)
+        internal Guid[] ItemIdsOnServer(string? serverName, Guid? parentId, BaseItemKind[]? kinds, bool friendsOnly = false)
         {
             var config = Settings();
             var cache = CacheOverride ?? _federation?.Cache;
@@ -381,9 +383,10 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var serverIds = (config.RemoteServers ?? new List<Configuration.RemoteServer>())
-                .Where(s => s.Enabled
-                    && string.Equals((s.Name ?? string.Empty).Trim(), serverName, StringComparison.OrdinalIgnoreCase)
-                    && !LinkCatalog.IsHiddenLinkedSource(s))
+                .Where(s => friendsOnly
+                    ? FriendLibrary.Direct(s) && !IsOffline(s.Id)
+                    : s.Enabled && !LinkCatalog.IsHiddenLinkedSource(s)
+                        && string.Equals((s.Name ?? string.Empty).Trim(), serverName, StringComparison.OrdinalIgnoreCase))
                 .Select(s => s.Id)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (serverIds.Count == 0)
@@ -392,7 +395,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var wantedKinds = kinds is { Length: > 0 } ? kinds : DefaultKinds;
-            var memoKey = string.Join("|", serverIds.OrderBy(id => id, StringComparer.OrdinalIgnoreCase))
+            var memoKey = (friendsOnly ? "friends/" : "server/") + string.Join("|", serverIds.OrderBy(id => id, StringComparer.OrdinalIgnoreCase))
                 + "/" + (parentId?.ToString("N") ?? string.Empty)
                 + "/" + string.Join(",", wantedKinds.OrderBy(k => k));
             var now = DateTime.UtcNow;
@@ -402,6 +405,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var query = new InternalItemsQuery { Recursive = true, IncludeItemTypes = wantedKinds };
+            if (friendsOnly) query.Tags = [Marker];
             if (parentId is { } parentValue && parentValue != Guid.Empty)
             {
                 query.ParentId = parentValue;
@@ -411,6 +415,7 @@ namespace Jellyfin.Plugin.Federation.Services
             foreach (var item in _library.GetItemList(query))
             {
                 var key = FederationLibraryManager.GetFederationKey(item);
+                if (friendsOnly && key == null) continue;
                 var entry = key != null
                     ? cache.GetEntryByKey(key)
                     : OwnedTitleFriendCopies.Listed(config) ? OwnedTitleFriendCopies.FindEntry(cache, config, item) : null;
@@ -437,14 +442,14 @@ namespace Jellyfin.Plugin.Federation.Services
         /// row is cut back to the length the page wanted. The browser used to hide
         /// those cards, which left short rows and showed apps the unfiltered list.
         /// </summary>
-        private async Task AnswerHomeRowAsync(ActionExecutingContext context, ActionExecutionDelegate next, string? origin)
+        private async Task AnswerHomeRowAsync(ActionExecutingContext context, ActionExecutionDelegate next, string? origin, bool friendsOnly)
         {
             Func<BaseItemDto, bool>? keep = null;
             int? wanted = null;
             try
             {
                 var localOnly = AsksForLocalOnly(context.HttpContext.Request.Query["ExcludeItemTags"]);
-                keep = HomeRowRule(origin, localOnly, CanContainPosters(context));
+                keep = HomeRowRule(origin, localOnly, CanContainPosters(context), friendsOnly);
                 // Only Latest is unpaged. Pulling matches from the next window
                 // of Next Up or Resume repeats them when the client advances.
                 var widen = context.ActionDescriptor.RouteValues["controller"] == "UserLibrary";
@@ -507,15 +512,15 @@ namespace Jellyfin.Plugin.Federation.Services
         /// nothing whose every server is offline. An episode or a track goes by its
         /// show or album. Null when there is nothing to take out.
         /// </summary>
-        internal Func<BaseItemDto, bool>? HomeRowRule(string? origin, bool localOnly, bool checkPosters = true)
+        internal Func<BaseItemDto, bool>? HomeRowRule(string? origin, bool localOnly, bool checkPosters = true, bool friendsOnly = false)
         {
             var unavailable = UnavailableItemIds();
             var coverless = checkPosters ? CoverlessFlexIds() : new HashSet<Guid>();
             HashSet<Guid>? onServer = null;
             HashSet<Guid>? shownFromElsewhere = null;
-            if (!string.IsNullOrEmpty(origin))
+            if (friendsOnly || !string.IsNullOrEmpty(origin))
             {
-                onServer = ItemIdsOnServer(origin, null, null).ToHashSet();
+                onServer = ItemIdsOnServer(origin, null, null, friendsOnly).ToHashSet();
             }
             else if (localOnly)
             {
