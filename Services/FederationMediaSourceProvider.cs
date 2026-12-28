@@ -690,6 +690,11 @@ namespace Jellyfin.Plugin.Federation.Services
                         && (linkedOriginal || handoff || candidate.Server.StreamingMode == StreamingMode.Proxy || candidate.Server.Kind != ServerKind.Jellyfin);
                     var canOpen = candidate.Server.StreamingMode != StreamingMode.Direct
                         || PlayerReach.PlayerCanOpen(candidate.Path, _httpContextAccessor.HttpContext?.Connection.RemoteIpAddress);
+                    var androidOriginal = canOpen && !mustConvert && !linkedOriginal
+                        && item is Video && localUserId.HasValue && IsPeerDirect(candidate.Server)
+                        && _httpContextAccessor.HttpContext is { } phoneContext
+                        && FederationPlaybackProfileFilter.Get(phoneContext) != null
+                        && NativeClientPlaybackPath.TryAndroidOriginal(phoneContext, nativeIdentity.Client, sourceId, candidate.Path);
                     var staticFallback = !canOpen && !mustConvert && nativeOriginalWanted
                         // A fixed, capped progressive gateway produces new bytes
                         // on every encode, not the seekable original file.
@@ -740,11 +745,9 @@ namespace Jellyfin.Plugin.Federation.Services
                         // Native apps that can fetch the original directly avoid a
                         // conversion; browser and known Android raw-HTTP paths keep
                         // the container-aware Direct Stream/transcode route.
-                        SupportsDirectPlay = !mustConvert
+                        SupportsDirectPlay = androidOriginal || (!mustConvert
                             && NativeClientCapabilities.SupportsRawHttpDirectPlay(_httpContextAccessor.HttpContext?.Request, nativeIdentity.Client, nativeIdentity.Device)
-                            // Keep original-file playback via Jellyfin's normal
-                            // static route when the app understands that fallback.
-                            && (canOpen || staticFallback),
+                            && (canOpen || staticFallback)),
                         SupportsDirectStream = !mustConvert,
 
                         // Enabled so a client that cannot direct-play the remote's

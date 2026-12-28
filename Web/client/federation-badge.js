@@ -1403,32 +1403,45 @@
     }
   }
 
-  function refreshDownloadsList() {
-    if (!currentUserIsAdmin) {
-      return;
-    }
-
+  // Dashboard transfers have their own polling. In the browsing UI we
+  // only need frequent list updates while an admin has active transfers.
+  var listRequest = null;
+  var nextDownloadCheck = 0;
+  function refreshDownloadsList(initial) {
+    if (!currentUserIsAdmin || listRequest || Date.now() < nextDownloadCheck
+        || document.querySelector('#federationConfigPage:not(.hide)')
+        || (!initial && document.hidden)) { return; }
+    var epoch = sessionEpoch;
     var token = getToken();
-    federationFetch('/Plugins/Federation/Downloads', {
-      credentials: 'same-origin',
-      headers: token ? { 'Authorization': 'MediaBrowser Token="' + encodeURIComponent(token) + '"' } : {}
+    if (!token || token !== sessionToken) { return; }
+    var request = listRequest = new AbortController();
+    var timeout = setTimeout(function () { request.abort(); }, 15000);
+    return federationFetch('/Plugins/Federation/Downloads', {
+      credentials: 'same-origin', signal: request.signal
     })
-      .then(function (res) { return res.ok ? res.json() : []; })
+      .then(function (res) { return res.ok ? res.json() : null; })
       .then(function (list) {
+        if (request !== listRequest || epoch !== sessionEpoch || token !== getToken()) { return; }
+        if (!Array.isArray(list)) { nextDownloadCheck = Date.now() + 15000; return; }
         var next = new Map();
-        (list || []).forEach(function (d) {
+        list.forEach(function (d) {
           if (!d.isComplete && d.localItemId) {
             next.set(normalizeId(d.localItemId), d);
             pollDownloadProgress(d.localItemId, d.operationId, null);
           }
         });
 
+        nextDownloadCheck = next.size ? 0 : Date.now() + 60000;
         activeDownloadsByItem = next;
         refreshDownloadRingsOnCards();
         updateDetailPageRing();
       })
       .catch(function () {
-        // Leave the previous set in place; try again on the next interval.
+        if (request === listRequest) { nextDownloadCheck = Date.now() + 15000; }
+      })
+      .finally(function () {
+        clearTimeout(timeout);
+        if (request === listRequest) { listRequest = null; }
       });
   }
 
@@ -1787,6 +1800,7 @@
 
         notifyParty('Downloading to this server. It shows up in the library once it finishes.');
         button.setAttribute('data-operation-id', result.data.operationId);
+        nextDownloadCheck = 0;
         setActiveDownload(itemId, result.data.operationId, '');
         pollDownloadProgress(itemId, result.data.operationId, button);
       })
@@ -1800,7 +1814,7 @@
   // still in progress when the page was last unloaded, so a refresh
   // mid-download doesn't just silently drop it.
   function resumeActiveDownloads() {
-    refreshDownloadsList();
+    refreshDownloadsList(true);
     var map = loadActiveDownloads();
     Object.keys(map).forEach(function (itemId) {
       var entry = map[itemId];
@@ -4564,7 +4578,6 @@
       if (currentUserIsAdmin) {
         refreshSharingDisabledIds();
         resumeActiveDownloads();
-        refreshDownloadsList();
       }
 
       scheduleScan();
@@ -4589,6 +4602,9 @@
     clearTimeout(catalogEventTimer);
     catalogEventTimer = null;
     sessionEpoch++;
+    if (listRequest) { listRequest.abort(); listRequest = null; }
+    nextDownloadCheck = 0;
+    activeDownloadsByItem.clear();
     if (sessionToken) { setOriginFilter('all'); }
     sessionToken = '';
     currentUserIsAdmin = false;

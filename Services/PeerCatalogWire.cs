@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
@@ -6,6 +7,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -44,6 +46,94 @@ internal static class PeerCatalogWire
     private static readonly HashSet<string> StudioFields = new(StringComparer.Ordinal) { "Name" };
 
     private const int MinimumCompressedLength = 1024;
+    internal const string IndexTagHeader = "X-Federation-Index-Tag";
+
+    // Both peers hash the same canonical UTF-8 [id, hash] array. Keep the
+    // ordinary JSON writer's escaping (including '+' in Base64). Flush batches
+    // into the digest so a match never needs a full serialized page in memory.
+    internal static string IndexTag(IReadOnlyList<(Guid Id, string Hash)> rows)
+    {
+        using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = new ArrayBufferWriter<byte>(8192);
+        using var writer = new Utf8JsonWriter(buffer);
+        writer.WriteStartArray();
+        for (var i = 0; i < rows.Count; i++)
+        {
+            WriteIndexRow(writer, rows[i]);
+            if (writer.BytesPending >= 4096)
+            {
+                writer.Flush();
+                digest.AppendData(buffer.WrittenSpan);
+                buffer.ResetWrittenCount();
+            }
+        }
+        writer.WriteEndArray();
+        writer.Flush();
+        digest.AppendData(buffer.WrittenSpan);
+        return Convert.ToHexString(digest.GetHashAndReset());
+    }
+
+    private static void WriteIndexRow(Utf8JsonWriter writer, (Guid Id, string Hash) row)
+    {
+        Span<byte> id = stackalloc byte[32];
+        if (!row.Id.TryFormat(id, out var written, "N")) throw new InvalidOperationException();
+        writer.WriteStartArray();
+        writer.WriteStringValue(id[..written]);
+        writer.WriteStringValue(row.Hash);
+        writer.WriteEndArray();
+    }
+
+    internal static (byte[] Body, string? ContentEncoding) EncodeIndexReply(
+        IReadOnlyList<(Guid Id, string Hash)> visible, bool more, int cursor, string? requestedTag, string? acceptEncoding)
+    {
+        // Only a matching nonempty page, after all viewer-specific filtering,
+        // can omit Items. Older peers and misses get the full list as before.
+        var match = visible.Count != 0 && requestedTag?.Length == 64
+            && string.Equals(requestedTag, IndexTag(visible), StringComparison.Ordinal);
+        var buffer = new ArrayBufferWriter<byte>(match ? 256 : 256 + Math.Min(visible.Count, 8000) * 72);
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            writer.WriteNumber("TotalRecordCount", visible.Count);
+            writer.WriteBoolean("HasMore", more);
+            writer.WriteNumber("NextCursor", cursor);
+            if (match) writer.WriteString("UnchangedIndex", requestedTag);
+            else
+            {
+                writer.WriteStartArray("Items");
+                for (var i = 0; i < visible.Count; i++) WriteIndexRow(writer, visible[i]);
+                writer.WriteEndArray();
+            }
+            writer.WriteEndObject();
+        }
+        return EncodeBytes(buffer.WrittenSpan, acceptEncoding);
+    }
+
+    internal static bool TryReadItemId(JsonNode? row, out Guid id)
+    {
+        id = Guid.Empty;
+        return row is JsonObject obj && obj["Id"] is JsonValue field
+            && field.TryGetValue<string>(out var text) && Guid.TryParse(text, out id) && id != Guid.Empty;
+    }
+
+    // Match a loopback detail response to the stable cursor positions. A title
+    // deleted since the order was captured may be absent. Malformed rows, repeats,
+    // and IDs not requested (including cached hits) must never imply deletions.
+    internal static bool MatchDetails(List<(Guid Id, JsonNode? Node, string? Hash)> rows, JsonArray details,
+        int requestedCount, bool index)
+    {
+        var slots = new Dictionary<Guid, int>(requestedCount);
+        for (var i = 0; i < rows.Count; i++)
+            if (rows[i].Hash == null) slots.TryAdd(rows[i].Id, i);
+
+        foreach (var node in details)
+        {
+            if (TryReadItemId(node, out var id) && slots.Remove(id, out var slot))
+                rows[slot] = (id, node, null);
+            else if (index) return false;
+        }
+        return true;
+    }
 
     /// <summary>Most ids one Peer/Items?ids= request may name.</summary>
     public const int MaxIdsPerRequest = 200;
@@ -118,23 +208,21 @@ internal static class PeerCatalogWire
     public static (byte[] Body, string? ContentEncoding) Encode(string json, string? acceptEncoding)
     {
         var raw = Encoding.UTF8.GetBytes(json);
-        if (raw.Length < MinimumCompressedLength)
-        {
-            return (raw, null);
-        }
+        return EncodeBytes(raw, acceptEncoding, raw);
+    }
 
-        var encoding = AcceptsEncoding(acceptEncoding, "br") ? "br" : AcceptsGzip(acceptEncoding) ? "gzip" : null;
-        if (encoding == null)
-        {
-            return (raw, null);
-        }
+    private static (byte[] Body, string? ContentEncoding) EncodeBytes(ReadOnlySpan<byte> raw, string? acceptEncoding, byte[]? owned = null)
+    {
+        var encoding = raw.Length < MinimumCompressedLength ? null
+            : AcceptsEncoding(acceptEncoding, "br") ? "br" : AcceptsGzip(acceptEncoding) ? "gzip" : null;
+        if (encoding == null) return (owned ?? raw.ToArray(), null);
 
         using var output = new MemoryStream();
         using (Stream compressor = encoding == "br"
             ? new BrotliStream(output, CompressionLevel.Fastest, leaveOpen: true)
             : new GZipStream(output, CompressionLevel.Fastest, leaveOpen: true))
         {
-            compressor.Write(raw, 0, raw.Length);
+            compressor.Write(raw);
         }
 
         return (output.ToArray(), encoding);

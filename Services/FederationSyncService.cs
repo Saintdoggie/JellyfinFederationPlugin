@@ -2352,6 +2352,9 @@ namespace Jellyfin.Plugin.Federation.Services
 
             var stored = _cache.GetSyncIndex(key);
             var index = new Dictionary<Guid, string>(stored?.Items.Count ?? 0);
+            // The remote cursor includes hidden records. Choose the local slice
+            // by visible count instead, and keep using the remote cursor on wire.
+            var previous = stored?.Items.Select(p => (p.Key, p.Value.H)).ToArray();
             // A large, known index is normally served from the peer's hash
             // cache. Retry a rejected or stalled page at its original cursor.
             bool largePage = IndexPageSize == 2000 && stored?.Items.Count > IndexPageSize && !BusyForImport();
@@ -2375,7 +2378,10 @@ namespace Jellyfin.Plugin.Federation.Services
                         if (largePage && BusyForImport()) largePage = false;
                         var size = largePage ? 8000 : requestSize;
                         var start = System.Diagnostics.Stopwatch.GetTimestamp();
-                        var result = await client.GetCatalogIndexPageAsync(mediaType, source.RemoteLibraryId, requestCursor, size, cancellationToken).ConfigureAwait(false);
+                        IReadOnlyList<(Guid Id, string Hash)>? known = null;
+                        if (previous != null && index.Count < previous.Length)
+                            known = new ArraySegment<(Guid, string)>(previous, index.Count, Math.Min(size, previous.Length - index.Count));
+                        var result = await client.GetCatalogIndexPageAsync(mediaType, source.RemoteLibraryId, requestCursor, size, cancellationToken, known).ConfigureAwait(false);
                         if (result == null || System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalSeconds > 2) largePage = false;
                         return result;
                     },
@@ -2678,7 +2684,19 @@ namespace Jellyfin.Plugin.Federation.Services
                 // An interrupted run can resume with every successfully imported
                 // item. This plan is no longer mutated after this point.
                 if (imported > 0 || plan.ToFetch.Count == 0)
+                {
+                    // Kept items were inserted first and changed items last.
+                    // Restore peer order so the next unchanged pass has identical
+                    // page boundaries and an identical on-disk fingerprint.
+                    if (imported > 0 && plan.Index.Count > plan.ToFetch.Count)
+                    {
+                        var ordered = new Dictionary<Guid, SyncIndexItem>(plan.Next.Items.Count);
+                        foreach (var id in plan.Index.Keys)
+                            if (plan.Next.Items.TryGetValue(id, out var item)) ordered.Add(id, item);
+                        plan.Next.Items = ordered;
+                    }
                     _cache.SetSyncIndex(plan.Key, plan.Next);
+                }
             }
 
             if (plan.ToFetch.Count > 0)

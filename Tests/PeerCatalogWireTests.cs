@@ -67,6 +67,31 @@ public sealed class PeerCatalogWireTests
         """;
 
     [Fact]
+    public void IndexDetailsKeepStableOrderAndAllowDeletesButRejectUnexpectedRows()
+    {
+        var first = Guid.NewGuid();
+        var cached = Guid.NewGuid();
+        var deleted = Guid.NewGuid();
+        var last = Guid.NewGuid();
+        List<(Guid Id, JsonNode? Node, string? Hash)> Rows() =>
+            [(first, null, null), (cached, null, "known"), (deleted, null, null), (last, null, null)];
+        static JsonObject Row(Guid id) => new() { ["Id"] = id.ToString("N") };
+
+        var rows = Rows();
+        var response = new JsonArray(Row(last), Row(first));
+        Assert.True(PeerCatalogWire.MatchDetails(rows, response, 3, index: true));
+        Assert.Same(response[1], rows[0].Node);
+        Assert.Equal("known", rows[1].Hash);
+        Assert.Null(rows[2].Node);
+        Assert.Same(response[0], rows[3].Node);
+
+        foreach (var bad in new JsonNode?[] { null, new JsonObject(), new JsonArray(),
+            new JsonObject { ["Id"] = 42 }, new JsonObject { ["Id"] = "bad" },
+            Row(Guid.Empty), Row(first), Row(cached), Row(Guid.NewGuid()) })
+            Assert.False(PeerCatalogWire.MatchDetails(Rows(), new JsonArray(Row(first), bad), 3, index: true));
+    }
+
+    [Fact]
     public async Task CompactGzippedPage_ParsesExactlyLikeTheFullPage()
     {
         var full = await ParseAsync(Page(FullItem), compress: false);

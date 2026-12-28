@@ -594,8 +594,8 @@ def smoke():
             qa.check(status in (200, 206, 302), f'Player stream request answered {status}')
             # A TV app is offered the friend's original to play as stored (it
             # opens the copy's own address, or this server's static stream); the
-            # Android phone app, whose player reads such an address as a playlist,
-            # keeps the relayed route.
+            # Android phone app uses an authenticated static File request so
+            # the player can seek the original without treating it as HLS.
             def app_source(client, device_id):
                 login_header = {'Authorization': f'MediaBrowser Client="{client}", Device="Sandbox", DeviceId="{device_id}", Version="1"'}
                 login = qa.request(base, '/Users/AuthenticateByName', login_header, {'Username':'qa-viewer','Pw':''})
@@ -621,9 +621,19 @@ def smoke():
             qa.check(tv_bytes == payload[137:649], 'TV app\'s direct address did not serve the original')
             status, _, _ = no_redirect(base, f'/Videos/{item_id}/stream?static=true&mediaSourceId={tv_source["Id"]}', {**tv, 'Range': 'bytes=0-1023'})
             qa.check(status in (200, 206, 302), f'TV app\'s direct request answered {status}')
-            _, phone_source = app_source('Jellyfin Android', 'peer-qa-phone')
-            qa.check(phone_source.get('SupportsDirectPlay') is not True, 'Android phone app was offered a raw address its player cannot read')
-            qa.check(phone_source.get('TranscodingUrl'), 'Android phone app was left with no way to play')
+            for client in ('Jellyfin Android', 'Jellyfin for Android'):
+                phone, phone_source = app_source(client, 'peer-qa-phone-' + client.replace(' ', '-'))
+                qa.check(phone_source.get('SupportsDirectPlay') is True and phone_source.get('Protocol') == 'File',
+                    'Android phone was not offered an authenticated static original')
+                qa.check(not phone_source.get('TranscodingUrl') and '/DirectStream/' not in phone_source.get('Path', ''),
+                    'Android phone received a raw gateway or unnecessary conversion')
+                status, headers, _ = no_redirect(base, f'/Videos/{item_id}/stream?static=true&mediaSourceId={phone_source["Id"]}', {**phone, 'Range': 'bytes=137-648'})
+                qa.check(status == 302, f'Android static request did not redirect to owner (HTTP {status})')
+                owner, location = target(headers['Location'])
+                qa.check(owner == source_base and '/Plugins/Federation/DirectStream/' in location, 'Wrong original source')
+                _, phone_bytes = qa.request(owner, location, {'Range': 'bytes=137-648'}, expected=206, raw=True)
+                qa.check(phone_bytes == payload[137:649], 'Android static seek bytes differ from original')
+            print('PHONE PASS: direct owner redirect and exact seek for both Android identities', flush=True)
             set_mode('Proxy')
             # Native players can use Path itself, not just /Videos/.../stream.
             # A server-side loopback address is the TV's own loopback, not ours.
@@ -645,7 +655,7 @@ def smoke():
                     {**app, 'Range': 'bytes=137-648'})
                 qa.check(status == 206, f'{client}: static-file seek answered HTTP {status}, expected 206')
                 qa.check(static_bytes == payload[137:649], f'{client}: static-file seek returned the wrong bytes')
-            print('PEER PASS: TV and native apps get original bytes in Direct and Proxy modes; Android phone app keeps the relayed route', flush=True)
+            print('PEER PASS: TV and native apps get original bytes in Direct and Proxy modes; Android phone app follows the authenticated static route', flush=True)
             connection = qa.request(base, '/Plugins/Federation/Playback/Connection', viewer)
             qa.check(connection.get('federated') and connection.get('friend') == settings['RemoteServers'][0]['Name'], f'Playback Info connection wrong: {connection}')
             qa.check(connection.get('route') in ('direct', 'relay') and connection.get('routeText'), 'Playback Info has no route')

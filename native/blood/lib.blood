@@ -1,0 +1,9 @@
+namespace checkpoint
+@export("fed_pack_v1")
+pub fn pack(input: [u8], mut dst: [u8]) -> u64 {
+    if input.len() > 1048576 || input.len() == 0 { return 0 }
+    let packed = std.compress.gzip.compress_level(input, 1)
+    if packed.len() > dst.len() { return 0 }
+    for i in 0..packed.len() { dst[i] = packed[i] }
+    packed.len()
+}

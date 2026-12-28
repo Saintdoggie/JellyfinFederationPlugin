@@ -10,7 +10,7 @@
       "builtinProviderId": "Plex",
       "installGuideUrl": "https://github.com/CrankyVase/JellyfinFederationPlugin/blob/master/Plex/INSTALL.md",
       "minHostVersion": "0.0.201",
-      "maxHostVersion": "1.2.0",
+      "maxHostVersion": "1.3.0",
       "jellyfinAbi": "12.0.0.0",
       "platforms": [
         "all"

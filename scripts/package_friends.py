@@ -39,6 +39,11 @@ def package(helper, sdk):
     files['native/linux-x64/federation-pack'] = helper.read_bytes()
     for name in ['LICENSE', 'UNICODE-LICENSE.txt', 'THIRD-PARTY-NOTICES.md']:
         files['native/blood/' + name] = (sdk / name).read_bytes()
+    files['native/rust/RUST-NOTICES.html.txt'] = (OUT.parent / 'RUST-NOTICES.html.txt').read_bytes()
+    for line in (ROOT / 'native/blood/SHA256SUMS').read_text().splitlines():
+        expected, path = line.split()
+        if hashlib.sha256(files[path]).hexdigest() != expected:
+            raise ValueError(f'Unexpected native artifact {path}')
     core = archive('Jellyfin.Federation.zip', files)
 
     addin = 'Jellyfin.Plugin.Federation.Plex.dll'

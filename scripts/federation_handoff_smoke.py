@@ -363,10 +363,9 @@ def smoke():
         print(f'HANDOFF PASS: copy play: owner that converts nothing repackaged the file (picture and sound copied, {len(first)} byte first segment, a later one too); receiver ran no ffmpeg', flush=True)
 
         stage = 'copy play: the Android phone app gets the title from the owner, not through this server'
-        # The phone app's player reads a remote address as a playlist, so it is
-        # never offered the plain file. Its device plays the file as stored, so
-        # the only "reason" Jellyfin gives is that direct play was not offered:
-        # the owner repackages it and the phone fetches it there.
+        # On a failed original the Android player retries with Direct Play
+        # disabled. The owner can still repackage without re-encoding the file.
+        # The static original itself is covered in federation_peer_smoke.py.
         phone_login = {'Authorization': 'MediaBrowser Client="Jellyfin Android", Device="Sandbox Phone", DeviceId="handoff-qa-phone", Version="2.6.2"',
                        'User-Agent': 'Jellyfin Android/2.6.2 (Linux; Android 14)'}
         login = qa.request(base, '/Users/AuthenticateByName', phone_login, {'Username':'qa-viewer','Pw':''})
@@ -376,9 +375,9 @@ def smoke():
             'SubtitleProfiles': [{'Format':'vtt','Method':'External'}], 'CodecProfiles': [], 'ContainerProfiles': []}
         owner_logs, here_logs = set(ffmpeg_logs(source_config)), set(ffmpeg_logs(config))
         phone_source = qa.request(base, f'/Items/{item_id}/PlaybackInfo?userId={viewer_id}', phone,
-            {'UserId': viewer_id, 'MaxStreamingBitrate': 120000000, 'EnableDirectPlay': True, 'EnableDirectStream': True,
+            {'UserId': viewer_id, 'MaxStreamingBitrate': 120000000, 'EnableDirectPlay': False, 'EnableDirectStream': True,
              'EnableTranscoding': True, 'DeviceProfile': phone_profile})['MediaSources'][0]
-        qa.check(phone_source.get('SupportsDirectPlay') is not True, 'The phone app was offered a plain address its player cannot read')
+        qa.check(phone_source.get('SupportsDirectPlay') is not True, 'Android retry ignored the disabled Direct Play flag')
         phone_url = phone_source.get('TranscodingUrl') or ''
         reasons = urllib.parse.parse_qs(urllib.parse.urlsplit(phone_url).query).get('TranscodeReasons', [''])[0]
         qa.check(phone_url and set(reasons.split(',')) <= {'DirectPlayError', 'ContainerNotSupported', 'AudioCodecNotSupported'}, f'The phone play was given other reasons: {reasons}')

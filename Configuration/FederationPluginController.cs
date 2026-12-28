@@ -5104,6 +5104,10 @@ namespace Jellyfin.Plugin.Federation.Api
             var remoteUserId = RequestingRemoteUserId();
             var lease = new FriendPrivacyLease(caller);
             var pageItems = new System.Text.Json.Nodes.JsonArray();
+            // Avoid a pair of JSON values, a nested array and a GUID string for
+            // every index row, especially for a page we won't send on a match.
+            var indexItems = index ? new List<(Guid Id, string Hash)>(Math.Min(target, 8000)) : null;
+            int VisibleCount() => indexItems?.Count ?? pageItems.Count;
             // StartIndex counts visible items, not raw rows. Starting the raw
             // query at this offset repeats items whenever earlier rows were
             // filtered out (and can keep imports paging forever).
@@ -5143,7 +5147,7 @@ namespace Jellyfin.Plugin.Federation.Api
             var safetyPage = 0;
             var exhausted = false;
 
-            while (pageItems.Count < target)
+            while (VisibleCount() < target)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -5156,39 +5160,42 @@ namespace Jellyfin.Plugin.Federation.Api
                 // Internal pages are bounded independently of the caller's limit:
                 // fewer visible items than asked for just means another internal
                 // round, not an unbounded single query against our own API.
-                var requestCount = (int)Math.Min((long)target - pageItems.Count + remainingSkip, stableOrder != null ? InternalIdsPerFetch : InternalPeerItemPageSize);
+                var requestCount = (int)Math.Min((long)target - VisibleCount() + remainingSkip, stableOrder != null ? InternalIdsPerFetch : InternalPeerItemPageSize);
 
                 System.Text.Json.Nodes.JsonArray items;
                 List<(Guid Id, System.Text.Json.Nodes.JsonNode? Node, string? Hash)> rows;
                 if (stableOrder != null)
                 {
-                    var slice = stableOrder.Skip(rawCursor).Take(requestCount).ToList();
-                    if (slice.Count == 0)
+                    var length = Math.Min(requestCount, stableOrder.Count - rawCursor);
+                    if (length <= 0)
                     {
                         exhausted = true;
                         break;
                     }
 
-                    // A title whose remembered hash still matches its Etag needs no
-                    // full details at all.
-                    var remembered = new Dictionary<Guid, string>();
-                    if (useRememberedHashes)
+                    // The cache-hit path needs only one ordered list. Even a
+                    // remembered row runs through the normal sharing checks below.
+                    rows = new(length);
+                    List<Guid>? toFetch = null;
+                    for (var offset = 0; offset < length; offset++)
                     {
-                        foreach (var id in slice)
+                        var id = stableOrder[rawCursor + offset];
+                        if (useRememberedHashes && stable!.Etags.TryGetValue(id, out var etag)
+                            && IndexHashes.TryGetValue(id, out var known)
+                            && string.Equals(known.Etag, etag, StringComparison.Ordinal)
+                            && now - known.Computed < IndexHashLifetime)
                         {
-                            if (stable!.Etags.TryGetValue(id, out var etag)
-                                && IndexHashes.TryGetValue(id, out var known)
-                                && string.Equals(known.Etag, etag, StringComparison.Ordinal)
-                                && now - known.Computed < IndexHashLifetime)
-                            {
-                                remembered[id] = known.Hash;
-                            }
+                            rows.Add((id, null, known.Hash));
+                        }
+                        else
+                        {
+                            (toFetch ??= new()).Add(id);
+                            rows.Add((id, null, null));
                         }
                     }
 
-                    var toFetch = slice.Where(id => !remembered.ContainsKey(id)).ToList();
                     items = new System.Text.Json.Nodes.JsonArray();
-                    if (toFetch.Count > 0)
+                    if (toFetch != null)
                     {
                         // The library and type filters stay on: a query without an item
                         // type makes Jellyfin group results by PresentationUniqueKey,
@@ -5204,21 +5211,10 @@ namespace Jellyfin.Plugin.Federation.Api
                         }
 
                         items = sliceItems;
+                        if (!PeerCatalogWire.MatchDetails(rows, items, toFetch.Count, index))
+                            return StatusCode(StatusCodes.Status503ServiceUnavailable,
+                                new { error = "Invalid catalog detail response. Retry the sync." });
                     }
-
-                    var byId = new Dictionary<Guid, System.Text.Json.Nodes.JsonNode>();
-                    foreach (var node in items)
-                    {
-                        if (node != null && Guid.TryParse(node["Id"]?.GetValue<string>(), out var nodeId))
-                        {
-                            byId.TryAdd(nodeId, node);
-                        }
-                    }
-
-                    // One row per position, in the stable order; an item deleted
-                    // since the list was taken is an empty row that still counts
-                    // as consumed.
-                    rows = slice.Select(id => (id, byId.TryGetValue(id, out var node) ? node : null, remembered.TryGetValue(id, out var hash) ? hash : null)).ToList();
                 }
                 else
                 {
@@ -5259,10 +5255,15 @@ namespace Jellyfin.Plugin.Federation.Api
                 {
                     consumed++;
                     var itemGuid = rowId;
-                    if (rememberedHash == null
-                        && (item == null || !Guid.TryParse(item["Id"]?.GetValue<string>(), out itemGuid)))
+                    if (rememberedHash == null)
                     {
-                        continue;
+                        if (item == null && stableOrder != null) continue; // deleted since the order was captured
+                        if (stableOrder == null && !PeerCatalogWire.TryReadItemId(item, out itemGuid))
+                        {
+                            if (index) return StatusCode(StatusCodes.Status503ServiceUnavailable,
+                                new { error = "Invalid catalog item ID. Retry the sync." });
+                            continue;
+                        }
                     }
 
                     var fromLink = linked.TryGetValue(itemGuid, out var native);
@@ -5276,8 +5277,8 @@ namespace Jellyfin.Plugin.Federation.Api
 
                         if (rememberedHash != null)
                         {
-                            pageItems.Add(new System.Text.Json.Nodes.JsonArray(itemGuid.ToString("N"), rememberedHash));
-                            if (pageItems.Count >= target)
+                            indexItems!.Add((itemGuid, rememberedHash));
+                            if (VisibleCount() >= target)
                             {
                                 break;
                             }
@@ -5285,7 +5286,7 @@ namespace Jellyfin.Plugin.Federation.Api
                             continue;
                         }
 
-                        items.Remove(item);
+                        if (!index) items.Remove(item);
                         var outgoing = fromLink ? native : item;
                         if (!fromLink && outgoing is System.Text.Json.Nodes.JsonObject detail)
                             _peerAccess.FilterSources(caller, remoteUserId, itemGuid, detail);
@@ -5305,8 +5306,8 @@ namespace Jellyfin.Plugin.Federation.Api
                                     IndexHashes[itemGuid] = (etag, hash, now);
                                 }
 
-                                pageItems.Add(new System.Text.Json.Nodes.JsonArray(itemGuid.ToString("N"), hash));
-                                if (pageItems.Count >= target)
+                                indexItems!.Add((itemGuid, hash));
+                                if (VisibleCount() >= target)
                                 {
                                     break;
                                 }
@@ -5315,8 +5316,10 @@ namespace Jellyfin.Plugin.Federation.Api
                             }
                         }
 
+                        if (index) return StatusCode(StatusCodes.Status503ServiceUnavailable,
+                            new { error = "Incomplete catalog item. Retry the sync." });
                         pageItems.Add(outgoing);
-                        if (pageItems.Count >= target)
+                        if (VisibleCount() >= target)
                         {
                             break;
                         }
@@ -5330,7 +5333,7 @@ namespace Jellyfin.Plugin.Federation.Api
                     break;
                 }
 
-                if (pageItems.Count >= target)
+                if (VisibleCount() >= target)
                 {
                     exhausted = stableOrder == null && consumed == rawCount && rawCount < requestCount;
                     break;
@@ -5360,17 +5363,20 @@ namespace Jellyfin.Plugin.Federation.Api
             // that caller stop after exactly one WAN round trip on the last
             // page. TotalRecordCount stays a page-length echo for old callers;
             // only new callers that read HasMore change behavior.
-            var (body, contentEncoding) = PeerCatalogWire.Encode(
-                new System.Text.Json.Nodes.JsonObject
+            var accepted = Request.Headers.AcceptEncoding.ToString();
+            var (body, contentEncoding) = indexItems != null
+                ? PeerCatalogWire.EncodeIndexReply(indexItems, !exhausted, rawCursor,
+                    Request.Headers[PeerCatalogWire.IndexTagHeader].ToString(), accepted)
+                : PeerCatalogWire.Encode(new System.Text.Json.Nodes.JsonObject
                 {
                     ["Items"] = pageItems,
                     ["TotalRecordCount"] = pageItems.Count,
                     ["HasMore"] = !exhausted,
                     ["NextCursor"] = rawCursor
-                }.ToJsonString(),
-                Request.Headers.AcceptEncoding.ToString());
+                }.ToJsonString(), accepted);
             if (!lease.Current()) return StatusCode(403);
-            Response.Headers.Vary = "Accept-Encoding";
+            Response.Headers.CacheControl = "private, no-store";
+            Response.Headers.Vary = index ? "Accept-Encoding, " + PeerCatalogWire.IndexTagHeader : "Accept-Encoding";
             if (contentEncoding != null)
             {
                 // Jellyfin's own response compression is off for HTTPS, which is

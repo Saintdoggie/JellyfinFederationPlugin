@@ -13,6 +13,29 @@ namespace Jellyfin.Plugin.Federation.Services
     /// </summary>
     internal static class NativeClientPlaybackPath
     {
+        private static readonly object AndroidOriginals = new();
+
+        // Record only a Direct-mode original selected by the provider in this
+        // PlaybackInfo request. Leave the server-side HTTP source intact.
+        internal static bool TryAndroidOriginal(HttpContext context, string? client, string id, string path)
+        {
+            if (!NativeClientCapabilities.UsesAndroidStaticVideo(context.Request, client)
+                || !Guid.TryParse(id, out _) || !context.Request.Host.HasValue
+                || !Uri.TryCreate(path, UriKind.Absolute, out var uri)
+                || !string.Equals(uri.Scheme, context.Request.Scheme, StringComparison.OrdinalIgnoreCase)
+                || !uri.AbsolutePath.Contains("/Plugins/Federation/DirectStream/", StringComparison.OrdinalIgnoreCase)
+                || QueryHelpers.ParseQuery(uri.Query).ContainsKey("capMbps"))
+                return false;
+
+            if (context.Items[AndroidOriginals] is not Dictionary<string, string> originals)
+            {
+                originals = new(StringComparer.OrdinalIgnoreCase);
+                context.Items[AndroidOriginals] = originals;
+            }
+            originals[id] = path;
+            return true;
+        }
+
         private const string StaticFallbackKey = "Federation.NativeStaticFallback";
 
         internal static void MarkStaticFallback(HttpContext context, string sourceId)
@@ -48,10 +71,25 @@ namespace Jellyfin.Plugin.Federation.Services
                     + request.PathBase.ToUriComponent().TrimEnd('/');
                 if (source.IsRemote)
                 {
+                    // Jellyfin has already applied its codec, bitrate, subtitle
+                    // and playback policy checks. Only rewrite surviving originals.
+                    // Android builds /Videos/.../stream from the item and source
+                    // IDs for File, so the static redirect filter can authorize
+                    // the viewer again and direct the player to the owner.
+                    if (itemId.HasValue && source.Id != null
+                        && request.HttpContext.Items[AndroidOriginals] is Dictionary<string, string> originals
+                        && originals.TryGetValue(source.Id, out var original) && source.Path == original)
+                    {
+                        source.Protocol = MediaProtocol.File;
+                        source.IsRemote = false;
+                        source.Path = playerBase + $"/Videos/{itemId.Value:N}/stream?Static=true&MediaSourceId={Uri.EscapeDataString(source.Id)}";
+                        continue;
+                    }
+
                     // The server resolves this exact source ID again and fetches
                     // the peer's original itself. The player authenticates as
                     // usual; no private peer address or new credential is sent.
-                    if (itemId.HasValue
+                    if (itemId.HasValue && source.Id != null
                         && request.HttpContext.Items.TryGetValue(StaticFallbackKey, out var marker)
                         && marker is HashSet<string> ids && ids.Contains(source.Id))
                     {

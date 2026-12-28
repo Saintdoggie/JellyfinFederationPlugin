@@ -435,3 +435,121 @@ test('copy settings shortcut focuses the existing control without enabling it', 
     assert.equal(q('#fedTabAdvanced').getAttribute('aria-selected'), 'true');
     assert.ok(!calls.some(c => c.route === 'Configuration' && c.options.method === 'POST'));
 });
+
+test('Basic and Advanced reuse every saved control and preserve a search and previously open categories', async t => {
+    const { q, w, calls } = await page(t, () => snapshot, {
+        Configuration: () => ({ RemoteServers: [], LibraryMappings: [], SmartSourceSelection: true,
+            FastStartProbing: false, ServerUrl: 'https://saved.invalid', RefreshIntervalHours: 12 })
+    });
+    q('#fedTabAdvanced').click();
+    const panel = q('#fedPanelAdvanced');
+    const controls = () => [...panel.querySelectorAll('.fed-settings-group input, .fed-settings-group textarea, .fed-settings-group select')];
+    const saved = controls().map(node => [node, node.value, node.checked, node.disabled]);
+    assert.equal(panel.dataset.settingsView, 'basic');
+    assert.equal(q('#fedSettingsBasic').getAttribute('aria-pressed'), 'true');
+    assert.equal(q('#fedChkSmartSourceSelection').checked, true);
+    assert.equal(q('#fedChkFastStart').checked, false);
+    assert.equal(panel.querySelectorAll('[data-basic] input').length, 4);
+    assert.equal(w.getComputedStyle(q('#fedSettingsFilterBar')).display, 'none');
+    q('#fedSettingsAdvanced').click();
+    assert.equal(panel.dataset.settingsView, 'advanced');
+    assert.equal(q('#fedSettingsAdvanced').getAttribute('aria-pressed'), 'true');
+    assert.equal(panel.querySelectorAll('.fed-settings-group').length, 7);
+    const network = q('[data-fed-group="network"]'), sync = q('[data-fed-group="sync"]');
+    network.open = true;
+    const search = q('#fedSettingsFilter');
+    search.value = 'sync';
+    search.dispatchEvent(new w.Event('input', { bubbles:true }));
+    assert.ok(sync.open);
+    q('#fedSettingsBasic').click();
+    assert.equal(panel.querySelectorAll('.fed-filter-hide').length, 0);
+    assert.ok(q('#fedAdvancedSettings').open);
+    q('#fedTabFriends').click();
+    q('#fedTabAdvanced').click();
+    q('#fedSettingsAdvanced').click();
+    assert.equal(search.value, 'sync');
+    assert.ok(sync.open);
+    search.dispatchEvent(new w.KeyboardEvent('keydown', { bubbles:true, key:'Escape' }));
+    assert.equal(search.value, '');
+    assert.equal(network.open, true);
+    assert.equal(sync.open, false);
+    const actual = controls();
+    assert.equal(actual.length, saved.length);
+    saved.forEach(([node, value, checked, disabled], index) => {
+        assert.equal(actual[index], node);
+        assert.equal(node.value, value);
+        assert.equal(node.checked, checked);
+        assert.equal(node.disabled, disabled);
+    });
+    await new Promise(resolve => w.setTimeout(resolve, 10));
+    assert.equal(calls.filter(c => c.options.method === 'POST' && c.route === 'Configuration').length, 0);
+});
+
+test('an empty Friends view has one Add a friend button and other tabs retain the connection guide', async t => {
+    const { q } = await page(t, () => snapshot, {
+        Status: () => ({ totalServers: 0, activeServers: 0, federatedItems: 0 }),
+        Configuration: () => ({ RemoteServers: [], LibraryMappings: [] })
+    });
+    assert.equal(q('#fedNextStep').hidden, true);
+    assert.equal(q('#fedPanelFriends').dataset.empty, 'true');
+    assert.equal(q('#fedNewFriendOpen').hidden, false);
+    assert.equal(q('#fedFriendList').textContent, '');
+    q('#fedTabLibraries').click();
+    assert.equal(q('#fedNextStep').hidden, false);
+    q('#fedFriendUrl').scrollIntoView = () => {};
+    q('#fedNextButton').click();
+    await settle();
+    assert.equal(q('#fedNewFriend').style.display, 'block');
+    assert.equal(q('#fedNextStep').hidden, true);
+});
+
+test('dashboard refreshes transfers only in Downloads and keeps off-tab warning badges without fetching full logs', async t => {
+    const warnings = [];
+    let active = false;
+    const { q, w, calls, intervals } = await page(t, () => snapshot, {
+        'Logs?minLevel=Warning&limit=10': () => ({ entries:warnings }),
+        'Logs?minLevel=Debug&limit=400': () => ({ entries:warnings }),
+        Downloads: () => active ? [{ itemName:'Transfer', bytesPerSecond:2048, isComplete:false }] : []
+    });
+    let now = w.Date.now();
+    w.Date.now = () => now;
+    const count = route => calls.filter(c => c.route === route).length;
+    const alerts = 'Logs?minLevel=Warning&limit=10', full = 'Logs?minLevel=Debug&limit=400';
+    const logTimer = intervals.find(i => i.ms === 10000 && i.fn.toString().includes('loadLogs'));
+    assert.equal(count(alerts), 1);
+    assert.equal(count(full), 0);
+    assert.equal(count('Downloads'), 0);
+    logTimer.fn();
+    await settle();
+    assert.equal(count(alerts), 1);
+    warnings.push({ id: 1, level:'Warning', message: 'Example', timestampUtc:new Date(now).toISOString() });
+    now += 31000;
+    logTimer.fn();
+    await settle();
+    assert.equal(count(alerts), 2);
+    assert.equal(q('#fedLogBadge').textContent, '1');
+    q('#fedTabLog').click();
+    await settle();
+    assert.equal(count(full), 1);
+    assert.equal(q('#fedLogBadge').textContent, '');
+    assert.match(q('#fedLogList').textContent, /Example/);
+    q('#fedTabBrowse').click();
+    await settle();
+    const downloadTimer = intervals.find(i => i.ms === 1000 && i.fn.toString().includes('loadDownloads'));
+    assert.equal(count('Downloads'), 1);
+    downloadTimer.fn();
+    await settle();
+    assert.equal(count('Downloads'), 1);
+    active = true;
+    now += 11000;
+    downloadTimer.fn();
+    await settle();
+    assert.match(q('#fedDownloadLiveStrip').textContent, /Transfer/);
+    downloadTimer.fn();
+    await settle();
+    assert.equal(count('Downloads'), 3);
+    q('#fedTabFriends').click();
+    downloadTimer.fn();
+    await settle();
+    assert.equal(count('Downloads'), 3);
+});

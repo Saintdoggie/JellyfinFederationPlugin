@@ -1,4 +1,5 @@
 Package {
     name: "checkpoint"
     version: "0.1.0"
+    ffi: Ffi { symbols: ["fed_pack_v1"] }
 }

@@ -844,12 +844,17 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <see cref="PeerCatalogIndexPage.Supported"/> is false for a friend
         /// running a version without the index, which answers with full items.
         /// </summary>
-        public async Task<PeerCatalogIndexPage?> GetCatalogIndexPageAsync(
+        public Task<PeerCatalogIndexPage?> GetCatalogIndexPageAsync(
             string? mediaType,
             string? parentId,
             int? cursor,
             int limit,
             CancellationToken cancellationToken = default)
+            => GetCatalogIndexPageAsync(mediaType, parentId, cursor, limit, cancellationToken, null);
+
+        internal async Task<PeerCatalogIndexPage?> GetCatalogIndexPageAsync(
+            string? mediaType, string? parentId, int? cursor, int limit, CancellationToken cancellationToken,
+            IReadOnlyList<(Guid Id, string Hash)>? known)
         {
             try
             {
@@ -869,7 +874,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     queryParams.Add($"parentId={Uri.EscapeDataString(parentId)}");
                 }
 
-                using var response = await SendGetAsync("/Plugins/Federation/Peer/Items?" + string.Join("&", queryParams), null, null, cancellationToken, acceptGzip: true).ConfigureAwait(false);
+                var tag = known is { Count: > 0 } ? PeerCatalogWire.IndexTag(known) : null;
+                using var response = await SendGetAsync("/Plugins/Federation/Peer/Items?" + string.Join("&", queryParams), null, null, cancellationToken, acceptGzip: true, indexTag: tag).ConfigureAwait(false);
                 if (await RecordCatalogFailureAsync(response, cancellationToken).ConfigureAwait(false))
                 {
                     return null;
@@ -879,6 +885,18 @@ namespace Jellyfin.Plugin.Federation.Services
                 CountCatalogBytes(response, content);
                 using var doc = JsonDocument.Parse(content);
                 var root = doc.RootElement;
+                if (root.TryGetProperty("UnchangedIndex", out var unchanged))
+                {
+                    // Fail closed on mixed or incomplete replies. A mismatch must
+                    // never be interpreted as an empty page or a successful prune.
+                    if (known == null || tag == null || unchanged.GetString() != tag
+                        || root.TryGetProperty("Items", out _)
+                        || root.GetProperty("TotalRecordCount").GetInt32() != known.Count
+                        || !root.GetProperty("NextCursor").TryGetInt32(out var next)
+                        || (long)next - (cursor ?? 0) < known.Count)
+                        return null;
+                    return new PeerCatalogIndexPage(true, known, root.GetProperty("HasMore").GetBoolean(), next);
+                }
                 if (!root.TryGetProperty("Items", out var itemsElement) || itemsElement.ValueKind != JsonValueKind.Array
                     || !root.TryGetProperty("HasMore", out var hasMoreProp) || hasMoreProp.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
                     || !root.TryGetProperty("NextCursor", out var cursorProp) || !cursorProp.TryGetInt32(out var nextCursor))
@@ -2737,9 +2755,9 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <see cref="IRemoteServerClientFactory"/>) outlives any single request
         /// and is reused across different local users.
         /// </summary>
-        private Task<HttpResponseMessage> SendGetAsync(string url, string? localActingUserId, string? localActingUserName, CancellationToken cancellationToken, bool acceptGzip = false)
+        private Task<HttpResponseMessage> SendGetAsync(string url, string? localActingUserId, string? localActingUserName, CancellationToken cancellationToken, bool acceptGzip = false, string? indexTag = null)
         {
-            if (string.IsNullOrEmpty(localActingUserId) && !acceptGzip)
+            if (string.IsNullOrEmpty(localActingUserId) && !acceptGzip && indexTag == null)
             {
                 return _httpClient.GetAsync(url, cancellationToken);
             }
@@ -2749,6 +2767,8 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 request.Headers.TryAddWithoutValidation("X-Federation-Native-Only", "1");
             }
+
+            if (indexTag != null) request.Headers.Add(PeerCatalogWire.IndexTagHeader, indexTag);
 
             if (acceptGzip)
             {

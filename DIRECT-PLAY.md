@@ -120,7 +120,7 @@ the release checklist; `AGENTS.md` describes the code. No personal data here: us
 | Player | Device plays the file as stored | Device needs another wrapper only | Needs picture or sound re-encoded |
 | --- | --- | --- | --- |
 | Android TV app, Findroid, Swiftfin, Roku, Kodi, desktop app | owner server, as stored (0.0.218, 0.0.221) | **step 1–2** | owner converts if it may, else receiver |
-| Android phone app | **step 1–2** (its player reads an Http source as a playlist, so it never takes the plain file) | **step 1–2** | same |
+| Android phone app | authenticated static request, then owner redirect for eligible originals (1.3.0) | **step 1–2** | same |
 | Browser | owner server when both are https or both http (302 from the receiver's static route); otherwise relayed by the receiver | **step 1–2** | same |
 
 Before step 1 the two "step 1–2" cells are served by the receiver's own ffmpeg (it
@@ -151,7 +151,10 @@ design; this plan is about Direct mode Jellyfin friends.
   owner and points the player at the owner (or at the direct link relay for a home
   viewer). Copy play reuses all of it.
 - The Android phone app (jellyfin-android) hands a direct-play Http source to an
-  HLS-only reader. It cannot take the plain file; it can take a playlist.
+  playlist reader. For eligible originals, the [Android queue manager](https://github.com/jellyfin/jellyfin-android/blob/master/app/src/main/java/org/jellyfin/mobile/player/queue/QueueManager.kt)
+  builds an authenticated static request from the item and source IDs for a File
+  source. Only the negotiated response is changed. The underlying source remains HTTP,
+  and the redirect filter rechecks access before sending the player to the owner.
 - Android TV 0.19: direct play uses `source.path` when `isRemote`; direct stream
   and transcode both use `transcodingUrl`.
 
@@ -202,7 +205,7 @@ the receiver's check only avoids sending requests that would then not play.
   `FFmpeg.Remux` with `-codec:v:0 copy -codec:a:0 copy`; the receiver runs no
   ffmpeg; a must-convert request is not sent as a copy play.
   The Android phone identity (`Client="Jellyfin Android"`) has its own stage: it
-  is offered no plain address, Jellyfin's reasons are
+  retries with direct play disabled. Jellyfin's reasons are
   `AudioCodecNotSupported,DirectPlayError` (the first one is the false reason
   described below), and the play comes from the owner as an `FFmpeg.Remux`.
 - [x] **3b. Linked servers never convert each other's titles.** (0.0.223)
@@ -286,8 +289,8 @@ not delete anything afterwards without asking. Record results here.
   mount with `rclone cat --offset N --count M` of the same range.
   *Idea:* a plugin health check that reads a small range twice by two routes, or
   spots ffmpeg logs full of "Invalid NAL unit size", and warns the admin.
-- The Android phone app still plays through the viewer's server until step 3's
-  phone stage and step 8 confirm copy play for it.
+- Simulated Android phone requests verified the owner redirect and exact seek
+  bytes. Confirm the player follows that redirect on physical hardware in step 8.
 - Burning in a friend's separate subtitle file fails (see `TODO.md`).
 
 ## How to tell where the bytes came from

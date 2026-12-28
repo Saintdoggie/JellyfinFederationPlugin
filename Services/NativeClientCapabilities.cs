@@ -45,6 +45,17 @@ namespace Jellyfin.Plugin.Federation.Services
             return true;
         }
 
+        // The integrated Android player constructs an authenticated static
+        // request for File sources. Its HTTP branch instead forces HLS.
+        internal static bool UsesAndroidStaticVideo(HttpRequest request, string? client)
+        {
+            var app = client?.Trim();
+            return (string.Equals(app, "Jellyfin Android", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(app, "Jellyfin for Android", StringComparison.OrdinalIgnoreCase))
+                && request.Headers.Origin.Count == 0
+                && !request.Headers.UserAgent.ToString().StartsWith("Mozilla/", StringComparison.OrdinalIgnoreCase);
+        }
+
         // Moonfin uses this compatibility agent for native API traffic, including
         // TV playback. Match both its declared native client and its exact agent
         // form; browser requests with an Origin still take the browser path.
@@ -80,7 +91,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <summary>
         /// The Jellyfin phone/tablet app for Android. Its player hands a direct-play
         /// Http source to an HLS-only reader, which rejects an ordinary file, so it
-        /// keeps the server-relayed route. The Android TV app is a different player:
+        /// uses static video requests for eligible originals. Android TV is a different player:
         /// it opens the source's own address as an ordinary file, which is what lets
         /// a TV fetch a friend's original straight from the friend's server.
         /// </summary>

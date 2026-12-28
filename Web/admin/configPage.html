@@ -524,6 +524,19 @@
                    toggles .fed-filter-hide, so inline display styles set by other
                    code (manual hardware fields, status lines) are never clobbered. */
                 #federationConfigPage .fed-settings-filter { margin: 0 0 1em; }
+                #fedPanelAdvanced .fed-seg-btn[aria-pressed="true"] { color:var(--fed-text); background:var(--fed-surface-raised); opacity:1; box-shadow:inset 0 -2px 0 var(--fed-accent); }
+                #fedPanelAdvanced[data-settings-view="basic"] > .fed-settings-group:not(#fedAdvancedSettings),
+                #fedPanelAdvanced[data-settings-view="basic"] #fedSettingsFilterBar,
+                #fedPanelAdvanced[data-settings-view="basic"] #fedAdvancedSettings > summary,
+                #fedPanelAdvanced[data-settings-view="basic"] #fedAdvancedSettings > .fed-details-body > :not([data-basic]),
+                #fedPanelAdvanced[data-settings-view="advanced"] #fedBasicHint { display:none; }
+                #fedPanelAdvanced[data-settings-view="basic"] #fedAdvancedSettings > .fed-details-body { padding:0; }
+                #fedPanelAdvanced[data-settings-view="basic"] #fedAdvancedSettings .fed-check-label { padding-top:1em; border-top:1px solid var(--fed-border-soft); font-weight:600; margin:1em 0 .22em; }
+                #fedPanelAdvanced[data-settings-view="basic"] #fedAdvancedSettings .fed-check-label[data-basic]:not([data-basic] ~ *) { margin-top:0; padding-top:0; border:none; }
+                #fedPanelAdvanced[data-settings-view="basic"] #fedAdvancedSettings .fieldDescription { margin:0 0 .4em 1.75em; }
+                #fedPanelAdvanced #fedBasicHint { margin:-.3em 0 1em; }
+                #fedPanelAdvanced .fed-settings-group > summary .fed-summary-hint { font-weight:400; font-size:.86em; }
+                #fedPanelFriends[data-empty="true"] > .fed-list-head { display:none; }
                 #federationConfigPage .fed-settings-filter-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5em; }
                 #federationConfigPage .fed-settings-filter-row > input { flex: 1 1 14em; min-width: 0; }
                 #federationConfigPage .fed-filter-hide { display: none !important; }
@@ -784,7 +797,7 @@
                 <div class="fed-panel-head">
                     <div class="fed-panel-head-text">
                         <h3 class="sectionTitle">Friends</h3>
-                        <p class="fieldDescription">Use Manage to choose what you share. Choose what to receive in Libraries.</p>
+                        <p class="fieldDescription" id="fedFriendsIntro">Choose what to share with each friend. Pick what to receive in Libraries.</p>
                     </div>
                     <button is="emby-button" type="button" class="raised emby-button" data-fed-action="new-friend-open" id="fedNewFriendOpen">Add a friend</button>
                 </div>
@@ -865,7 +878,7 @@
                 <details class="fed-details" id="fedPoolsSection">
                     <summary>Pools <span class="fed-summary-hint">groups where every member shares with every other</span></summary>
                     <div class="fed-details-body">
-                        <p class="fieldDescription">Every server you invite must accept before it joins. To add a friend you already have, open Manage → Connection on that friend. Creating a pool needs this server set to Public under Settings → Connection.</p>
+                        <p class="fieldDescription">Every server you invite must accept before it joins. To add a friend you already have, open Manage → Connection on that friend. Creating a pool needs this server set to Public under Settings → Advanced → Connection.</p>
                         <div class="fed-inline">
                             <div class="inputContainer fed-grow">
                                 <label class="inputLabel" for="fedNewPoolName">New pool name</label>
@@ -882,7 +895,7 @@
                 <details class="fed-details" id="fedDiscoverySection">
                     <summary>Friends of friends <span class="fed-summary-hint">servers your friends are connected to</span></summary>
                     <div class="fed-details-body">
-                        <p class="fieldDescription">Only friends who turned on "Let friends see my other friends" (Settings → Friend features) are asked. Nobody is contacted or added until you choose Add friend.</p>
+                        <p class="fieldDescription">Only friends who turned on "Let friends see my other friends" (Settings → Advanced → Friend features) are asked. Nobody is contacted or added until you choose Add friend.</p>
                         <div class="fed-inline">
                             <div class="inputContainer fed-grow">
                                 <label class="inputLabel" for="fedDiscoverySearch">Search by name or address</label>
@@ -1173,33 +1186,38 @@
                     <div id="fedQualityExclusionsPanel" style="display:none;margin-top:0.4em;"></div>
                 </div>
 
-                <div id="fedPanelAdvanced" aria-labelledby="fedTabAdvanced" class="fed-tabpanel" data-tab-panel="advanced" role="tabpanel">
+                <div id="fedPanelAdvanced" data-settings-view="basic" aria-labelledby="fedTabAdvanced" class="fed-tabpanel" data-tab-panel="advanced" role="tabpanel">
                     <div class="fed-panel-head">
                         <div class="fed-panel-head-text">
                             <h3 class="sectionTitle">Settings</h3>
-                            <p class="fieldDescription">Changes save as you make them.</p>
+                            <p class="fieldDescription">Changes save automatically.</p>
+                        </div>
+                        <div class="fed-seg" role="group" aria-label="Settings view">
+                            <button type="button" class="fed-seg-btn" id="fedSettingsBasic" aria-pressed="true" data-fed-action="settings-basic">Basic</button>
+                            <button type="button" class="fed-seg-btn" id="fedSettingsAdvanced" aria-pressed="false" data-fed-action="settings-advanced">Advanced</button>
                         </div>
                     </div>
+                    <p class="fed-hint" id="fedBasicHint">For sync, connections, video conversion and sharing, open Advanced.</p>
                     <div class="fed-settings-filter" id="fedSettingsFilterBar">
                         <label class="inputLabel" for="fedSettingsFilter">Find a setting</label>
                         <div class="fed-settings-filter-row">
-                            <input type="search" id="fedSettingsFilter" class="emby-input" placeholder="Type a word, e.g. convert, favorites, address" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="fedSettingsFilterStatus" />
+                            <input type="search" id="fedSettingsFilter" class="emby-input" placeholder="Search all settings, e.g. buffering, subtitles or sync" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="fedSettingsFilterStatus" />
                             <button is="emby-button" type="button" class="emby-button button-flat" id="fedSettingsGroupsToggle" data-fed-action="settings-groups-toggle" aria-expanded="false">Open all</button>
                         </div>
                         <div id="fedSettingsFilterStatus" class="fed-hint" role="status" aria-live="polite"></div>
                     </div>
 
                     <details class="fed-details fed-settings-group" id="fedAdvancedSettings" open data-fed-group="playback" data-fed-save="config">
-                        <summary>Playback</summary>
+                        <summary>Playback <span class="fed-summary-hint">Quality, buffering and display</span></summary>
                         <div class="fed-details-body">
                             <label class="fed-check-label"><input type="checkbox" id="fedChkLoadingOverlay" class="emby-checkbox fed-check" /> Show a loading bar while a friend's title starts</label>
                             <p class="fieldDescription">If the screen is still black 1.5 seconds after pressing play, a bar at the bottom shows the expected wait, why, and a fun fact. It disappears as soon as video plays.</p>
                             <label class="fed-check-label"><input type="checkbox" id="fedChkLoadingFunFacts" class="emby-checkbox fed-check" /> Get fun facts for the loading bar from a public website</label>
                             <p class="fieldDescription">This server asks a free fun-fact service for one sentence at a time. It sends nothing about you or your media. Off uses a short built-in list.</p>
-                            <label class="fed-check-label"><input type="checkbox" id="fedChkPlaybackServerLabel" class="emby-checkbox fed-check" /> Show which server a title is playing from</label>
-                            <p class="fieldDescription">A small label in the player's corner names the server (never its address). Viewers can turn it off in their own browser.</p>
-                            <label class="fed-check-label"><input type="checkbox" id="fedChkFastStart" class="emby-checkbox fed-check" /> Start friends' titles faster</label>
-                            <p class="fieldDescription">Reads less of a friend's file before the first frame. Picture and sound are identical. Leave on unless a particular title fails to play.</p>
+                            <label class="fed-check-label" data-basic><input type="checkbox" id="fedChkPlaybackServerLabel" class="emby-checkbox fed-check" /> Show which server a title is playing from</label>
+                            <p class="fieldDescription" data-basic>Viewers see the server name, never its address. They can hide it in their browser.</p>
+                            <label class="fed-check-label" data-basic><input type="checkbox" id="fedChkFastStart" class="emby-checkbox fed-check" /> Start friends' titles faster</label>
+                            <p class="fieldDescription" data-basic>Reads less data before the first frame. Turn this off if a title won’t start.</p>
                             <div class="fed-subcard" data-fed-save="playback-cache">
                                 <h4 class="fed-subhead">Playback cache</h4>
                                 <label class="inputLabel" for="fedPlaybackCacheBudget">Temporary memory for all viewers</label>
@@ -1216,8 +1234,8 @@
                                 <p class="fieldDescription" id="fedPlaybackCacheNextHelp">Both servers must turn this on. Near the end of an episode, the same friend can check access for the next episode in that season. This shares the viewer ID and episode IDs, not watch history. No video is downloaded in advance.</p>
                                 <div id="fedPlaybackCacheStatus" role="status" class="fieldDescription"></div>
                             </div>
-                            <label class="fed-check-label"><input type="checkbox" id="fedChkSmartSourceSelection" class="emby-checkbox fed-check" /> Pick the best copy when a title is on several servers</label>
-                            <p class="fieldDescription">Uses device support, estimated start time and connection speed to choose a copy. You can still select another version.</p>
+                            <label class="fed-check-label" data-basic><input type="checkbox" id="fedChkSmartSourceSelection" class="emby-checkbox fed-check" /> Pick the best copy when a title is on several servers</label>
+                            <p class="fieldDescription" data-basic>Uses device support, estimated start time and connection speed to choose a copy. You can still select another version.</p>
                             <details class="fed-more">
                                 <summary>What changes</summary>
                                 <p class="fieldDescription">Off (default): copies are tried in friend priority order, and another copy is used only when the first would take more than 30 seconds to start. On: a 4K copy is preferred when the link can carry it or its owner can convert it, and a smaller copy that plays as-is wins when the link is slow. It needs a clear improvement before it switches, so it does not flip between servers. Playback Info shows why a copy was chosen.</p>
@@ -1228,15 +1246,15 @@
                                 <summary>What it costs</summary>
                                 <p class="fieldDescription">Each quality level is a separate conversion on whichever server converts the title, started only when the player asks for it; a change of level can briefly run two. Titles that play as the original file are not affected. Off by default.</p>
                             </details>
-                            <label class="fed-check-label"><input type="checkbox" id="fedChkCloudBadge" class="emby-checkbox fed-check" /> Mark friends' titles with a cloud badge</label>
-                            <p class="fieldDescription">A small badge on the artwork of titles that come from a friend. Changes nothing else.</p>
+                            <label class="fed-check-label" data-basic><input type="checkbox" id="fedChkCloudBadge" class="emby-checkbox fed-check" /> Mark friends' titles with a cloud badge</label>
+                            <p class="fieldDescription" data-basic>A cloud on a poster means the title comes from a friend.</p>
                             <label class="fed-check-label"><input type="checkbox" id="fedChkAdaptivePlayback" class="emby-checkbox fed-check" /> Switch between friends' copies during playback <span class="fed-pill fed-pill-off">Beta</span></label>
                             <p class="fieldDescription">Web player only. Uses more bandwidth and sometimes a second conversion. Reload the web page after changing it.</p>
                         </div>
                     </details>
 
                     <details class="fed-details fed-settings-group" data-fed-group="conversion">
-                        <summary>Video conversion</summary>
+                        <summary>Video conversion <span class="fed-summary-hint">Transcoding, subtitles and hardware</span></summary>
                         <div class="fed-details-body">
                             <div class="fed-subcard" id="fedSupportCard">
                                 <h4 class="fed-subhead">What plays without converting</h4>
@@ -1355,7 +1373,7 @@
                     </details>
 
                     <details class="fed-details fed-settings-group" data-fed-group="friends" data-fed-save="config">
-                        <summary>Friend features</summary>
+                        <summary>Friend features <span class="fed-summary-hint">Favorites, watch parties and privacy</span></summary>
                         <div class="fed-details-body">
                             <div class="fed-subcard" id="fedFavoritesCard" data-fed-save="favorites">
                                 <h4 class="fed-subhead">Favorites and popular</h4>
@@ -1392,7 +1410,7 @@
                     </details>
 
                     <details class="fed-details fed-settings-group" data-fed-group="network" data-fed-save="config">
-                        <summary>Connection</summary>
+                        <summary>Connection <span class="fed-summary-hint">Server address, direct links and pairing</span></summary>
                         <div class="fed-details-body">
                             <div class="fed-subcard" id="fedConnectivityCard" data-fed-save="connectivity">
                                 <h4 class="fed-subhead">How friends reach this server</h4>
@@ -1491,7 +1509,7 @@
                     </details>
 
                     <details class="fed-details fed-settings-group" data-fed-group="sync" data-fed-save="config">
-                        <summary>Libraries and sync</summary>
+                        <summary>Libraries and sync <span class="fed-summary-hint">Duplicates, refresh schedule and cache</span></summary>
                         <div class="fed-details-body">
                             <label class="fed-check-label"><input type="checkbox" id="fedChkAutoProvision" class="emby-checkbox fed-check" /> Create the Jellyfin libraries friends' titles need</label>
                             <label class="fed-check-label"><input type="checkbox" id="fedChkDedup" class="emby-checkbox fed-check" /> Show a title once when several friends have it</label>
@@ -1517,7 +1535,7 @@
                     </details>
 
                     <details class="fed-details fed-settings-group" data-fed-group="addons">
-                        <summary>Add-ons</summary>
+                        <summary>Add-ons <span class="fed-summary-hint">Plex and integrations</span></summary>
                         <div class="fed-details-body" id="fedPanelIntegrations">
                             <p class="fieldDescription">Compatible add-ons from the reviewed catalog, such as Plex. This page only lists them: it never downloads or runs code. An add-on needs its matching version and a restart.</p>
                             <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="load-integrations">Check again</button>
@@ -1527,7 +1545,7 @@
                     </details>
 
                     <details class="fed-details fed-settings-group" data-fed-group="maintenance">
-                        <summary>Diagnostics</summary>
+                        <summary>Diagnostics <span class="fed-summary-hint">Server information and troubleshooting</span></summary>
                         <div class="fed-details-body">
                             <div id="fedDiagnostics" class="fed-diagnostic"></div>
                         </div>
@@ -2074,7 +2092,7 @@
                             privacyNode(fields, 'legend', 'Privacy for this friend');
                             var users = privacyScope(fields, data, 'user', 'Local users they can list');
                             var friends = privacyScope(fields, data, 'friend', 'Other friends they can see');
-                            privacyNode(fields, 'p', 'Introductions require Settings → Friends. On an owner link this list also limits which friendships are lent, including their connection keys.', 'fed-hint');
+                            privacyNode(fields, 'p', 'Introductions require Settings → Advanced → Friend features. On an owner link this list also limits which friendships are lent, including their connection keys.', 'fed-hint');
                             var reports = privacySelect(fields, 'When someone plays their titles', 'viewerReports', [['Off', 'No reports'], ['Anonymous', 'Anonymous'], ['Named', 'Name visible users only']], get('viewerReports'));
                             privacyNode(fields, 'p', 'Only listed users contribute to favorites and popular counts. Unlisted viewers are anonymous. With Share everything, an expired library timer also hides names in activity and request headers. Older servers may skip anonymous reports. Playback still sends a user ID for access checks. Server-wide switches always win.', 'fed-hint');
                             var favorites = privacyCheck(fields, 'Share favorite titles and counts', get('shareFavorites'));
@@ -2260,7 +2278,7 @@
                             + '<option value="Off"' + (server.DirectLinkMode === 'Off' ? ' selected' : '') + '>Off for this friend</option></select>';
                         html += '<button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="direct-link-retry" data-id="' + escapeHtml(server.Id) + '">Try again now</button>';
                         html += '</div>';
-                        html += '<p class="fed-hint">An encrypted connection straight between your two servers, so a friend behind a slow tunnel or VPS plays at full speed for viewers on your home network. Needs direct links switched on under Settings → Connection.</p>';
+                        html += '<p class="fed-hint">An encrypted connection straight between your two servers, so a friend behind a slow tunnel or VPS plays at full speed for viewers on your home network. Needs direct links switched on under Settings → Advanced → Connection.</p>';
                         html += '<div class="fed-srvstatus" id="fedDirectLinkStatus-' + escapeHtml(server.Id) + '" style="display:none;"></div>';
                         html += '</div>';
                         return html;
@@ -2554,7 +2572,7 @@
                     function syncPairingPoll() {
                         var card = q('#fedPairingCard');
                         var group = card && card.parentNode ? card.parentNode.closest('details') : null;
-                        if (activeTab === 'advanced' && card && card.open && (!group || group.open)) {
+                        if (q('#fedPanelAdvanced').dataset.settingsView === 'advanced' && activeTab === 'advanced' && card && card.open && (!group || group.open)) {
                             startPairingPoll();
                         } else {
                             stopPairingPoll();
@@ -3488,8 +3506,12 @@
                         var s = (currentConfig.RemoteServers || [])
                             .map(function (server, i) { return { server: server, i: i }; })
                             .filter(function (x) { return x.server.Kind !== 2; });
+                        q('#fedPanelFriends').setAttribute('data-empty', String(!s.length));
+                        q('#fedFriendsIntro').textContent = s.length
+                            ? 'Choose what to share under Manage. Pick what to receive in Libraries.'
+                            : 'Start with a friend’s server address. You decide which libraries to share.';
                         if (s.length === 0) {
-                            c.innerHTML = '<p class="fed-muted">No friends yet. Use Add a friend to send your first request.</p>';
+                            c.innerHTML = '';
                             return;
                         }
 
@@ -5283,7 +5305,7 @@
                             btn.setAttribute('aria-selected', active ? 'true' : 'false');
                         });
                         armBrowseSentinel(browseState.lastBatchFull);
-                        if (downloadView === 'activity') { loadDownloads(); }
+                        if (downloadView === 'activity') { loadDownloads(true); }
                     }
 
                     function browseSelectionItems() {
@@ -8373,6 +8395,27 @@
                     }
                     /* settings-filter:end */
 
+                    // The two views use the same controls, DOM and autosave handlers.
+                    // Only Playback must be open in Basic. Remember its state in Advanced.
+                    function setSettingsView(advanced) {
+                        var panel = q('#fedPanelAdvanced');
+                        var playback = q('#fedAdvancedSettings');
+                        var mode = advanced ? 'advanced' : 'basic';
+                        if (mode === panel.getAttribute('data-settings-view')) { return; }
+                        panel.setAttribute('data-settings-view', mode);
+                        q('#fedSettingsBasic').setAttribute('aria-pressed', String(!advanced));
+                        q('#fedSettingsAdvanced').setAttribute('aria-pressed', String(advanced));
+                        if (!advanced) {
+                            applySettingsFilter(panel, '');
+                            panel.dataset.playbackOpen = playback.open ? '1' : '0';
+                            playback.open = true;
+                        } else {
+                            playback.open = panel.dataset.playbackOpen === '1';
+                            runSettingsFilter();
+                        }
+                        syncPairingPoll();
+                    }
+
                     function runSettingsFilter() {
                         var panel = q('#fedPanelAdvanced');
                         var input = q('#fedSettingsFilter');
@@ -8418,7 +8461,9 @@
                         if (!box) { return; }
                         var configured = currentConfig && (currentConfig.LibraryMappings || []).some(function (m) { return m.Enabled !== false; });
                         var step = nextStep(lastServerStatus, lastSyncStatus, librariesDirty, configured);
-                        box.hidden = !step;
+                        // The Friends panel already has the primary connection button.
+                        box.hidden = !step || (activeTab === 'friends' && (step[0] === 'connect' || step[0] === 'friends'))
+                            || (activeTab === 'libraries' && (step[0] === 'save' || step[0] === 'pick'));
                         if (!step) { return; }
                         box.setAttribute('data-step', step[0]);
                         q('#fedNextHint').textContent = step[1];
@@ -8565,11 +8610,37 @@
                         listEl.innerHTML = list.map(downloadRowHtml).join('');
                     }
 
-                    function loadDownloads() {
-                        fedFetch('/Plugins/Federation/Downloads')
+                    var transferRequest, nextTransferCheck = 0;
+                    function loadDownloads(force) {
+                        if (activeTab !== 'browse' || (!force && (transferRequest || Date.now() < nextTransferCheck))) { return; }
+                        if (transferRequest) { transferRequest.abort(); }
+                        var request = transferRequest = new AbortController();
+                        var timeout = setTimeout(function () { request.abort(); }, 15000);
+                        return fedFetch('/Plugins/Federation/Downloads', { signal: request.signal })
                         .then(function (r) { return readJson(r); })
-                        .then(function (list) { renderDownloads(list); })
-                        .catch(function () { /* downloads card is best-effort */ });
+                        .then(function (list) {
+                            if (request !== transferRequest || !Array.isArray(list)) { return; }
+                            nextTransferCheck = list.some(function (d) { return !d.isComplete; }) ? 0 : Date.now() + 10000;
+                            renderDownloads(list);
+                        })
+                        .catch(function () {
+                            if (request === transferRequest) { nextTransferCheck = Date.now() + 5000; }
+                        })
+                        .finally(function () {
+                            clearTimeout(timeout);
+                            if (request === transferRequest) { transferRequest = null; }
+                        });
+                    }
+
+                    function syncActivityPolling() {
+                        clearInterval(downloadsPollInterval);
+                        downloadsPollInterval = null;
+                        if (transferRequest) { transferRequest.abort(); }
+                        transferRequest = null;
+                        if (activeTab === 'browse') {
+                            loadDownloads(true);
+                            downloadsPollInterval = setInterval(function () { if (pageIsVisible()) { loadDownloads(); } }, 1000);
+                        }
                     }
 
                     /* ---------------- Now watching ---------------- */
@@ -9038,11 +9109,20 @@
                         }).join('');
                     }
 
-                    function loadLogs() {
-                        return fedFetch('/Plugins/Federation/Logs?minLevel=Debug&limit=400')
+                    var logRequest, nextAlertCheck = 0;
+                    function loadLogs(force) {
+                        // Ten warnings fill the 9+ badge. Fetch the full log only on its tab.
+                        var full = activeTab === 'log';
+                        if (!force && (logRequest || (!full && Date.now() < nextAlertCheck))) { return; }
+                        if (logRequest) { logRequest.abort(); }
+                        var request = logRequest = new AbortController();
+                        var timeout = setTimeout(function () { request.abort(); }, 15000);
+                        var query = full ? 'minLevel=Debug&limit=400' : 'minLevel=Warning&limit=10';
+                        return fedFetch('/Plugins/Federation/Logs?' + query, { signal: request.signal })
                             .then(function (r) { return readJson(r); })
                             .then(function (d) {
-                                var incoming = (d && d.entries) || [];
+                                if (request !== logRequest || !Array.isArray(d && d.entries)) { return; }
+                                var incoming = d.entries;
                                 incoming.forEach(function (e) {
                                     if (logPrimed && e.id && !logSeenIds[e.id] && logRank(e.level) >= 2) {
                                         bumpLogBadge(e.level);
@@ -9052,10 +9132,17 @@
                                     }
                                 });
                                 logPrimed = true;
-                                serverLogEntries = incoming;
-                                renderLogList();
+                                nextAlertCheck = Date.now() + 30000;
+                                if (full) {
+                                    serverLogEntries = incoming;
+                                    if (activeTab === 'log') { renderLogList(); }
+                                }
                             })
-                            .catch(function () { /* keep the last snapshot */ });
+                            .catch(function () { /* keep the last snapshot */ })
+                            .finally(function () {
+                                clearTimeout(timeout);
+                                if (request === logRequest) { logRequest = null; }
+                            });
                     }
 
                     /* ---------------- Integrations ---------------- */
@@ -9107,6 +9194,8 @@
                         }
 
                         activeTab = tab;
+                        if (typeof updateNextStep === 'function') { updateNextStep(); }
+                        if (typeof syncActivityPolling === 'function') { syncActivityPolling(); }
                         if (typeof fedHealth !== 'undefined') { tab === 'friends' ? fedHealth.start() : fedHealth.stop(); }
                         armCatalogSentinel(false);
                         armBrowseSentinel(false);
@@ -9155,7 +9244,7 @@
 
                         if (tab === 'log') {
                             clearLogBadge();
-                            loadLogs();
+                            loadLogs(true);
                         }
 
                         try {
@@ -9717,8 +9806,8 @@
                                     logSeenIds = {};
                                     logPrimed = true;
                                     fedFetch('/Plugins/Federation/Logs/Clear', { method: 'POST' })
-                                        .then(function () { loadLogs(); })
-                                        .catch(function () { loadLogs(); });
+                                        .then(function () { loadLogs(true); })
+                                        .catch(function () { loadLogs(true); });
                                     break;
                                 case 'cancel-download':
                                     var cancelOpId = t.getAttribute('data-op-id');
@@ -9726,9 +9815,13 @@
                                         t.disabled = true;
                                         t.textContent = 'Cancelling…';
                                         fedFetch('/Plugins/Federation/Download/Cancel/' + cancelOpId, { method: 'POST' })
-                                        .then(function () { loadDownloads(); })
-                                        .catch(function () { loadDownloads(); });
+                                        .then(function () { loadDownloads(true); })
+                                        .catch(function () { loadDownloads(true); });
                                     }
+                                    break;
+                                case 'settings-basic':
+                                case 'settings-advanced':
+                                    setSettingsView(t.id === 'fedSettingsAdvanced');
                                     break;
                                 case 'settings-groups-toggle':
                                     toggleSettingsGroups();
@@ -10203,6 +10296,8 @@
                         catalogLoading = false;
                         browseLoading = false;
                         clearInterval(downloadsPollInterval);
+                        if (typeof transferRequest !== 'undefined' && transferRequest) { transferRequest.abort(); transferRequest = null; }
+                        if (typeof logRequest !== 'undefined' && logRequest) { logRequest.abort(); logRequest = null; }
                         clearInterval(watchingPollInterval);
                         if (typeof availabilityRequest !== 'undefined') { availabilityRequest++; }
                         if (typeof pickerRequest !== 'undefined') { pickerRequest++; }
@@ -10246,13 +10341,6 @@
                             loadLibraryPicker();
                         });
 
-                        loadDownloads();
-                        if (downloadsPollInterval) {
-                            clearInterval(downloadsPollInterval);
-                        }
-
-                        downloadsPollInterval = setInterval(function () { if (pageIsVisible()) { loadDownloads(); } }, 1000);
-
                         loadWatching();
                         if (watchingPollInterval) {
                             clearInterval(watchingPollInterval);
@@ -10261,7 +10349,7 @@
                         watchingPollInterval = setInterval(function () { if (pageIsVisible()) { loadWatching(); } }, 5000);
                         healthPollInterval = setInterval(function () { if (pageIsVisible()) { loadAvailability(); } }, 60000);
                         startLinkPolling();
-                        loadLogs();
+                        if (activeTab !== 'log') { loadLogs(true); }
                         logPollInterval = setInterval(function () { if (pageIsVisible()) { loadLogs(); } }, 10000);
                         loadSyncStatus();
                         // Every 2 s while a sync runs (it may also be the scheduled one), every 30 s otherwise.

@@ -3705,3 +3705,32 @@ test('one next step guides setup, preserves unsaved choices and puts issues abov
   assert.equal(result.libraries[0], done);
   assert.match(html, /<details class="fed-repair"><summary>Troubleshooting/);
 });
+
+test('admin browsing polls downloads once at startup, then skips idle, settings and hidden sessions', async () => {
+  const { dom, calls, intervals } = makeWindow(true);
+  const w = dom.window;
+  try {
+    await settle(); await settle();
+    const poll = intervals.find(fn => fn.name === 'refreshDownloadsList');
+    const count = () => calls.filter(url => url.endsWith('/Downloads')).length;
+    assert.equal(count(), 1);
+    Object.defineProperty(w.document, 'hidden', { configurable: true, value: false });
+    const now = w.Date.now();
+    w.Date.now = () => now + 30000;
+    await poll();
+    assert.equal(count(), 1);
+    const dashboard = w.document.createElement('div');
+    dashboard.id = 'federationConfigPage';
+    w.document.body.appendChild(dashboard);
+    w.Date.now = () => now + 61000;
+    await poll();
+    assert.equal(count(), 1);
+    dashboard.remove();
+    Object.defineProperty(w.document, 'hidden', { configurable: true, value: true });
+    await poll();
+    assert.equal(count(), 1);
+    Object.defineProperty(w.document, 'hidden', { configurable: true, value: false });
+    await Promise.all([poll(), poll()]);
+    assert.equal(count(), 2);
+  } finally { w.close(); }
+});
