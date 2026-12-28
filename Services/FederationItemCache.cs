@@ -732,14 +732,15 @@ namespace Jellyfin.Plugin.Federation.Services
 
         private Task SaveCoreAsync(bool recovered)
         {
-            lock (_saveGate) return WriteSnapshot(recovered);
+            lock (_saveGate) WriteSnapshot(recovered);
+            return Task.CompletedTask;
         }
 
-        private Task WriteSnapshot(bool recovered)
+        private bool WriteSnapshot(bool recovered, bool checkpoint = false)
         {
             if (string.IsNullOrEmpty(_cacheFilePath))
             {
-                return Task.CompletedTask;
+                return false;
             }
 
             try
@@ -769,26 +770,43 @@ namespace Jellyfin.Plugin.Federation.Services
                 // can stream straight to disk. If the clock is unchanged, compare
                 // the entire snapshot first: removals and index-only changes do
                 // not advance the timestamp. Never allocate one huge JSON buffer.
-                if (_savedFingerprint != null && payload.LastRefreshUtc == _savedRefreshUtc && File.Exists(_cacheFilePath)
+                if (!_hasProgress && _savedFingerprint != null && payload.LastRefreshUtc == _savedRefreshUtc && File.Exists(_cacheFilePath)
                     && SerializeSnapshot(payload, Stream.Null).AsSpan().SequenceEqual(_savedFingerprint))
                 {
                     _logger.LogDebug("[Federation] Cache unchanged; not rewriting {Path}", _cacheFilePath);
-                    return Task.CompletedTask;
+                    return true;
                 }
 
-                var tempPath = _cacheFilePath + ".tmp";
+                var compact = checkpoint && _baseFingerprint != null && File.Exists(_cacheFilePath);
+                var destination = compact ? ProgressPath : _cacheFilePath;
+                var tempPath = destination + ".tmp";
                 byte[] fingerprint;
                 try
                 {
-                    using (var file = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 131072))
-                        fingerprint = SerializeSnapshot(payload, file);
-                    File.Move(tempPath, _cacheFilePath, true);
+                    using (var file = new FileStream(tempPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 131072))
+                        fingerprint = compact ? CompressSnapshot(payload, file) : SerializeSnapshot(payload, file);
+                    File.Move(tempPath, destination, true);
                 }
                 catch
                 {
                     try { File.Delete(tempPath); }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                    if (compact)
+                    {
+                        _logger.LogWarning("[Federation] Cannot save compressed progress. Trying the normal cache file");
+                        return WriteSnapshot(recovered);
+                    }
                     throw;
+                }
+                _hasProgress = compact;
+                if (!compact)
+                {
+                    _baseFingerprint = fingerprint;
+                    try { File.Delete(ProgressPath); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        _logger.LogWarning("[Federation] Could not retire obsolete cache checkpoint");
+                    }
                 }
                 _savedFingerprint = fingerprint;
                 _savedRefreshUtc = payload.LastRefreshUtc;
@@ -798,20 +816,21 @@ namespace Jellyfin.Plugin.Federation.Services
                     _recoveryPending = false;
                 }
 
-                _logger.LogDebug("[Federation] Cache saved to {Path} ({Count} entries)", _cacheFilePath, _entries.Count);
+                _logger.LogDebug("[Federation] Cache saved to {Path} ({Count} entries)", destination, _entries.Count);
                 // Only the superseded cache fingerprint can use these receipts.
                 try { File.Delete(ReplayPath); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     _logger.LogWarning("[Federation] Could not retire obsolete watch repair receipts");
                 }
+                return true;
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "[Federation] Failed to save cache to {Path}", _cacheFilePath);
             }
 
-            return Task.CompletedTask;
+            return false;
         }
 
         /// <summary>
@@ -1015,11 +1034,15 @@ namespace Jellyfin.Plugin.Federation.Services
                 // file to generate the fingerprint used by replay receipts.
                 CachePayload? payload;
                 using (var file = File.OpenRead(_cacheFilePath))
-                using (var sha = SHA256.Create())
-                using (var reader = new CryptoStream(file, sha, CryptoStreamMode.Read))
                 {
-                    payload = JsonSerializer.Deserialize<CachePayload>(reader, CacheJsonOptions);
-                    _savedFingerprint = sha.Hash;
+                    payload = ReadProgress(file);
+                    if (payload == null)
+                    {
+                        using var sha = SHA256.Create();
+                        using var reader = new CryptoStream(file, sha, CryptoStreamMode.Read);
+                        payload = JsonSerializer.Deserialize<CachePayload>(reader, CacheJsonOptions);
+                        _baseFingerprint = _savedFingerprint = sha.Hash;
+                    }
                 }
                 if (payload?.Entries == null)
                 {

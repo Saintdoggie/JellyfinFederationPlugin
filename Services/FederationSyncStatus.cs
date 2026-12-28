@@ -76,13 +76,17 @@ namespace Jellyfin.Plugin.Federation.Services
         /// Reports a requested sync as running before its background task has
         /// begun, so the page switches to fast polling straight away.
         /// </summary>
-        public void MarkPending()
+        public void MarkPending() => TryMarkPending();
+
+        internal bool TryMarkPending()
         {
             lock (_sync)
             {
+                if (Running) return false;
                 _pending = true;
                 Running = true;
                 StartedUtc = DateTime.UtcNow;
+                return true;
             }
         }
 
@@ -127,6 +131,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     state.RemoteLibraryId = source.RemoteLibraryId;
                     state.RemoteLibraryName = source.RemoteLibraryName;
                     state.LocalLibraryName = source.LocalLibraryName;
+                    state.Checkpointed = 0;
                     state.Reused = skipped?.Contains(source.Key) == true;
                     if (state.Reused)
                     {
@@ -295,6 +300,8 @@ namespace Jellyfin.Plugin.Federation.Services
         public int ToDownload { get; set; }
 
         public int Downloaded { get; set; }
+
+        public int Checkpointed { get; set; }
 
         public int ToRemove { get; set; }
 

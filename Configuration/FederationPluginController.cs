@@ -6049,11 +6049,20 @@ namespace Jellyfin.Plugin.Federation.Api
 
         [HttpPost("RefreshServer")]
         [Authorize(Policy = "RequiresElevation")]
-        public async Task<IActionResult> RefreshServer([FromBody] RefreshServerRequest request, CancellationToken cancellationToken)
+        public async Task<IActionResult> RefreshServer([FromBody] RefreshServerRequest request, CancellationToken cancellationToken, [FromQuery] bool background = false)
         {
             if (string.IsNullOrEmpty(request?.ServerId))
             {
                 return BadRequest(new { success = false, message = "serverId is required" });
+            }
+
+            if (background)
+            {
+                if (Plugin.Instance?.Configuration?.RemoteServers?.Any(s => s.Id == request.ServerId && s.Enabled) != true)
+                    return BadRequest(new { success = false, message = "This friend is unavailable or disabled. Check Friends and try again." });
+                var lifetime = HttpContext.RequestServices.GetService(typeof(Microsoft.Extensions.Hosting.IHostApplicationLifetime)) as Microsoft.Extensions.Hosting.IHostApplicationLifetime;
+                var started = _syncService.TryStartBackgroundSync(request.ServerId, lifetime?.ApplicationStopping ?? CancellationToken.None);
+                return Ok(new { success = true, started, message = started ? "Retrying this friend’s libraries" : "A sync is already running" });
             }
 
             var result = await _syncService.SyncServerAsync(request.ServerId, cancellationToken).ConfigureAwait(false);
@@ -6258,6 +6267,7 @@ namespace Jellyfin.Plugin.Federation.Api
                     total = s.Total,
                     toDownload = s.ToDownload,
                     downloaded = s.Downloaded,
+                    checkpointed = s.Checkpointed,
                     toRemove = s.ToRemove,
                     bytesReceived = s.BytesReceived,
                     removed = s.Removed,

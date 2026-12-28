@@ -206,6 +206,14 @@
                 #federationConfigPage .fed-userrule-result { display: flex; align-items: center; justify-content: space-between; gap: 0.6em; padding: 0.22em 0; }
 
                 /* Library picker */
+                #fedNextStep:not([hidden]) { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.4em 1em; margin-bottom:.8em; padding:.5em 1em; border-radius:.65em; background:var(--fed-input-bg); }
+                #fedNextStep #fedNextButton { color:var(--fed-accent); margin:0; font-weight:600; }
+                #fedNextStep #fedNextHint { flex:1 1 14em; line-height:1.45; }
+                #fedSyncStatusList .fed-syncrow, #fedSyncStatusList .fed-syncrow-head > span { min-width:0; overflow-wrap:anywhere; }
+                #fedSyncStatusList .fed-syncstate { white-space:normal; }
+                #fedSyncStatusList .fed-repair { margin-top:.6em; font-size:.9em; }
+                #fedSyncStatusList .fed-repair summary { cursor:pointer; color:var(--fed-secondary); }
+                #fedSyncStatusList button { max-width:100%; white-space:normal; overflow-wrap:anywhere; }
                 #federationConfigPage .fed-syncrow { padding: 0.6em 0.7em; margin: 0.4em 0; border-radius: 0.3em; background: rgba(128,128,128,0.06); }
                 #federationConfigPage .fed-syncrow-head { display: flex; flex-wrap: wrap; gap: 0.4em 0.8em; align-items: baseline; justify-content: space-between; }
                 #federationConfigPage .fed-syncstate { font-size: 0.9em; font-weight: 600; white-space: nowrap; }
@@ -740,6 +748,10 @@
 
             <div id="fedErrorContainer"></div>
             <div id="fedDisabledWarn"></div>
+            <div id="fedNextStep" hidden>
+                <span id="fedNextHint"></span>
+                <button type="button" class="emby-button button-flat" data-fed-action="next-step" id="fedNextButton"></button>
+            </div>
             <div id="fedSyncHealth"></div>
             <div id="fedInfoModalRoot"></div>
             <div id="fedOnboardRoot"></div>
@@ -1076,11 +1088,11 @@
                     <div class="fed-panel-head">
                         <div class="fed-panel-head-text">
                             <h3 class="sectionTitle">Libraries</h3>
-                            <p class="fieldDescription">Checked libraries are added into your existing Movies and Shows folders by type. Choose Save library choices to apply changes.</p>
+                            <p class="fieldDescription">Pick what you want to watch, then save. Movies and shows appear in your usual Jellyfin libraries.</p>
                         </div>
                     </div>
 
-                    <div id="fedLibraryPicker" class="fed-card">
+                    <div id="fedLibraryPicker" class="fed-card" tabindex="-1">
                         <h4 class="fed-card-title">Libraries from friends and Flex</h4>
                         <p class="fieldDescription" id="fedPickerHint">Loading remote libraries…</p>
                         <div id="fedPickerTools" hidden>
@@ -1115,9 +1127,9 @@
                         <button is="emby-button" type="submit" id="fedBtnSave" class="raised button-submit emby-button" disabled><span>Save library choices</span></button>
                     </div>
 
-                    <div id="fedSyncStatusCard" class="fed-card">
+                    <div id="fedSyncStatusCard" class="fed-card" tabindex="-1">
                         <h4 class="fed-card-title">Sync status</h4>
-                        <p class="fieldDescription">Each sync first asks every friend what it shares, so you see what will change before anything is fetched. After the first sync only new or changed titles are fetched.</p>
+                        <p class="fieldDescription">Sync brings in titles and artwork. The video stays on the server that owns it.</p>
                         <div id="fedSyncStatusList"><p class="fed-muted">Loading sync status…</p></div>
                     </div>
 
@@ -7885,7 +7897,7 @@
                             + '<strong>' + (routine ? 'Last sync skipped an unreachable friend' : 'Last sync had problems') + '</strong> · ' + escapeHtml(ago) + '<br>'
                             + escapeHtml(sync.message)
                             + (sync.failedSources
-                                ? '<br><span class="fed-hint">Cached titles were kept. See the Log tab for details, or Test the friend when you want to retry.</span>'
+                                ? '<br><span class="fed-hint">Cached titles were kept. Retry the friend from Sync status.</span>'
                                 : '')
                             + '</div>';
                         if (routine) {
@@ -7913,7 +7925,9 @@
 
                             if (ie) { ie.textContent = (d.federatedItems || 0).toLocaleString(); }
                             if (re) { re.textContent = d.lastRefresh ? new Date(d.lastRefresh).toLocaleString() : 'Never'; }
-                            renderSyncHealth(d.lastSync);
+                            lastServerStatus = d;
+                            updateNextStep();
+                            if (!syncStatusRunning) { renderSyncHealth(d.lastSync); }
                         })
                         .catch(function () { /* status strip is best-effort */ });
                     }
@@ -8050,6 +8064,20 @@
                     /* ---------------- Downloads ---------------- */
 
                     /* sync-status:start */
+                    function nextStep(status, sync, dirty, configured) {
+                        if (dirty) { return ['save', 'Your library choices have changed.', 'Review changes']; }
+                        var libs = sync && sync.libraries || [];
+                        if (sync && sync.running) { return ['progress', 'You can leave this page while Jellyfin syncs.', 'View progress']; }
+                        if (libs.some(function (lib) { return lib.state === 'failed' || lib.heldRemovals > 0; })) {
+                            return ['progress', 'Some libraries need your attention.', 'Review libraries'];
+                        }
+                        if (!status) { return null; }
+                        if (status.totalServers === 0) { return ['connect', 'Start with a friend’s server address. You choose what to share.', 'Connect a friend']; }
+                        if (status.activeServers === 0) { return ['friends', 'All your connections are disabled.', 'Manage friends']; }
+                        if (!configured && !libs.length) { return ['pick', 'Connected. Choose what to add to Jellyfin.', 'Choose libraries']; }
+                        return null;
+                    }
+
                     function syncTimeAgo(iso, now) {
                         if (!iso) { return ''; }
                         var mins = Math.max(0, Math.round((now - new Date(iso).getTime()) / 60000));
@@ -8114,10 +8142,14 @@
                             facts.push(lib.downloaded > 0 ? syncCount(lib.downloaded) + ' downloaded' : 'no changes');
                             if (lib.removed > 0) { facts.push(syncCount(lib.removed) + ' removed'); }
                         } else if (lib.mode === 'changes' || lib.mode === 'full') {
-                            facts.push(syncCount(lib.toDownload) + ' to download');
+                            var remaining = Math.max(0, lib.toDownload - (lib.downloaded || 0));
+                            facts.push(syncCount(remaining) + (lib.downloaded ? ' left' : ' to download'));
                             if (lib.toRemove > 0) { facts.push(syncCount(lib.toRemove) + ' to remove'); }
                         }
 
+                        if (lib.checkpointed > 0 && (lib.state === 'downloading' || lib.state === 'failed')) {
+                            facts.push(syncCount(lib.checkpointed) + ' saved for restart');
+                        }
                         if (lib.bytesReceived > 0) { facts.push(formatBytes(lib.bytesReceived) + ' received'); }
                         if (lib.lastSuccessUtc && lib.state !== 'waiting') { facts.push('last synced ' + syncTimeAgo(lib.lastSuccessUtc, now)); }
                         if (!lib.lastSuccessUtc && lib.state === 'failed') { facts.push('never synced successfully'); }
@@ -8146,7 +8178,14 @@
                         }
 
                         var html = '';
-                        var resyncOffered = {};
+                        // Keep problems and active imports above completed libraries.
+                        function priority(l) {
+                            if (l.state === 'failed' || l.heldRemovals > 0) { return 0; }
+                            return l.state === 'done' ? 2 : 1;
+                        }
+                        libs = libs.slice().sort(function (a, b) { return priority(a) - priority(b); });
+                        var retryOffered = Object.create(null);
+                        var resyncOffered = Object.create(null);
                         libs.forEach(function (lib) {
                             var d = describeLibrarySync(lib, now);
                             html += '<div class="fed-syncrow" data-sync-key="' + escapeHtml(lib.key) + '">';
@@ -8154,11 +8193,17 @@
                                 + escapeHtml(lib.remoteLibraryName) + ' <span class="fed-muted">→ ' + escapeHtml(lib.localLibraryName) + '</span></span>';
                             html += '<span class="fed-syncstate fed-syncstate-' + d.tone + '">' + escapeHtml(d.label) + '</span></div>';
                             if (d.progress != null) {
-                                html += '<div class="fed-sync-meter" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + Math.round(d.progress * 100) + '"><span style="width:' + Math.round(d.progress * 100) + '%"></span></div>';
+                                html += '<div class="fed-sync-meter" role="progressbar" aria-label="' + escapeHtml(lib.serverName + ' · ' + lib.remoteLibraryName) + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + Math.round(d.progress * 100) + '"><span style="width:' + Math.round(d.progress * 100) + '%"></span></div>';
                             }
 
                             if (d.facts.length) { html += '<div class="fed-syncrow-meta">' + escapeHtml(d.facts.join(' · ')) + '</div>'; }
                             if (d.error) { html += '<div class="fed-syncrow-error">' + escapeHtml(d.error) + '</div>'; }
+                            if (d.error && lib.serverId && !retryOffered[lib.serverId]) {
+                                retryOffered[lib.serverId] = true;
+                                html += '<button is="emby-button" type="button" class="emby-button fed-btn-sm" data-fed-action="retry-friend" data-server-id="' + escapeHtml(lib.serverId) + '"'
+                                    + (data.running ? ' disabled' : '') + '>Retry ' + escapeHtml(lib.serverName || 'this friend') + '</button>'
+                                    + '<span class="fed-muted"> Checks this friend’s libraries without clearing them.</span>';
+                            }
                             if (d.note) { html += '<div class="fed-syncrow-note">' + escapeHtml(d.note) + '</div>'; }
                             if (d.held) {
                                 html += '<div class="fed-syncrow-error">' + escapeHtml(d.held) + '</div>'
@@ -8168,8 +8213,10 @@
                             var localKey = String(lib.localLibraryName || '').toLowerCase();
                             if (localKey && !resyncOffered[localKey]) {
                                 resyncOffered[localKey] = true;
-                                html += '<button is="emby-button" type="button" class="emby-button button-flat fed-btn-sm" data-fed-action="full-resync" data-library="' + escapeHtml(lib.localLibraryName) + '"'
-                                    + (data.running ? ' disabled title="Available when the current sync has finished"' : '') + '>Full resync of ' + escapeHtml(lib.localLibraryName) + '</button>';
+                                html += '<details class="fed-repair"><summary>Troubleshooting</summary>'
+                                    + '<p>Only rebuild if titles are still missing after a retry. The library will be empty while it rebuilds.</p>'
+                                    + '<button is="emby-button" type="button" class="emby-button button-flat fed-btn-sm" data-fed-action="full-resync" data-library="' + escapeHtml(lib.localLibraryName) + '"'
+                                    + (data.running ? ' disabled title="Available when the current sync has finished"' : '') + '>Full resync of ' + escapeHtml(lib.localLibraryName) + '</button></details>';
                             }
                             html += '</div>';
                         });
@@ -8183,12 +8230,20 @@
                         var checking = libs.some(function (l) { return l.state === 'checking'; });
                         var toDownload = 0;
                         var downloaded = 0;
-                        libs.forEach(function (l) { toDownload += l.toDownload || 0; downloaded += l.downloaded || 0; });
+                        libs.forEach(function (l) {
+                            if (!l.reused && l.toDownload > 0) {
+                                toDownload += l.toDownload;
+                                downloaded += Math.min(l.downloaded || 0, l.toDownload);
+                            }
+                        });
                         var text = 'Syncing · ' + finished + ' of ' + libs.length + ' libraries finished';
                         if (checking) {
                             text += ' · checking what friends have';
                         } else if (toDownload > 0) {
                             text += ' · ' + syncCount(downloaded) + ' of ' + syncCount(toDownload) + ' titles downloaded';
+                        }
+                        if (libs.some(function (l) { return l.state === 'saving'; })) {
+                            text += ' · adding to Jellyfin';
                         }
 
                         return text;
@@ -8355,6 +8410,37 @@
                         syncSettingsGroupsToggle();
                     }
 
+                    var lastServerStatus;
+                    var lastSyncStatus;
+
+                    function updateNextStep() {
+                        var box = q('#fedNextStep');
+                        if (!box) { return; }
+                        var configured = currentConfig && (currentConfig.LibraryMappings || []).some(function (m) { return m.Enabled !== false; });
+                        var step = nextStep(lastServerStatus, lastSyncStatus, librariesDirty, configured);
+                        box.hidden = !step;
+                        if (!step) { return; }
+                        box.setAttribute('data-step', step[0]);
+                        q('#fedNextHint').textContent = step[1];
+                        q('#fedNextButton').textContent = step[2];
+                    }
+
+                    function followNextStep() {
+                        var step = q('#fedNextStep').getAttribute('data-step');
+                        if (step === 'connect' || step === 'friends') {
+                            switchTab('friends');
+                            if (step === 'connect') { showNewFriendDialog(true); }
+                            var field = q(step === 'connect' ? '#fedFriendUrl' : '#fedTabFriends');
+                            field.focus();
+                            field.scrollIntoView({ block: 'center' });
+                            return;
+                        }
+                        switchTab('libraries');
+                        var target = q(step === 'progress' ? '#fedSyncStatusCard' : step === 'save' ? '#fedBtnSave' : '#fedLibraryPicker');
+                        target.focus();
+                        target.scrollIntoView({ block: 'center' });
+                    }
+
                     var syncStatusRunning = false;
                     var syncStatusTick = 0;
 
@@ -8363,14 +8449,23 @@
                         .then(function (r) { return readJson(r); })
                         .then(function (data) {
                             var list = q('#fedSyncStatusList');
-                            if (list) { list.innerHTML = renderSyncStatusHtml(data, Date.now()); }
+                            if (list) {
+                                var rows = renderSyncStatusHtml(data, Date.now());
+                                if (list.fedLastRows !== rows) {
+                                    list.innerHTML = rows;
+                                    list.fedLastRows = rows;
+                                }
+                            }
+                            lastSyncStatus = data;
+                            updateNextStep();
                             var wasRunning = syncStatusRunning;
                             syncStatusRunning = !!(data && data.running);
                             if (syncStatusRunning) {
                                 var banner = q('#fedSyncHealth');
                                 if (banner) { banner.innerHTML = '<div class="fed-synchealth">' + escapeHtml(syncRunSummary(data)) + '</div>'; }
                             } else if (wasRunning) {
-                                setSaveMsg('Sync finished');
+                                var failures = data.libraries.filter(function (lib) { return lib.state === 'failed'; }).length;
+                                setSaveMsg(failures ? 'Sync finished. Check ' + failures + (failures === 1 ? ' library' : ' libraries') + ' on the Libraries tab.' : 'Sync finished', failures > 0);
                                 loadStatus();
                                 loadDiagnostics();
                             }
@@ -8772,6 +8867,7 @@
 
                     function setLibrariesDirty(dirty) {
                         librariesDirty = !!dirty;
+                        updateNextStep();
                         var bar = q('#fedLibrariesSaveBar');
                         if (bar) { bar.setAttribute('data-dirty', librariesDirty ? 'true' : 'false'); }
                         var text = q('#fedLibrariesSaveText');
@@ -9555,6 +9651,19 @@
                                     applyLibraries(i);
                                     setLibrariesDirty(true);
                                     break;
+                                case 'next-step':
+                                    followNextStep();
+                                    break;
+                                case 'retry-friend':
+                                    clearError();
+                                    t.disabled = true;
+                                    setSaveMsg('Starting retry…');
+                                    fedFetch('/Plugins/Federation/RefreshServer?background=true', { method: 'POST', body: JSON.stringify({ ServerId: t.getAttribute('data-server-id') }) })
+                                    .then(function (r) { return readJson(r); })
+                                    .then(function (res) { setSaveMsg(res.message || 'Retry started'); return loadSyncStatus(); })
+                                    .catch(function (err) { showError('Could not retry: ' + err.message); setSaveMsg('Retry could not start', true); })
+                                    .finally(function () { t.disabled = false; });
+                                    break;
                                 case 'refresh-cache':
                                     clearError();
                                     setSaveMsg('Starting sync…');
@@ -10100,6 +10209,7 @@
                         clearInterval(healthPollInterval);
                         clearInterval(logPollInterval);
                         clearInterval(syncStatusPollInterval);
+                        lastServerStatus = lastSyncStatus = null;
                         if (typeof stopLinkPolling === 'function') {
                             stopLinkPolling();
                         }

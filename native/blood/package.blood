@@ -1,0 +1,4 @@
+Package {
+    name: "checkpoint"
+    version: "0.1.0"
+}

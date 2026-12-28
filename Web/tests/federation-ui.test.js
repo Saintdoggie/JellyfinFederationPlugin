@@ -763,7 +763,7 @@ test('Plex friends can be invited into pools; Companion receivers and Flex serve
 });
 
 test('library picker merges friend sections into existing Movies and Shows', () => {
-  assert.match(configPage, /Checked libraries are added into your existing Movies and Shows folders by type/);
+  assert.match(configPage, /Movies and shows appear in your usual Jellyfin libraries/);
   assert.equal(configPage.includes('Each library you check appears on this server as a virtual library'), false);
   assert.match(configPage, /function localDestinationName\(/);
   assert.match(configPage, /function buildAutoMappings\(\) \{[\s\S]*localDestinationName\(lib\.mediaType\)/);
@@ -2173,7 +2173,7 @@ function syncStatusFunctions() {
     assert.ok(fn, name + ' not found');
     return fn[0];
   }).join('\n');
-  return new Function('document', helpers + block[1] + '\nreturn { describeLibrarySync, renderSyncStatusHtml, syncRunSummary };')(new JSDOM('').window.document);
+  return new Function('document', helpers + block[1] + '\nreturn { describeLibrarySync, renderSyncStatusHtml, syncRunSummary, nextStep };')(new JSDOM('').window.document);
 }
 
 test('sync status shows per-library plan, progress, outcome and plain-language failures', () => {
@@ -2184,7 +2184,7 @@ test('sync status shows per-library plan, progress, outcome and plain-language f
   const downloading = describeLibrarySync({ ...base, state: 'downloading', mode: 'changes', total: 12400, toDownload: 230, downloaded: 115, toRemove: 3 }, now);
   assert.equal(downloading.label, 'Downloading 115 of 230');
   assert.equal(downloading.progress, 0.5);
-  assert.deepEqual(downloading.facts, ['12,400 items', '230 to download', '3 to remove']);
+  assert.deepEqual(downloading.facts, ['12,400 items', '115 left', '3 to remove']);
 
   const done = describeLibrarySync({ ...base, state: 'done', mode: 'changes', total: 12400, toDownload: 0, downloaded: 0, bytesReceived: 2048, lastSuccessUtc: '2026-10-16T11:55:00Z' }, now);
   assert.equal(done.label, 'Up to date');
@@ -3669,4 +3669,39 @@ test('editions use only local detail links and labels never become markup', asyn
   assert.equal(links[0].getAttribute('href'), '#/details?id=' + localItemId + '&serverId=local');
   assert.equal(links[0].textContent, 'Extended <b> · 112 min');
   assert.equal(links[0].childElementCount, 0);
+});
+
+test('retry targets one failed friend, escapes its ID and reports saved progress separately', () => {
+  const { renderSyncStatusHtml, syncRunSummary } = syncStatusFunctions();
+  const failed = { key: 'x', state: 'failed', serverName: '<Anna>', serverId: 'x"y', remoteLibraryName: 'Films', localLibraryName: 'Movies',
+    mode: 'changes', toDownload: 5000, downloaded: 2200, checkpointed: 2000 };
+  const libs = [failed, { ...failed, key: 'y', localLibraryName: 'TV' }];
+  const html = renderSyncStatusHtml({libraries: libs}, Date.now());
+  assert.match(html, /2,800 left/);
+  assert.match(html, /2,000 saved for restart/);
+  assert.match(html, /data-server-id="x&quot;y">Retry &lt;Anna&gt;/);
+  assert.equal((html.match(/data-fed-action="retry-friend"/g) || []).length, 1);
+  assert.match(renderSyncStatusHtml({libraries: libs, running: true}, Date.now()), /data-server-id="x&quot;y" disabled/);
+  assert.doesNotMatch(renderSyncStatusHtml({libraries: [{ ...failed, state: 'done' }]}, Date.now()), /retry-friend|saved for restart/);
+  assert.match(syncRunSummary({libraries: [{state:'saving', downloaded: 3, toDownload: 3}, {state:'downloading',mode:'legacy',downloaded:12000}]}), /3 of 3 titles downloaded · adding to Jellyfin/);
+  assert.match(configPage, /RefreshServer\?background=true/);
+});
+
+test('one next step guides setup, preserves unsaved choices and puts issues above completed libraries', () => {
+  const { nextStep, renderSyncStatusHtml } = syncStatusFunctions();
+  const status = { totalServers: 1, activeServers: 1 };
+  const failed = { key: 'last', state: 'failed', serverName: 'Offline', localLibraryName: 'Shows' };
+  const done = { key: 'first', state: 'done', serverName: 'Online', localLibraryName: 'Movies' };
+  const result = { libraries: [done, failed] };
+  assert.equal(nextStep(null, null, false), null);
+  assert.equal(nextStep({totalServers: 0}, null, false)[0], 'connect');
+  assert.equal(nextStep({...status, activeServers: 0}, null, false)[0], 'friends');
+  assert.equal(nextStep(status, null, false, false)[0], 'pick');
+  assert.equal(nextStep(status, result, true)[0], 'save');
+  assert.equal(nextStep(status, result, false)[0], 'progress');
+  assert.equal(nextStep(status, {libraries: [done]}, false), null);
+  const html = renderSyncStatusHtml(result, Date.now());
+  assert.ok(html.indexOf('Offline') < html.indexOf('Online'));
+  assert.equal(result.libraries[0], done);
+  assert.match(html, /<details class="fed-repair"><summary>Troubleshooting/);
 });

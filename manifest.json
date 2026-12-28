@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "1.2.0.0",
+        "changelog": "Faster imports, resumable progress, one-click retries for individual friends and guided setup. Unified home browsing, Flex updates and direct playback improvements. Optional Blood compression on Linux x64.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-28T18:16:27Z",
+        "sourceUrl": "https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/1.2.0/Jellyfin.Federation.zip",
+        "checksum": "04867a1cf49bb4b478e8ec82313346b3"
+      },
+      {
         "version": "1.1.0.0",
         "changelog": "1.1.0: Select all matching movies across pages, review exceptions and hide in batches. New links require confirmation on both updated servers. Adds playback recovery, edition-aware watch progress, scoped friend controls, health checks, opt-in backups, movie requests and bounded playback caching. Improves Flex TV imports and keeps existing direct friendships.",
         "targetAbi": "12.0.0.0",
@@ -710,6 +718,24 @@
         "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/0.0.135/Jellyfin.Federation.zip",
         "checksum": "cc14b9bdb01a5a452313079295a56cc8",
         "timestamp": "2026-09-06T20:30:00Z"
+      }
+    ]
+  },
+  {
+    "guid": "eae4fa49-1541-4813-af83-5802c7f6a674",
+    "name": "Jellyfin Federation Plex",
+    "overview": "Adds Plex catalogs, Companion connections, Plex metadata and guided imports, and .strm export to Jellyfin Federation. Requires the Jellyfin Federation plugin at exactly the same version; Jellyfin friends do not need it.",
+    "description": "Plex libraries, Companion connections and Plex metadata for Jellyfin Federation",
+    "owner": "Angablade",
+    "category": "General",
+    "versions": [
+      {
+        "version": "1.2.0.0",
+        "changelog": "Optional Plex integration for Federation 1.2.0.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-28T18:16:27Z",
+        "sourceUrl": "https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/1.2.0/Jellyfin.FederationPlex.zip",
+        "checksum": "5b56fdea9e532549114e9872250208f6"
       }
     ]
   }

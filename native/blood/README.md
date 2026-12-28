@@ -1,0 +1,32 @@
+# Optional Blood checkpoint helper
+
+Federation compresses intermediate library saves automatically. The default .NET compressor works on all supported hosts. Most people should keep it. The experimental Blood helper produced smaller files in our Linux x64 test, with a little more CPU and elapsed time.
+
+To try it, install the official fork ZIP on Linux x64 and set `FEDERATION_BLOOD_CHECKPOINTS=1` in Jellyfin's service environment. Restart Jellyfin. The packaged `native/linux-x64/federation-pack` needs execute permission for the Jellyfin service. If your installer removed execute permission or the helper is unavailable, the plugin logs a warning and continues with built-in compression. Unset the variable and restart to return to the default.
+
+The helper runs in a separate process with an empty environment. It reads serialized catalog data from standard input and writes gzip members to standard output in 256 KiB blocks. The plugin checks the decoded output against the original data before accepting it. It uses the managed reader on restart regardless of the writer. The helper has no role in authentication, choosing a source, or playing video.
+
+## Recovery
+
+On a fresh import the first save establishes a plain JSON file. During long indexed downloads the plugin checks progress every 2,000 titles by default. It saves at the first boundary and then at the first boundary after 10 seconds or five intervals, whichever comes first. A hard stop on a fast link may require downloading roughly 10,000 recent titles again. Slower connections are checked at each boundary. The previous schedule saved every 2,000 titles regardless of speed.
+
+A temporary `.progress` file holds a compressed snapshot with the base and result digests. A damaged or stale snapshot falls back to the previous JSON. The normal final save replaces the JSON and retires the snapshot. If you roll back, older versions can read the JSON but ignore interim progress.
+
+## Build and verify
+
+The release uses [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) for Linux x64 with Clang from Zig 0.15.2 targeting x86_64-unknown-linux-gnu. Set BLOOD_SDK to the extracted SDK directory and BLOOD_CC to your Clang executable. From the repository root run the following commands.
+
+```sh
+mkdir -p artifacts/friends
+(cd native/blood && "$BLOOD_SDK/blood" check && "$BLOOD_SDK/blood" build checkpoint.main --release --opt 3 --lto full -o ../../artifacts/friends/federation-pack)
+dotnet build PlexPlugin/Jellyfin.Plugin.FederationPlex.csproj -c Release --no-incremental
+dotnet build Tests -c Release -p:BuildProjectReferences=false
+mkdir -p Tests/bin/Release/net10.0/native/linux-x64
+cp artifacts/friends/federation-pack Tests/bin/Release/net10.0/native/linux-x64/
+dotnet test Tests --no-build -c Release
+FEDERATION_BLOOD_CHECKPOINTS=1 FEDERATION_TEST_BLOOD=1 dotnet test Tests --no-build -c Release
+python3 scripts/package_friends.py artifacts/friends/federation-pack "$BLOOD_SDK"
+python3 scripts/release_prepare.py verify 1.2.0 artifacts/friends/release/Jellyfin.Federation.zip
+```
+
+The build compiles the version-matched Plex integration separately. Companion is unchanged. The verifier checks the release archive against the build, the catalog and the pinned helper and notice hashes in SHA256SUMS. The packager refuses to replace a published catalog checksum with a different build.

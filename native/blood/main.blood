@@ -1,0 +1,18 @@
+namespace checkpoint
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let input = std.bytes.Bytes.with_capacity(262144)
+        loop {
+            let n = std.sys.Stdio.read_in_max(mut input, 262144 - input.len())?
+            if input.len() == 262144 || n == 0 {
+                if input.len() > 0 {
+                    let packed = std.compress.gzip.compress_level(input.view_of(), 1)
+                    std.sys.Stdio.write_out(packed)?
+                    input.clear()
+                }
+                if n == 0 { break }
+            }
+        }
+    }
+}

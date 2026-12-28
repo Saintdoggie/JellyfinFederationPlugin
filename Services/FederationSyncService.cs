@@ -64,8 +64,11 @@ namespace Jellyfin.Plugin.Federation.Services
         // set these to zero.
         internal TimeSpan[] RetryDelays { get; set; } = { TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(10) };
 
-        // During a long download the cache file is also written every this many
-        // batches, so a restart in the middle loses little.
+        // At each interval, save the first chunk, then at least every five
+        // chunks or on the first boundary after ten seconds on slower links.
+        internal static bool CheckpointDue(int imported, int saved, int interval, TimeSpan elapsed)
+            => saved == 0 || imported / interval - saved / interval >= 5 || elapsed >= TimeSpan.FromSeconds(10);
+
         internal int SaveEveryBatches { get; set; } = 20;
 
         // A friend's change notice starts a sync of that friend at most this often.
@@ -154,18 +157,21 @@ namespace Jellyfin.Plugin.Federation.Services
         /// False when a sync is already running.
         /// </summary>
         public bool TryStartSyncAll(CancellationToken stoppingToken)
+            => TryStartBackgroundSync(null, stoppingToken);
+
+        internal bool TryStartBackgroundSync(string? serverId, CancellationToken stoppingToken)
         {
-            if (Status.Running || _syncLock.CurrentCount == 0)
+            if (_syncLock.CurrentCount == 0 || !Status.TryMarkPending())
             {
                 return false;
             }
 
-            Status.MarkPending();
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await SyncAllAsync(stoppingToken).ConfigureAwait(false);
+                    if (serverId == null) await SyncAllAsync(stoppingToken).ConfigureAwait(false);
+                    else await SyncServerAsync(serverId, stoppingToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -2582,6 +2588,8 @@ namespace Jellyfin.Plugin.Federation.Services
 
             var total = plan.Keep.Count;
             var imported = 0;
+            var saved = 0;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             var checkpoint = Math.Max(1, SaveEveryBatches) * Math.Clamp(IdsBatchSize, 1, 100);
             try
             {
@@ -2651,10 +2659,17 @@ namespace Jellyfin.Plugin.Federation.Services
                     // batch grows quadratically. Copy at disk checkpoints instead.
                     var previous = imported;
                     imported += items.Count;
-                    if (imported / checkpoint != previous / checkpoint)
+                    if (imported / checkpoint != previous / checkpoint
+                        && CheckpointDue(imported, saved, checkpoint, clock.Elapsed))
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         _cache.SetSyncIndex(plan.Key, CopyOf(plan.Next));
-                        await _cache.SaveAsync(cancellationToken).ConfigureAwait(false);
+                        if (_cache.SaveCheckpoint())
+                        {
+                            saved = imported;
+                            clock.Restart();
+                            Status.Update(statusKey, s => s.Checkpointed = s.Downloaded);
+                        }
                     }
                 }
             }

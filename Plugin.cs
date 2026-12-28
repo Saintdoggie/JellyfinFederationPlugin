@@ -428,6 +428,8 @@ namespace Jellyfin.Plugin.Federation
                     && File.Exists(customCachePath))
                 {
                     File.Delete(customCachePath);
+                    File.Delete(customCachePath + ".progress");
+                    File.Delete(customCachePath + ".progress.tmp");
                     _logger.LogInformation("[Federation] Plugin uninstall: deleted custom cache file {Path}", customCachePath);
                 }
             }

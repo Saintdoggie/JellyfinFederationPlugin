@@ -58,7 +58,7 @@ def prepare(old, new, notes):
     require(versions[0]['version'] in (old, old + '.0'), 'Unexpected current manifest version')
     require(all(v['version'] not in (new, new + '.0') for v in versions), 'Duplicate release')
     versions.insert(0, dict(version=new + '.0', changelog=notes, targetAbi='12.0.0.0', timestamp=ts,
-                            sourceUrl=f'https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/{new}/Jellyfin.Federation.zip',
+                            sourceUrl=f'https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/{new}/Jellyfin.Federation.zip',
                             checksum='CHECKSUM_PENDING'))
     edits['manifest.json'] = encode(manifest)
     originals = {name: Path(name).read_bytes() for name in edits}
@@ -81,10 +81,18 @@ def archive(tag, filename, update):
     require(entry['version'] == tag + '.0' and entry['sourceUrl'].endswith(f'/download/{tag}/Jellyfin.Federation.zip'), 'Wrong manifest target')
     expected = {'Jellyswarrm-MIT.txt', 'logo.png', 'meta.json', 'Jellyfin.Plugin.Federation.dll', 'native/LICENSE-msquic.txt',
                 'native/linux-x64/libmsquic.so.2', 'native/linux-arm64/libmsquic.so.2'}
+    expected.add('LICENSE')
+    pinned = {}
+    for line in Path('native/blood/SHA256SUMS').read_text().splitlines():
+        digest, name = line.split()
+        pinned[name] = digest
+    expected.update(pinned)
     with zipfile.ZipFile(filename) as z:
         require(sorted(z.namelist()) == sorted(expected) and z.testzip() is None, 'Unexpected package contents')
         require(json.loads(z.read('meta.json'))['version'] == tag + '.0', 'Wrong archive version')
-        for name in expected:
+        for name, sha in pinned.items():
+            require(hashlib.sha256(z.read(name)).hexdigest() == sha, f'Unverified helper file {name}')
+        for name in expected - pinned.keys():
             source = Path('bin/Release/net10.0') / name if name.endswith('.dll') else Path(name)
             require(z.read(name) == source.read_bytes(), f'Archive differs from {source}')
     digest = hashlib.md5(Path(filename).read_bytes()).hexdigest()

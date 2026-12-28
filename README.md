@@ -10,9 +10,19 @@ show up in yours and play from their server, with no copying or syncing of files
 This is NOT true federation: it does not connect you to unknown public Jellyfin servers. You only
 connect with servers whose admins you send a friend request to (or accept one from).
 
-First stable core release: **1.0.0** for Jellyfin 12. Optional direct links and private sharing remain previews.
+Current release: **1.2.0** for Jellyfin 12. [Download the release](https://github.com/CrankyVase/JellyfinFederationPlugin/releases/tag/1.2.0) or [install through Jellyfin](#installation).
 
-### Upgrading to 1.0
+## Get started
+
+1. Open **Dashboard → Plugins → Federation** and choose **Add a friend**. Both admins approve the connection and decide which libraries to share.
+2. In **Libraries**, pick the libraries you want. Review suggested matches and choose **Save library choices**.
+3. Watch from the usual Movies and Shows screens. You can close the dashboard during a sync.
+
+If an import stops, choose **Review libraries** and retry just that friend. Saved progress survives a restart. **Troubleshooting → Full resync** clears and rebuilds a library, so try a normal retry first.
+
+The built-in compressor works automatically. [Optional Blood compression and build instructions](native/blood/README.md) are available for Linux x64.
+
+### Upgrading to 1.2
 
 Back up the Jellyfin configuration, database and Federation plugin data before upgrading. Install the new version, restart Jellyfin and check the last successful sync for each library. For rollback, stop Jellyfin and restore the previous plugin and matching backup together.
 
@@ -64,7 +74,7 @@ Most features can be switched off under the plugin's Advanced tab.
 
 ## Requirements
 
-- Jellyfin 12.x for the current release (1.1.0, built for .NET 10).
+- Jellyfin 12.x for the current release (1.2.0, built for .NET 10).
 - Jellyfin 10.11.x: use 0.0.135 (the last 10.11 build). The 12.x plugin cannot load on 10.11.
 - Your server must be reachable by your friends (port forwarding to your own domain, or Tailscale
   with Funnel; the Friends tab helps set this up).
@@ -72,19 +82,17 @@ Most features can be switched off under the plugin's Advanced tab.
 ## Installation
 
 1. In Jellyfin, go to Dashboard → Plugins → Repositories and add:
-   `https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/manifest.json`
+   `https://raw.githubusercontent.com/CrankyVase/JellyfinFederationPlugin/master/manifest.json`
 2. Install the **Jellyfin Federation** plugin from the catalog.
 3. Restart Jellyfin, then open Dashboard → Plugins → Federation.
-4. For Plex or Companion features, also download `Jellyfin.Plugin.Federation.Plex-1.1.0.zip`
-   from the same release and follow [the add-in installation guide](Plex/INSTALL.md). Existing
-   Plex users must install the matching add-in when upgrading; ordinary Jellyfin-only users do not.
+4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-1.2.0.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
 
 Existing friend connections and settings are kept when you update. Plex settings and cached titles
 are also retained while the add-in is absent, but those sources cannot refresh or play until it is installed.
 
 ## Adding a friend
 
-1. Open the **Friends** tab and choose **Create new friend request**.
+1. Open the **Friends** tab and choose **Add a friend**.
 2. Enter your friend's server address and pick what they can see of your library.
 3. Send the request. Once your friend accepts it on their server, both servers add each other
    automatically and their titles appear after the first sync.
