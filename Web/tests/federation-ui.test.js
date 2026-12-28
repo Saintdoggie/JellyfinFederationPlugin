@@ -3734,3 +3734,47 @@ test('admin browsing polls downloads once at startup, then skips idle, settings 
     assert.equal(count(), 2);
   } finally { w.close(); }
 });
+
+test('large favorites use bounded requests and retain good rows when one batch fails', async () => {
+  const ids = Array.from({length: 600}, (_, i) => (i + 1).toString(16).padStart(32, '0'));
+  const sections = Array.from({length: 10}, (_, i) => ({
+    serverId: 's'+i, name: 'Friend '+i, itemIds: ids.slice(60*i,60*i+60)
+  }));
+  const { dom } = makeFavoritesWindow(sections, []);
+  try {
+    const batches = [];
+    let inFlight = 0, peak = 0;
+    dom.window.ApiClient.getItems = async (uid, q) => {
+      const part = q.Ids.split(',');
+      const index = batches.length;
+      batches.push(part);
+      peak = Math.max(peak, ++inFlight);
+      await settle();
+      --inFlight;
+      if (index === 1) throw new Error('Temporary failure');
+      return { Items: part.slice().reverse().map(Id => ({ Id, Name: Id, Type:'Movie', ImageTags:{} })) };
+    };
+    await settleMany(18);
+    assert.equal(peak, 2);
+    assert.deepEqual(batches.flat(), ids);
+    assert.ok(batches.every(part => encodeURIComponent(part.join(',')).length < 4000));
+    const displayed = [...dom.window.document.querySelectorAll('.federation-fav-card')].map(a => a.dataset.id);
+    assert.deepEqual(displayed, ids.filter(id => !batches[1].includes(id)));
+  } finally { dom.window.close(); }
+});
+
+test('changing users stops queued requests and discards in-flight favorites', async () => {
+  const ids = Array.from({length: 400}, (_, i) => 'film'+i);
+  const { dom, setUser } = makeFavoritesWindow([{serverId:'s',name:'Friend',itemIds:ids}], []);
+  try {
+    const releases = [];
+    dom.window.ApiClient.getItems = () => new Promise(resolve => releases.push(resolve));
+    await settleMany();
+    assert.equal(releases.length, 2);
+    setUser('');
+    releases.forEach(resolve => resolve({Items:[{Id:'film0', Name:'Previous viewer', Type:'Movie'}]}));
+    await settleMany();
+    assert.equal(releases.length, 2);
+    assert.equal(dom.window.document.querySelectorAll('.federation-fav-card').length, 0);
+  } finally { dom.window.close(); }
+});

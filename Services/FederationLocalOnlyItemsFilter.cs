@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Data.Enums;
 using MediaBrowser.Controller.Entities;
@@ -70,7 +71,7 @@ namespace Jellyfin.Plugin.Federation.Services
         internal static void ResetMemo()
         {
             Memo.Clear();
-            _unavailableMemo = default;
+            Volatile.Write(ref _unavailableMemo, new UnavailableSnapshot());
             lock (CoverGate) _coverMemo = null;
         }
 
@@ -256,7 +257,10 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <summary>Test seam: the library id of a catalogue entry.</summary>
         internal Func<FederatedCacheEntry, Guid>? ItemIdOf { get; set; }
 
-        private static (DateTime AtUtc, Guid[] Ids) _unavailableMemo;
+        private sealed record UnavailableSnapshot(FederationItemCache? Cache = null, DateTime Until = default,
+            HashSet<string>? Live = null, Guid[]? Ids = null);
+
+        private static UnavailableSnapshot _unavailableMemo = new();
 
         // Only look at this Jellyfin's image store. A primary tag from upstream
         // can mean a video still or an image that failed to download. Never fetch
@@ -306,8 +310,15 @@ namespace Jellyfin.Plugin.Federation.Services
                 foreach (var entry in cache.GetEntriesForAvailability())
                 {
                     if (entry.ItemType is not ("Movie" or "Series")) continue;
-                    var sources = entry.GetSourcesSnapshot();
-                    if (sources.Length == 0 || !sources.All(s => flex.Contains(s.ServerId))) continue;
+                    if (entry.SingleSource() is { } only)
+                    {
+                        if (!flex.Contains(only.ServerId)) continue;
+                    }
+                    else
+                    {
+                        var sources = entry.GetSourcesSnapshot();
+                        if (sources.Length == 0 || !sources.All(s => flex.Contains(s.ServerId))) continue;
+                    }
                     var id = idOf(entry);
                     if (!primary.Contains(id)) ids.Add(id);
                 }
@@ -323,34 +334,60 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         internal Guid[] UnavailableItemIds()
         {
-            var now = DateTime.UtcNow;
-            var memo = _unavailableMemo;
-            if (memo.Ids != null && now - memo.AtUtc < UnavailableLife)
-            {
-                return memo.Ids;
-            }
-
+            var memo = Volatile.Read(ref _unavailableMemo);
             var config = Settings();
             var cache = CacheOverride ?? _federation?.Cache;
-            var idOf = ItemIdOf ?? (_federation == null ? null : new Func<FederatedCacheEntry, Guid>(_federation.ComputeItemId));
-            if (config == null || cache == null || idOf == null)
+            if (cache == null || config?.RemoteServers is not { Count: > 0 } servers)
+                return Array.Empty<Guid>();
+
+            // Recheck availability before reusing a list. In the common all-live
+            // case no ID sets, closures or catalog snapshots are needed.
+            HashSet<string>? live = null, seen = null;
+            for (int i = 0; i < servers.Count; i++)
             {
+                var server = servers[i];
+                if (string.IsNullOrEmpty(server.Id)) continue;
+                if (live == null)
+                {
+                    if (server.Enabled && !IsOffline(server.Id)) continue;
+                    live = new(StringComparer.OrdinalIgnoreCase);
+                    for (int n = 0; n < i; n++)
+                        if (!string.IsNullOrEmpty(servers[n].Id)) live.Add(servers[n].Id);
+                    seen = new(live, StringComparer.OrdinalIgnoreCase) { server.Id };
+                    continue;
+                }
+                if (seen!.Add(server.Id) && server.Enabled && !IsOffline(server.Id)) live.Add(server.Id);
+            }
+
+            if (live == null || live.Count == seen!.Count)
+            {
+                if (memo.Cache == cache) Interlocked.CompareExchange(ref _unavailableMemo, new UnavailableSnapshot(), memo);
                 return Array.Empty<Guid>();
             }
 
-            var servers = (config.RemoteServers ?? new List<Configuration.RemoteServer>())
-                .Where(s => !string.IsNullOrEmpty(s.Id))
-                .GroupBy(s => s.Id, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(g => g.Key, g => g.First().Enabled && !IsOffline(g.Key), StringComparer.OrdinalIgnoreCase);
-            var ids = servers.Values.All(live => live)
-                ? Array.Empty<Guid>()
-                : cache.GetEntriesForAvailability()
-                    .Where(entry => !entry.GetSourcesSnapshot().Any(source => servers.TryGetValue(source.ServerId, out var live) && live))
-                    .Select(idOf)
-                    .Distinct()
-                    .ToArray();
-            _unavailableMemo = (now, ids);
+            var now = DateTime.UtcNow;
+            if (memo.Cache == cache && memo.Until > now && memo.Ids != null && live.SetEquals(memo.Live!))
+                return memo.Ids;
+
+            var idOf = ItemIdOf ?? (_federation == null ? null : new Func<FederatedCacheEntry, Guid>(_federation.ComputeItemId));
+            if (idOf == null) return Array.Empty<Guid>();
+            var unavailable = new HashSet<Guid>();
+            foreach (var entry in cache.GetEntriesForAvailability())
+                if (!HasSourceOn(entry, live)) unavailable.Add(idOf(entry));
+            var ids = unavailable.ToArray();
+            // A sync can invalidate the memo while we are scanning. Never put a
+            // stale result back after a reset or overwrite a newer scan.
+            Interlocked.CompareExchange(ref _unavailableMemo, new UnavailableSnapshot(cache, now + UnavailableLife, live, ids), memo);
             return ids;
+        }
+
+        private static bool HasSourceOn(FederatedCacheEntry entry, HashSet<string> servers)
+        {
+            if (servers.Count == 0) return false;
+            if (entry.SingleSource() is { } only) return servers.Contains(only.ServerId);
+            foreach (var source in entry.GetSourcesSnapshot())
+                if (servers.Contains(source.ServerId)) return true;
+            return false;
         }
 
         /// <summary>True when an ExcludeItemTags value (comma or pipe separated) names the federated tag.</summary>
@@ -420,7 +457,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 var entry = key != null
                     ? cache.GetEntryByKey(key)
                     : OwnedTitleFriendCopies.Listed(config) ? OwnedTitleFriendCopies.FindEntry(cache, config, item) : null;
-                if (entry != null && entry.GetSourcesSnapshot().Any(s => serverIds.Contains(s.ServerId)))
+                if (entry != null && HasSourceOn(entry, serverIds))
                 {
                     result.Add(item.Id);
                 }

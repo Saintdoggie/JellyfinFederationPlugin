@@ -643,6 +643,13 @@ namespace Jellyfin.Plugin.Federation.Services
         public bool HoldsRemoteItem(string mappingName, string serverId, Guid remoteItemId)
             => FindExact(serverId, remoteItemId, out _)?.MappingName.Equals(mappingName, StringComparison.OrdinalIgnoreCase) == true;
 
+        // A matching remote hash alone cannot detect another friend's copy
+        // overwriting the local metadata. Recheck the actual stored entry.
+        internal bool MatchesImport(string mapping, string type, string serverId, Guid id, long stamp)
+            => stamp != 0 && FindExact(serverId, id, out _) is { } entry
+                && entry.MappingName.Equals(mapping, StringComparison.OrdinalIgnoreCase)
+                && entry.ItemType == type && entry.ImportStamp(serverId, id) == stamp;
+
         private void RemoveSyncIndexes(string mappingName)
         {
             var prefix = mappingName + "|";
@@ -1215,6 +1222,23 @@ namespace Jellyfin.Plugin.Federation.Services
         }
 
         /// <summary>
+        /// Captures metadata ownership for the next daily check. No proof
+        /// is recorded for an ambiguous, linked or incompletely imported item.
+        /// </summary>
+        internal long ImportStamp(string serverId, Guid remoteItemId)
+        {
+            lock (_sync)
+            {
+                return Sources.Count == 1 && PrimarySourceIndex == 0
+                    && Sources[0].ServerId == serverId && Sources[0].RemoteItemId == remoteItemId
+                    && string.IsNullOrEmpty(Sources[0].LinkedRevision)
+                    && !string.IsNullOrWhiteSpace(Metadata.Name)
+                    && ProgressSplitUtc == null && ProgressPrunes == null
+                    ? LastRefreshedUtc.Ticks : 0;
+            }
+        }
+
+        /// <summary>
         /// Checks source membership while holding the entry lock.
         /// </summary>
         internal bool HasSource(string serverId, Guid remoteItemId)
@@ -1692,8 +1716,11 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <summary>Receiver settings the stored results depend on; a change discards them.</summary>
         public string Context { get; set; } = string.Empty;
 
-        /// <summary>When every title was last fetched in full; older than a day means fetch all again.</summary>
+        /// <summary>Last full detail fetch. Daily reviews never advance this timestamp.</summary>
         public DateTime FullRefreshUtc { get; set; }
+
+        /// <summary>Last daily review which had to fetch details for uncertain entries.</summary>
+        public DateTime? ReviewedUtc { get; set; }
 
         public Dictionary<Guid, SyncIndexItem> Items { get; set; } = new();
     }
@@ -1702,6 +1729,11 @@ namespace Jellyfin.Plugin.Federation.Services
     {
         /// <summary>The friend's hash of the title as it was last fetched.</summary>
         public string H { get; set; } = string.Empty;
+
+        /// <summary>Local refresh timestamp at import. Absent in old snapshots and for ambiguous copies.</summary>
+        [JsonPropertyName("T")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public long ImportTicks { get; set; }
 
         /// <summary>The title was fetched and deliberately not imported (filtered or not owned).</summary>
         public bool Skip { get; set; }

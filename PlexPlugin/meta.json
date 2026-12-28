@@ -5,8 +5,8 @@
   "overview": "Adds Plex catalogs, Companion connections, Plex metadata and guided imports, and .strm export to Jellyfin Federation. Requires the Jellyfin Federation plugin at exactly the same version; Jellyfin friends do not need it.",
   "owner": "Angablade",
   "category": "General",
-  "version": "1.3.0.0",
-  "changelog": "Optional Plex integration for Federation 1.3.0.",
+  "version": "1.4.0.0",
+  "changelog": "Optional Plex integration for Federation 1.4.0.",
   "targetAbi": "12.0.0.0",
-  "timestamp": "2026-12-28T18:35:25Z"
+  "timestamp": "2026-12-28T18:48:08Z"
 }

@@ -5,9 +5,9 @@
   "overview": "The Jellyfin Federation Plugin allows you to create a unified media library by aggregating content from multiple remote Jellyfin servers. Stream content from any server without file synchronization.",
   "owner": "Angablade",
   "category": "General",
-  "version": "1.3.0.0",
-  "changelog": "Basic and Advanced settings, lighter idle polling, smaller repeat syncs between updated friends and Android static video playback from the owner. Existing connections and settings are retained. Includes the optional Rust and Blood checkpoint helper.",
+  "version": "1.4.0.0",
+  "changelog": "Lighter daily checks for unchanged libraries, faster catalog updates, phone navigation for every dashboard section and direct shortcuts to advanced settings. All existing settings remain available.",
   "targetAbi": "12.0.0.0",
-  "timestamp": "2026-12-28T18:35:25Z",
+  "timestamp": "2026-12-28T18:48:08Z",
   "imageUrl": "https://raw.githubusercontent.com/CrankyVase/JellyfinFederationPlugin/master/logo.png"
 }

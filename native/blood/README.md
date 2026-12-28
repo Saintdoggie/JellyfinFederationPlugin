@@ -26,7 +26,7 @@ cp artifacts/friends/federation-pack Tests/bin/Release/net10.0/native/linux-x64/
 dotnet test Tests --no-build -c Release
 FEDERATION_BLOOD_CHECKPOINTS=1 FEDERATION_TEST_BLOOD=1 dotnet test Tests --no-build -c Release
 python3 scripts/package_friends.py artifacts/friends/federation-pack "$BLOOD_SDK"
-python3 scripts/release_prepare.py verify 1.3.0 artifacts/friends/release/Jellyfin.Federation.zip
+python3 scripts/release_prepare.py verify 1.4.0 artifacts/friends/release/Jellyfin.Federation.zip
 ```
 
 The build compiles the version-matched Plex integration separately. Companion is unchanged. The verifier checks the release archive against the build, the catalog and the pinned helper and notice hashes in SHA256SUMS. The packager refuses to replace a published catalog checksum with a different build.

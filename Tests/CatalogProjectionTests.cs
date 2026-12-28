@@ -10,6 +10,87 @@ namespace Jellyfin.Plugin.Federation.Tests;
 public sealed class CatalogProjectionTests
 {
     [Fact]
+    public void AddingOrHidingOneEarlyCardDoesNotRecomputeEveryFollowingLocalId()
+    {
+        var projection = new CatalogProjection();
+        var server = new RemoteServer { Id = "source", Enabled = true, Name = "Room" };
+        FederatedCacheEntry New() => new() { Key = Guid.NewGuid().ToString("N"), Sources = [new() { ServerId = server.Id }] };
+        var cards = new List<FederatedCacheEntry>();
+        for (var n = 0; n < 1000; n++) cards.Add(New());
+        var hidden = new HashSet<string>();
+        var calls = 0;
+        CatalogProjection.Snapshot Poll() => projection.Read(cards, [server], _ => ServerReachability.Online,
+            c => { calls++; return Guid.Parse(c.Key); }, hidden);
+        var start = Poll();
+        Assert.Equal(1000, calls);
+        var added = New();
+        cards.Insert(1, added);
+        var extended = Poll();
+        Assert.Equal(1001, calls);
+        Assert.Equal(1001, extended.Items.Count);
+        Assert.False(start.Items.ContainsKey(added.Key));
+        hidden.Add(added.Key);
+        var reduced = Poll();
+        Assert.Equal(1001, calls);
+        Assert.Equal(1000, reduced.Items.Count);
+        Assert.DoesNotContain(added.Key, reduced.Items.Keys);
+        Assert.Same(reduced, Poll());
+        cards[20].ItemType = "Series";
+        Assert.NotEqual(reduced.Tag, Poll().Tag);
+        Assert.Equal(1002, calls);
+    }
+
+    [Fact]
+    public void ChangedSecondaryAvailabilityOnlyUpdatesCountsAndStillChecksEveryFallback()
+    {
+        var projection = new CatalogProjection();
+        var first = new RemoteServer { Id = "a", Enabled = true, Name = "First" };
+        var second = new RemoteServer { Id = "b", Enabled = true, Name = "Second" };
+        var id = Guid.NewGuid();
+        var card = new FederatedCacheEntry { Key = "movie", Sources = [new() { ServerId = "a" }, new() { ServerId = "b" }] };
+        var states = new Dictionary<string, ServerReachability> { ["a"] = ServerReachability.Online, ["b"] = ServerReachability.Online };
+        CatalogProjection.Snapshot Poll() => projection.Read([card], [first, second], host => states[host], _ => id);
+        var before = Poll();
+        Assert.Equal(first.Name, before.Items[id.ToString("N")]);
+        states["b"] = ServerReachability.Offline;
+        var after = Poll();
+        Assert.Equal(1, after.OfflineSources);
+        Assert.NotEqual(before.Tag, after.Tag);
+        Assert.Same(before.Items, after.Items);
+        Assert.Same(before.UnavailableIds, after.UnavailableIds);
+        states["b"] = ServerReachability.Online;
+        states["a"] = ServerReachability.Unknown;
+        Assert.Equal("Second", Poll().Items[id.ToString("N")]);
+        second.Enabled = false;
+        Assert.Equal("First", Poll().Items[id.ToString("N")]);
+        first.Enabled = false;
+        Assert.Equal(id.ToString("N"), Assert.Single(Poll().UnavailableIds));
+    }
+
+    [Fact]
+    public void AnOlderSlowScanCannotReplaceANewerPublishedSnapshot()
+    {
+        var projection = new CatalogProjection();
+        var peer = new RemoteServer { Id = "a", Enabled = true, Name = "Room" };
+        var card = new FederatedCacheEntry { Key = "movie", Sources = [new() { ServerId = "a" }] };
+        var id = Guid.NewGuid();
+        CatalogProjection.Snapshot Poll() => projection.Read([card], [peer], _ => ServerReachability.Online, _ => id);
+        CatalogProjection.Snapshot? updated = null;
+        var slow = projection.Read([card], [peer], _ => ServerReachability.Offline, _ =>
+        {
+            updated = Poll();
+            return id;
+        });
+        Assert.Empty(slow.Items);
+        Assert.NotNull(updated);
+        Assert.Same(updated, Poll());
+        var stop = new System.Threading.CancellationToken(canceled: true);
+        Assert.Throws<OperationCanceledException>(() => projection.Read([], [peer], _ => ServerReachability.Online,
+            _ => id, cancellationToken: stop));
+        Assert.Same(updated, Poll());
+    }
+
+    [Fact]
     public void UnchangedPollSkipsIdGenerationAndRevalidatesSourceAndVisibilityChanges()
     {
         var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);

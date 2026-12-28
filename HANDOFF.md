@@ -35,7 +35,11 @@ Compatible native clients receive the signed proxy playback address on the recei
 
 The two-server fixture covers HEVC with TrueHD and DTS, 4K original-file delivery, nonzero byte ranges and Moonfin Android TV and tvOS request patterns. Re-run the high-bitrate path with `FEDERATION_QA_4K_TRANSPORT=1 FEDERATION_QA_NATIVE_AUDIO=truehd python3 scripts/federation_peer_smoke.py`. Actual living-room playback and WAN buffering still need verification.
 
-## State right now (2026-11-29)
+## State right now (2026-12-28, CrankyVase fork)
+
+Version 1.4.0 keeps the 1.3 import format key for compatible upgrades. If the import interpretation changes, bump the version inside SyncContext. Changes to labels, navigation or the plugin assembly alone should not force a full import. IndexReviewTests cover the daily selective review, weekly full pass, clock changes and legacy stamps. PeerIndexHashCacheTests cover bounded admission when scans cross the cache limit. The 1.4.0 package and repository belong to CrankyVase. Companion has its own release process and remains unchanged.
+
+## Previous state (2026-11-29)
 
 - 0.0.233 adds private Flex sources to 0.0.232: source addresses are encrypted
   in saved configuration, hidden from the dashboard's sanitized APIs and excluded

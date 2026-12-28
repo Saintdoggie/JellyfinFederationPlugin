@@ -3825,15 +3825,36 @@
         if (!ids.size || !window.ApiClient || typeof window.ApiClient.getItems !== 'function') {
           return { sections: sections, items: [] };
         }
-        return Promise.resolve(window.ApiClient.getItems(user, {
-          Ids: Array.from(ids).join(','),
-          Fields: 'PrimaryImageAspectRatio,MediaSourceCount',
-          EnableUserData: true,
-          EnableImageTypes: 'Primary',
-          ImageTypeLimit: 1,
-          EnableTotalRecordCount: false
-        })).then(function (result) {
-          return { sections: sections, items: (result && result.Items) || [] };
+        // Large groups can exceed the request-line limit with one Ids query.
+        // Only two requests run at once. Rows are rendered in the original
+        // section order, even when the second request finishes first.
+        var pending = Array.from(ids);
+        var position = 0;
+        var found = [];
+        var partial = false;
+        function readNext() {
+          if (!current() || position >= pending.length) { return; }
+          var part = pending.slice(position, position + 96);
+          position += part.length;
+          return Promise.resolve().then(function () {
+            if (!current()) { return; }
+            return window.ApiClient.getItems(user, {
+              Ids: part.join(','),
+              Fields: 'PrimaryImageAspectRatio,MediaSourceCount',
+              EnableUserData: true,
+              EnableImageTypes: 'Primary',
+              ImageTypeLimit: 1,
+              EnableTotalRecordCount: false
+            });
+          }).then(function (result) {
+            if (!current()) { return; }
+            if (result && Array.isArray(result.Items)) {
+              result.Items.forEach(function (item) { if (item && item.Id) { found.push(item); } });
+            } else { partial = true; }
+          }).catch(function () { partial = true; }).then(readNext);
+        }
+        return Promise.all([readNext(), readNext()]).then(function () {
+          return { sections: sections, items: found, partial: partial };
         });
       })
       .then(function (result) {
@@ -3852,7 +3873,7 @@
         } else {
           feed.html = friendRowsHtml(feed, result.sections, items, serverId);
         }
-        feed.next = Date.now() + feed.ttl;
+        feed.next = Date.now() + (result.partial ? 30000 : feed.ttl);
       })
       .catch(function () {
         if (current()) { feed.next = Date.now() + 30000; }

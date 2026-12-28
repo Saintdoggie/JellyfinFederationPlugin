@@ -68,13 +68,8 @@ namespace Jellyfin.Plugin.Federation.Api
         // Title-list hashes remembered per item with the Etag (a fingerprint of the
         // item's last-saved time) they were computed for, so an unchanged sync
         // does not rebuild every item's full details. Recomputed after
-        // IndexHashLifetime anyway, for changes Jellyfin saves without touching
-        // that time; the receiving side also fetches everything once a day.
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, (string Etag, string Hash, DateTime Computed)> IndexHashes = new();
-
-        private static readonly TimeSpan IndexHashLifetime = TimeSpan.FromHours(6);
-
-        private const int IndexHashCapacity = 500_000;
+        // six hours even when Jellyfin saves a change without touching it.
+        private static readonly PeerIndexHashCache IndexHashes = new();
 
         /// <summary>Every item id a sync query matches, sorted, with each item's Etag when Jellyfin reported one.</summary>
         private sealed record StableOrder(IReadOnlyList<Guid> Ids, IReadOnlyDictionary<Guid, string> Etags);
@@ -5181,11 +5176,9 @@ namespace Jellyfin.Plugin.Federation.Api
                     {
                         var id = stableOrder[rawCursor + offset];
                         if (useRememberedHashes && stable!.Etags.TryGetValue(id, out var etag)
-                            && IndexHashes.TryGetValue(id, out var known)
-                            && string.Equals(known.Etag, etag, StringComparison.Ordinal)
-                            && now - known.Computed < IndexHashLifetime)
+                            && IndexHashes.TryGet(id, etag, now, out var known))
                         {
-                            rows.Add((id, null, known.Hash));
+                            rows.Add((id, null, known));
                         }
                         else
                         {
@@ -5298,12 +5291,7 @@ namespace Jellyfin.Plugin.Federation.Api
                                 var hash = PeerCatalogWire.ItemHash(compactable);
                                 if (!fromLink && useRememberedHashes && stable!.Etags.TryGetValue(itemGuid, out var etag))
                                 {
-                                    if (IndexHashes.Count >= IndexHashCapacity)
-                                    {
-                                        IndexHashes.Clear();
-                                    }
-
-                                    IndexHashes[itemGuid] = (etag, hash, now);
+                                    IndexHashes.Remember(itemGuid, etag, hash, now);
                                 }
 
                                 indexItems!.Add((itemGuid, hash));

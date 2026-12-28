@@ -125,11 +125,13 @@ namespace Jellyfin.Plugin.Federation.Services
         }
 
         /// <summary>
-        /// Stored per-title hashes are trusted for at most this long; then every
-        /// title is fetched again. A backstop for anything the hashes cannot see,
-        /// such as an entry another friend's copy of the same title updated.
+        /// Every sync checks the entire visible index. At 24 hours re-fetch
+        /// anything whose local metadata we cannot verify, and at seven days
+        /// rebuild every detail even when the peer's hashes still agree.
         /// </summary>
-        internal static readonly TimeSpan IndexFullRefreshInterval = TimeSpan.FromHours(24);
+        internal static readonly TimeSpan IndexReviewInterval = TimeSpan.FromDays(1);
+        internal static readonly TimeSpan IndexFullRefreshInterval = TimeSpan.FromDays(7);
+        internal TimeProvider IndexClock { get; set; } = TimeProvider.System;
 
         /// <summary>
         /// Gets the outcome of the most recent sync, or null if none has finished
@@ -2423,18 +2425,31 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var context = SyncContext(mapping, server, config, mediaType);
-            var now = DateTime.UtcNow;
-            var trusted = stored != null
+            var now = IndexClock.GetUtcNow().UtcDateTime;
+            var reviewed = stored?.ReviewedUtc ?? stored?.FullRefreshUtc ?? DateTime.MinValue;
+            var filter = config.IncomingFilter;
+            // Preserve the daily full pass wherever local filtering or recovery
+            // can affect eligibility independently of the incoming title hash.
+            var dailyFull = _cache.DestructiveReconcileBlocked || server.IsThroughLink
+                || !string.IsNullOrWhiteSpace(filter?.MaxAllowedRating)
+                || filter?.AllowedItemTypes?.Count > 0 || filter?.BlockedTags?.Count > 0 || filter?.BlockedGenres?.Count > 0;
+            var trusted = stored != null && stored.FullRefreshUtc != default
                 && string.Equals(stored.Context, context, StringComparison.Ordinal)
-                && now - stored.FullRefreshUtc < IndexFullRefreshInterval
-                && now >= stored.FullRefreshUtc;
+                && now - stored.FullRefreshUtc < (dailyFull ? IndexReviewInterval : IndexFullRefreshInterval)
+                && now >= reviewed && reviewed >= stored.FullRefreshUtc;
+            var review = trusted && now - reviewed >= IndexReviewInterval;
             var plan = new IndexPlan
             {
                 Key = key,
                 MediaType = mediaType,
                 Index = index,
                 Full = !trusted,
-                Next = new SyncIndexSnapshot { Context = context, FullRefreshUtc = trusted ? stored!.FullRefreshUtc : now }
+                Next = new SyncIndexSnapshot
+                {
+                    Context = context,
+                    FullRefreshUtc = trusted ? stored!.FullRefreshUtc : now,
+                    ReviewedUtc = trusted ? stored!.ReviewedUtc : null
+                }
             };
 
             if (trusted)
@@ -2455,9 +2470,11 @@ namespace Jellyfin.Plugin.Federation.Services
                     && stored!.Items.TryGetValue(id, out var known)
                     && string.Equals(known.H, hash, StringComparison.Ordinal)
                     && !(known.Series is Guid series && changedSeries.Contains(series))
-                    && (known.Skip
-                        || (_cache.HoldsRemoteItem(mapping.LocalLibraryName, server.Id, id)
-                            && (known.Season is not Guid season || _cache.HoldsRemoteItem(mapping.LocalLibraryName, server.Id, season)))))
+                    && (known.Skip ? !review
+                        : (review ? _cache.MatchesImport(mapping.LocalLibraryName, mediaType, server.Id, id, known.ImportTicks)
+                                  : _cache.HoldsRemoteItem(mapping.LocalLibraryName, server.Id, id))
+                            && (known.Season is not Guid season || _cache.HoldsRemoteItem(mapping.LocalLibraryName, server.Id, season))
+                            && (!review || known.Series is not Guid parent || _cache.HoldsRemoteItem(mapping.LocalLibraryName, server.Id, parent))))
                 {
                     plan.Next.Items[id] = known;
                     if (!known.Skip)
@@ -2484,6 +2501,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
             }
 
+            // A review with no work must not dirty the entire JSON cache just
+            // to record a timestamp. Rechecking local stamps is cheap.
+            if (review && plan.ToFetch.Count > 0) plan.Next.ReviewedUtc = now;
             return new IndexPlanResult(true, plan);
         }
 
@@ -2630,7 +2650,7 @@ namespace Jellyfin.Plugin.Federation.Services
                                 continue;
                             }
 
-                            if (UpsertRemoteItem(mapping, remoteItem, server, config, seen) != null)
+                            if (UpsertRemoteItem(mapping, remoteItem, server, config, seen) is { } importedEntry)
                             {
                                 seen.Add(remoteItem.Id);
                                 total++;
@@ -2639,6 +2659,7 @@ namespace Jellyfin.Plugin.Federation.Services
                                 plan.Next.Items[remoteItem.Id] = new SyncIndexItem
                                 {
                                     H = hash,
+                                    ImportTicks = importedEntry.ImportStamp(server.Id, remoteItem.Id),
                                     Season = isEpisode ? remoteItem.SeasonId : null,
                                     Series = isEpisode ? remoteItem.SeriesId : isSong ? remoteItem.AlbumId : null
                                 };
@@ -2717,6 +2738,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             Context = snapshot.Context,
             FullRefreshUtc = snapshot.FullRefreshUtc,
+            ReviewedUtc = snapshot.ReviewedUtc,
             Items = new Dictionary<Guid, SyncIndexItem>(snapshot.Items)
         };
 
@@ -2728,7 +2750,9 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             var context = System.Text.Json.JsonSerializer.Serialize(new
             {
-                Version = typeof(FederationSyncService).Assembly.GetName().Version?.ToString(),
+                // Import format, independent of dashboard and playback releases.
+                // Bump when the way we materialize catalog metadata changes.
+                Version = "1.3.0.0",
                 mapping.MediaType,
                 ItemType = mediaType,
                 server.Priority,

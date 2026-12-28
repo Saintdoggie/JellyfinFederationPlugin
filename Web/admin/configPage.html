@@ -59,6 +59,20 @@
                    clean way to hook into. */
                 #federationConfigPage .fed-tabs { position:sticky; top:0; z-index:20; display:flex; flex-wrap:nowrap; gap:.35em; overflow-x:auto; overflow-y:hidden; overscroll-behavior-x:contain; scroll-padding-inline:.5em; scrollbar-width:none; -webkit-overflow-scrolling:touch; border:1px solid var(--fed-border-soft); border-radius:.8em; margin:0 0 1.4em; padding:.3em; background:var(--fed-surface); }
                 #federationConfigPage .fed-tabs::-webkit-scrollbar { display:none; }
+                #fedSectionNav, #fedSectionLog[hidden] { display:none; }
+                #federationConfigPage .fed-setting-jump { color:var(--fed-accent); background:none; border:0; padding:.3em 0; font:inherit; text-decoration:underline; text-underline-offset:.2em; cursor:pointer; }
+                @media (max-width:48em) {
+                    #fedSectionNav:not([hidden]) + #fedTabs { display:none; }
+                    #fedSectionNav:not([hidden]) { display:flex; align-items:center; position:sticky; top:0; z-index:20; gap:.55em; margin-bottom:1em; padding:.35em .45em .35em .8em; background:var(--fed-surface); border:1px solid var(--fed-border-soft); border-radius:.75em; }
+                    #fedSectionNav label { font-size:.88em; color:var(--fed-secondary); }
+                    #fedSectionPicker { flex:1; min-width:0; min-height:2.75em; color:var(--fed-text); background:var(--fed-surface-raised); border:1px solid var(--fed-border); border-radius:.5em; padding:.5em; font:inherit; font-weight:600; }
+                    #fedSectionLog { flex:none; background:none; border:0; font:inherit; font-size:.88em; font-weight:600; color:var(--fed-warn-text); min-height:3em; cursor:pointer; padding:.3em; }
+                    #federationConfigPage .fed-tabpanel { scroll-margin-block-start:4em; }
+                    #federationConfigPage .fed-tabpanel :is(select.emby-select,input.emby-input) { min-width:0; max-width:100%; }
+                    #federationConfigPage .fed-tabpanel :is(.inputContainer,.fed-input-container) > :is(label.inputLabel,label.fed-label) { display:block; }
+                    #federationConfigPage .fed-tabpanel :is(.fed-log-toolbar .fed-btn-group,.fed-log-toolbar) { flex-wrap:wrap; }
+                    #federationConfigPage #fedSettingsFilter::placeholder { font-size:.9em; }
+                }
                 #federationConfigPage .fed-tab-btn {
                     flex:1 0 auto; display:inline-flex; align-items:center; justify-content:center; gap:.55em; white-space:nowrap; background:transparent; border:0; border-radius:.55em;
                     color:var(--fed-secondary); font-family:inherit; font-size:.94em; font-weight:600;
@@ -783,6 +797,11 @@
                 only library choices keep a Save button, because saving them adds or
                 removes titles.
             -->
+            <div id="fedSectionNav" hidden>
+                <label for="fedSectionPicker">Section</label>
+                <select id="fedSectionPicker"></select>
+                <button type="button" id="fedSectionLog" data-fed-action="open-log" hidden></button>
+            </div>
             <div class="fed-tabs" id="fedTabs" role="tablist" aria-label="Federation">
                 <button id="fedTabFriends" aria-controls="fedPanelFriends" tabindex="0" is="emby-button" type="button" class="fed-tab-btn fed-tab-btn-active" data-fed-action="switch-tab" data-tab="friends" role="tab" aria-selected="true"><svg class="fed-nav-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M15 20v-2a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v2 M12 7a3.5 3.5 0 1 0-7 0a3.5 3.5 0 1 0 7 0 M16 4a3.5 3.5 0 0 1 0 6.5 M18 14a4.5 4.5 0 0 1 4 4.5V20"/></svg>Friends</button>
                 <button id="fedTabLibraries" aria-controls="fedPanelLibraries" tabindex="-1" is="emby-button" type="button" class="fed-tab-btn" data-fed-action="switch-tab" data-tab="libraries" role="tab" aria-selected="false"><svg class="fed-nav-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M4 4h4v16H4z M11 4v16 M15 5l3-1 4 15-3 1z"/></svg>Libraries</button>
@@ -878,7 +897,7 @@
                 <details class="fed-details" id="fedPoolsSection">
                     <summary>Pools <span class="fed-summary-hint">groups where every member shares with every other</span></summary>
                     <div class="fed-details-body">
-                        <p class="fieldDescription">Every server you invite must accept before it joins. To add a friend you already have, open Manage → Connection on that friend. Creating a pool needs this server set to Public under Settings → Advanced → Connection.</p>
+                        <p class="fieldDescription">Every server you invite must accept before it joins. To add a friend you already have, open Manage → Connection on that friend. Creating a pool requires Public access. <button type="button" class="fed-setting-jump" data-fed-action="connection-settings">Check connection settings</button></p>
                         <div class="fed-inline">
                             <div class="inputContainer fed-grow">
                                 <label class="inputLabel" for="fedNewPoolName">New pool name</label>
@@ -895,7 +914,7 @@
                 <details class="fed-details" id="fedDiscoverySection">
                     <summary>Friends of friends <span class="fed-summary-hint">servers your friends are connected to</span></summary>
                     <div class="fed-details-body">
-                        <p class="fieldDescription">Only friends who turned on "Let friends see my other friends" (Settings → Advanced → Friend features) are asked. Nobody is contacted or added until you choose Add friend.</p>
+                        <p class="fieldDescription">Only friends who allow introductions are asked. You choose who to add. <button type="button" class="fed-setting-jump" data-fed-action="introduction-settings">Review your sharing preference</button></p>
                         <div class="fed-inline">
                             <div class="inputContainer fed-grow">
                                 <label class="inputLabel" for="fedDiscoverySearch">Search by name or address</label>
@@ -1873,12 +1892,16 @@
                         var badge = q('#fedLogBadge');
                         if (badge) {
                             badge.textContent = logUnseen > 9 ? '9+' : String(logUnseen);
+                            var shortcut = q('#fedSectionLog');
+                            shortcut.textContent = 'Log ' + badge.textContent;
+                            shortcut.hidden = false;
                             badge.style.display = 'inline-block';
                         }
                     }
 
                     function clearLogBadge() {
                         logUnseen = 0;
+                        q('#fedSectionLog').hidden = true;
                         var badge = q('#fedLogBadge');
                         if (badge) {
                             badge.textContent = '';
@@ -2278,7 +2301,7 @@
                             + '<option value="Off"' + (server.DirectLinkMode === 'Off' ? ' selected' : '') + '>Off for this friend</option></select>';
                         html += '<button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="direct-link-retry" data-id="' + escapeHtml(server.Id) + '">Try again now</button>';
                         html += '</div>';
-                        html += '<p class="fed-hint">An encrypted connection straight between your two servers, so a friend behind a slow tunnel or VPS plays at full speed for viewers on your home network. Needs direct links switched on under Settings → Advanced → Connection.</p>';
+                        html += '<p class="fed-hint">An encrypted connection between servers can bypass a slow tunnel. <button type="button" class="fed-setting-jump" data-fed-action="direct-settings">Review direct link settings</button></p>';
                         html += '<div class="fed-srvstatus" id="fedDirectLinkStatus-' + escapeHtml(server.Id) + '" style="display:none;"></div>';
                         html += '</div>';
                         return html;
@@ -6669,6 +6692,7 @@
                             var lib = pickerLibs[parseInt(box.getAttribute('data-idx'), 10)];
                             if (lib) {
                                 lib.selected = box.checked;
+                                lib.touched = true;
                                 anyRecv = anyRecv || box.checked;
                             }
                         });
@@ -7744,6 +7768,12 @@
 
                     /* ---------------- Custom mappings (advanced) ---------------- */
 
+                    // Keep a separate draft: settings autosaves always use the last
+                    // confirmed mappings, including their original nested source lists.
+                    function savedCustomDraft() {
+                        return JSON.parse(JSON.stringify((currentConfig.LibraryMappings || []).filter(function (m) { return !m.AutoManaged; })));
+                    }
+
                     function renderMappings() {
                         var c = q('#fedMappingList');
                         if (!c) {
@@ -7797,9 +7827,11 @@
                             if (t) { mp.MediaType = t.value; }
                             if (a) { mp.AutoProvision = a.checked; }
                             if (en) { mp.Enabled = en.checked; }
+                            collectCustomSources(mp, i);
                         });
                     }
 
+                    var customLibraryRequests = new WeakMap();
                     function browseLibraries(i) {
                         var c = q('#fedMapLibs' + i);
                         if (!c) {
@@ -7817,13 +7849,16 @@
                         // currently has, rather than trusting either of these
                         // captured-before-the-fetch values.
                         var targetMapping = customMappings[i];
+                        collectCustomSources(targetMapping, i);
+                        var request = {};
+                        customLibraryRequests.set(targetMapping, request);
 
                         c.innerHTML = '<p class="fed-muted">Loading…</p>';
                         fedFetch('/Plugins/Federation/GetRemoteLibraries')
                         .then(function (r) { return readJson(r); })
                         .then(function (res) {
                             var currentIndex = customMappings.indexOf(targetMapping);
-                            if (currentIndex === -1) {
+                            if (currentIndex === -1 || customLibraryRequests.get(targetMapping) !== request) {
                                 return;
                             }
 
@@ -7842,23 +7877,34 @@
                                 mp.RemoteLibrarySources = [];
                             }
 
+                            var unresolved = new Set(mp.RemoteLibrarySources.map(function (src) {
+                                return JSON.stringify([src.ServerId, src.RemoteLibraryId]);
+                            }));
                             var html = '<div class="fed-liblist">';
                             res.servers.forEach(function (srv) {
                                 html += '<strong>' + escapeHtml(srv.serverName) + '</strong>';
                                 if (srv.error) {
                                     html += '<div style="color:var(--fed-err-text,#ff8080);">' + escapeHtml(srv.error) + '</div>';
+                                    return;
                                 }
 
                                 (srv.libraries || []).forEach(function (lib) {
+                                    if (!srv.serverId || !lib.id) { return; }
+                                    unresolved.delete(JSON.stringify([srv.serverId, lib.id]));
                                     var checked = mp.RemoteLibrarySources.some(function (x) { return x.ServerId === srv.serverId && x.RemoteLibraryId === lib.id; });
                                     html += '<label class="fed-check-label"><input type="checkbox" class="fed-check fedChkLib" data-mi="' + currentIndex + '" data-sid="' + escapeHtml(srv.serverId) + '" data-sname="' + escapeHtml(srv.serverName) + '" data-lid="' + escapeHtml(lib.id) + '" data-lname="' + escapeHtml(lib.name) + '" ' + (checked ? 'checked' : '') + ' /> ' + escapeHtml(lib.name) + ' (' + escapeHtml(lib.collectionType) + (lib.itemCount == null ? '' : ', ' + syncCount(lib.itemCount)) + ')</label>';
                                 });
                             });
                             html += '</div><button is="emby-button" type="button" class="raised emby-button" data-fed-action="apply-libs" data-i="' + currentIndex + '" style="margin-top:0.6em;">Apply</button>';
+                            if (unresolved.size) {
+                                html += '<p class="fed-notice">Keeping ' + unresolved.size + ' existing source'
+                                    + (unresolved.size === 1 ? '' : 's') + ' unavailable in this list. Only choices you change will be updated.</p>';
+                            }
                             container.innerHTML = html;
                         })
                         .catch(function (e) {
                             var currentIndex = customMappings.indexOf(targetMapping);
+                            if (customLibraryRequests.get(targetMapping) !== request) { return; }
                             var container = currentIndex === -1 ? null : q('#fedMapLibs' + currentIndex);
                             if (container) {
                                 container.innerHTML = '<p class="fed-muted">' + escapeHtml(e.message) + '</p>';
@@ -7866,21 +7912,30 @@
                         });
                     }
 
-                    function applyLibraries(i) {
-                        var mp = customMappings[i];
-                        var selected = [];
-                        var boxes = qa('.fedChkLib[data-mi="' + i + '"]:checked');
-                        for (var n = 0; n < boxes.length; n++) {
-                            var cb = boxes[n];
-                            selected.push({
-                                ServerId: cb.getAttribute('data-sid'),
-                                ServerName: cb.getAttribute('data-sname'),
-                                RemoteLibraryId: cb.getAttribute('data-lid'),
-                                RemoteLibraryName: cb.getAttribute('data-lname')
+                    // A missing row might mean a paused or unreachable friend. Only
+                    // explicit checkbox edits may remove an existing source.
+                    function collectCustomSources(mp, i) {
+                        var boxes = qa('.fedChkLib[data-mi="' + i + '"]');
+                        if (!boxes.length) { return; }
+                        var sources = (mp.RemoteLibrarySources || []).slice();
+                        boxes.forEach(function (box) {
+                            var server = box.getAttribute('data-sid'), library = box.getAttribute('data-lid');
+                            var index = sources.findIndex(function (src) {
+                                return src.ServerId === server && src.RemoteLibraryId === library;
                             });
-                        }
+                            if (box.checked && index < 0) {
+                                sources.push({ ServerId: server, RemoteLibraryId: library,
+                                    ServerName: box.getAttribute('data-sname'), RemoteLibraryName: box.getAttribute('data-lname') });
+                            } else if (!box.checked && index >= 0) {
+                                sources.splice(index, 1);
+                            }
+                        });
+                        mp.RemoteLibrarySources = sources;
+                    }
 
-                        mp.RemoteLibrarySources = selected;
+                    function applyLibraries() {
+                        // Re-rendering affects every editor, so keep the other drafts too.
+                        collectMappings();
                         renderMappings();
                         if (pickerLoaded) { previewMatches(pickerLibs.filter(pickerMatches())); }
                     }
@@ -8187,7 +8242,7 @@
                         if (lib.mode === 'legacy') {
                             note = lib.serverName + ' runs an older Federation version, so every sync downloads the whole library. Updating the plugin there makes syncs much faster.';
                         } else if (lib.mode === 'full' && lib.state !== 'done') {
-                            note = 'Downloading every title this time: first sync, changed settings here, or the daily full check.';
+                            note = 'Downloading every title this time: first sync, changed settings here, or a scheduled full check.';
                         }
 
                         return { label: label, tone: tone, progress: progress, facts: facts, note: note, held: held, error: lib.state === 'failed' ? (lib.error || 'The sync failed. The Log tab has details.') : '' };
@@ -8476,6 +8531,7 @@
                             switchTab('friends');
                             if (step === 'connect') { showNewFriendDialog(true); }
                             var field = q(step === 'connect' ? '#fedFriendUrl' : '#fedTabFriends');
+                            if (step === 'friends' && !field.getClientRects().length) { field = q('#fedSectionPicker'); }
                             field.focus();
                             field.scrollIntoView({ block: 'center' });
                             return;
@@ -8790,7 +8846,7 @@
                             if (!currentConfig.RemoteServers) { currentConfig.RemoteServers = []; }
                             if (!currentConfig.LibraryMappings) { currentConfig.LibraryMappings = []; }
                             if (!librariesDirty) {
-                                customMappings = currentConfig.LibraryMappings.filter(function (m) { return !m.AutoManaged; });
+                                customMappings = savedCustomDraft();
                             }
 
                             // A server id present now that wasn't on the last load is
@@ -8874,7 +8930,9 @@
                     var autosaveTimers = {};
                     var friendSaveTimers = {};
                     var librariesDirty = false;
-                    var saveIncludesLibraries = false;
+                    var libraryRevision = 0;
+                    var pendingLibrarySave = null;
+                    var savingLibraries = false;
                     var configSaving = false;
                     var configSaveAgain = false;
                     var AUTOSAVE = {
@@ -8938,6 +8996,7 @@
 
                     function setLibrariesDirty(dirty) {
                         librariesDirty = !!dirty;
+                        if (dirty) { libraryRevision++; }
                         updateNextStep();
                         var bar = q('#fedLibrariesSaveBar');
                         if (bar) { bar.setAttribute('data-dirty', librariesDirty ? 'true' : 'false'); }
@@ -8946,17 +9005,29 @@
                         var saveBtn = q('#fedBtnSave');
                         if (saveBtn) { saveBtn.disabled = !librariesDirty; }
                         var undoBtn = q('#fedBtnDiscardLibraries');
-                        if (undoBtn) { undoBtn.disabled = !librariesDirty; }
+                        if (undoBtn) { undoBtn.disabled = !librariesDirty || savingLibraries || !!pendingLibrarySave; }
                     }
 
                     function saveLibraries() {
-                        saveIncludesLibraries = true;
+                        // Freeze exactly what was reviewed even if another save
+                        // is still in flight. Later changes need another explicit Save.
+                        collectMappings();
+                        // A custom-only save must not rebuild automatic destinations
+                        // from an incomplete picker or reset their individual options.
+                        var changed = pickerLoaded && pickerLibs.some(function (lib) { return lib.touched || lib.suggested; });
+                        var automatic = changed ? buildAutoMappings()
+                            : (currentConfig.LibraryMappings || []).filter(function (m) { return m.AutoManaged; });
+                        pendingLibrarySave = {
+                            revision: libraryRevision,
+                            mappings: JSON.parse(JSON.stringify(customMappings.concat(automatic)))
+                        };
+                        q('#fedBtnDiscardLibraries').disabled = true;
                         saveConfiguration();
                     }
 
                     function discardLibraryChanges() {
                         setLibrariesDirty(false);
-                        customMappings = (currentConfig.LibraryMappings || []).filter(function (m) { return !m.AutoManaged; });
+                        customMappings = savedCustomDraft();
                         renderMappings();
                         loadLibraryPicker();
                     }
@@ -8968,22 +9039,11 @@
                         }
 
                         configSaving = true;
-                        var withLibraries = saveIncludesLibraries;
-                        saveIncludesLibraries = false;
+                        var librarySave = pendingLibrarySave;
+                        pendingLibrarySave = null;
+                        savingLibraries = !!librarySave;
                         clearError();
                         setSaveMsg('Saving…');
-                        var savedMappings = currentConfig.LibraryMappings || [];
-                        if (withLibraries) {
-                            collectMappings();
-                        }
-
-                        var autoMappings = withLibraries && pickerLoaded
-                            ? buildAutoMappings()
-                            : savedMappings.filter(function (m) { return m.AutoManaged; });
-                        var ownMappings = withLibraries
-                            ? customMappings
-                            : savedMappings.filter(function (m) { return !m.AutoManaged; });
-
                         var config = {
                             ServerUrl: q('#fedTxtServerUrl').value.trim(),
                             InternalServerUrl: q('#fedTxtInternalUrl').value.trim(),
@@ -9022,7 +9082,7 @@
                                     WanMaxHeight: (s.WanMaxHeight === undefined || s.WanMaxHeight === null) ? 1080 : s.WanMaxHeight
                                 };
                             }),
-                            LibraryMappings: ownMappings.concat(autoMappings)
+                            LibraryMappings: librarySave ? librarySave.mappings : currentConfig.LibraryMappings || []
                         };
 
                         fedFetch('/Plugins/Federation/Configuration', {
@@ -9031,8 +9091,12 @@
                         })
                         .then(function (r) { return readJson(r); })
                         .then(function () {
-                            if (withLibraries) {
-                                pickerLibs.forEach(function (lib) { lib.suggested = false; });
+                            if (librarySave) {
+                                // A queued settings save may run before the next GET.
+                                currentConfig.LibraryMappings = librarySave.mappings;
+                            }
+                            if (librarySave && librarySave.revision === libraryRevision) {
+                                pickerLibs.forEach(function (lib) { lib.suggested = lib.touched = false; });
                                 q('#fedMatchNotice').textContent = '';
                                 setLibrariesDirty(false);
                             }
@@ -9046,7 +9110,8 @@
                             return loadConfiguration(true);
                         })
                         .then(function () {
-                            setSaveMsg(withLibraries ? 'Saved. Library changes show up in Jellyfin shortly.' : 'Saved');
+                            setSaveMsg(librarySave && librariesDirty ? 'Saved. Newer library edits still need saving.'
+                                : librarySave ? 'Saved. Library changes show up in Jellyfin shortly.' : 'Saved');
                             if (activeTab === 'storage') {
                                 loadQualityUpgrades();
                             }
@@ -9057,6 +9122,8 @@
                         })
                         .then(function () {
                             configSaving = false;
+                            savingLibraries = false;
+                            q('#fedBtnDiscardLibraries').disabled = !librariesDirty || !!pendingLibrarySave;
                             if (configSaveAgain) {
                                 configSaveAgain = false;
                                 saveConfiguration();
@@ -9186,7 +9253,17 @@
                     var TAB_STORAGE_KEY = 'federationConfigActiveTab';
                     var activeTab = 'friends';
 
+                    function revealAdvanced(target) {
+                        q('#fedSettingsFilter').value = '';
+                        setSettingsView(true);
+                        runSettingsFilter();
+                        target.closest('.fed-settings-group').open = true;
+                        target.focus();
+                        if (target.scrollIntoView) { target.scrollIntoView({ block: 'center' }); }
+                    }
+
                     function switchTab(tab) {
+                        var shortcut = tab;
                         // Tabs that were folded into others in the redesign (0.0.215).
                         tab = ({ pools: 'friends', discovery: 'friends', beta: 'advanced', integrations: 'advanced' })[tab] || tab;
                         if (TAB_NAMES.indexOf(tab) === -1) {
@@ -9194,6 +9271,8 @@
                         }
 
                         activeTab = tab;
+                        var picker = q('#fedSectionPicker');
+                        if (picker) { picker.value = tab; }
                         if (typeof updateNextStep === 'function') { updateNextStep(); }
                         if (typeof syncActivityPolling === 'function') { syncActivityPolling(); }
                         if (typeof fedHealth !== 'undefined') { tab === 'friends' ? fedHealth.start() : fedHealth.stop(); }
@@ -9212,6 +9291,9 @@
                         if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
                             activeBtn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
                         }
+
+                        if (shortcut === 'integrations') { revealAdvanced(q('details[data-fed-group="addons"] > summary')); }
+                        if (shortcut === 'beta') { revealAdvanced(q('#fedChkEnableDirectLink')); }
 
                         // Pairing status is only polled while its section is visible.
                         syncPairingPoll();
@@ -9281,6 +9363,7 @@
                         }, true);
 
                         page.addEventListener('input', function (e) {
+                            if (e.target && e.target.classList.contains('fedMapName')) { setLibrariesDirty(true); return; }
                             if (e.target && e.target.id === 'fedPickerSearch') { renderPicker(); return; }
                             if (e.target && e.target.id === 'fedCatalogSearch') { updateCatalogBulkControls(); }
                             if (e.target && e.target.id === 'fedSettingsFilter') {
@@ -9694,13 +9777,16 @@
                                     applyCatalogHideUser();
                                     break;
                                 case 'copy-settings':
+                                case 'connection-settings':
+                                case 'introduction-settings':
+                                case 'direct-settings':
                                     switchTab('advanced');
-                                    q('#fedSettingsFilter').value = '';
-                                    runSettingsFilter();
-                                    q('#fedAdvancedSettings').open = true;
-                                    var smartCopy = q('#fedChkSmartSourceSelection');
-                                    smartCopy.focus();
-                                    if (smartCopy.scrollIntoView) { smartCopy.scrollIntoView({ block: 'center' }); }
+                                    revealAdvanced(q({
+                                        'copy-settings': '#fedChkSmartSourceSelection',
+                                        'connection-settings': '#fedConnectivityMode',
+                                        'introduction-settings': '#fedChkFriendsOfFriends',
+                                        'direct-settings': '#fedChkEnableDirectLink'
+                                    }[t.getAttribute('data-fed-action')]));
                                     break;
                                 case 'picker-match':
                                     selectMatches();
@@ -9737,7 +9823,7 @@
                                     browseLibraries(i);
                                     break;
                                 case 'apply-libs':
-                                    applyLibraries(i);
+                                    applyLibraries();
                                     setLibrariesDirty(true);
                                     break;
                                 case 'next-step':
@@ -9796,6 +9882,7 @@
                                     break;
                                 case 'open-log':
                                     switchTab('log');
+                                    if (t.id === 'fedSectionLog') { q('#fedSectionPicker').focus(); }
                                     break;
                                 case 'log-level':
                                     logMinLevel = t.getAttribute('data-level') || 'Information';
@@ -10111,11 +10198,25 @@
                             }
                         });
 
-                        // Standard ARIA tab keyboard behavior. The old row was
-                        // mouse-only, making eight destinations needlessly hard
-                        // to navigate from a keyboard or TV remote.
+                        // Generate the compact navigation from the real tab labels, excluding
+                        // the live log badge. Both navigation controls use the same router.
                         var tabList = page.querySelector('#fedTabs');
                         if (tabList) {
+                            var picker = page.querySelector('#fedSectionPicker');
+                            tabList.querySelectorAll('.fed-tab-btn').forEach(function (tab) {
+                                var option = document.createElement('option');
+                                option.value = tab.getAttribute('data-tab');
+                                option.textContent = tab.textContent.trim();
+                                picker.appendChild(option);
+                            });
+                            picker.addEventListener('change', function () {
+                                switchTab(picker.value);
+                                var panel = page.querySelector('.fed-tabpanel-active');
+                                if (panel && panel.scrollIntoView) { panel.scrollIntoView({ block: 'start' }); }
+                            });
+                            page.querySelector('#fedSectionNav').hidden = false;
+
+                            // Desktop retains the standard ARIA keyboard behavior.
                             tabList.addEventListener('keydown', function (e) {
                                 if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') {
                                     return;

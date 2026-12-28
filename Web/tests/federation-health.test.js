@@ -553,3 +553,186 @@ test('dashboard refreshes transfers only in Downloads and keeps off-tab warning 
     await settle();
     assert.equal(count('Downloads'), 3);
 });
+
+test('compact section picker follows all seven tabs, keyboard navigation, view re-entry and log alerts', async t => {
+    const alerts = [];
+    const { w, q, intervals } = await page(t, () => snapshot, {
+        'Logs?minLevel=Warning&limit=10': () => ({ entries: alerts })
+    });
+    const picker = q('#fedSectionPicker');
+    assert.equal(picker.labels[0].textContent, 'Section');
+    assert.equal(q('#fedSectionNav').hidden, false);
+    assert.deepEqual([...picker.options].map(option => option.text), [
+        'Friends', 'Libraries', 'Hide titles', 'Downloads', 'Free up space', 'Settings', 'Log'
+    ]);
+    for (const option of picker.options) {
+        picker.value = option.value;
+        picker.dispatchEvent(new w.Event('change', { bubbles: true }));
+        assert.equal(q('.fed-tabpanel-active').dataset.tabPanel, option.value);
+        assert.equal(q('#fedTabs [aria-selected="true"]').dataset.tab, option.value);
+        assert.equal(w.localStorage.getItem('federationConfigActiveTab'), option.value);
+        await settle();
+    }
+    q('#fedTabFriends').click();
+    assert.equal(picker.value, 'friends');
+    q('#fedTabFriends').focus();
+    q('#fedTabFriends').dispatchEvent(new w.KeyboardEvent('keydown', { bubbles: true, key: 'ArrowRight' }));
+    assert.equal(picker.value, 'libraries');
+    const later = w.Date.now() + 31000;
+    w.Date.now = () => later;
+    alerts.push({ id: 3, level: 'Warning', timestampUtc: now, message: 'Example' });
+    intervals.find(i => i.ms === 10000 && i.fn.toString().includes('loadLogs')).fn();
+    await settle();
+    assert.equal(q('#fedSectionLog').hidden, false);
+    assert.equal(q('#fedSectionLog').textContent, 'Log 1');
+    q('#fedSectionLog').click();
+    assert.equal(picker.value, 'log');
+    assert.equal(w.document.activeElement, picker);
+    assert.equal(q('#fedSectionLog').hidden, true);
+    q('#federationConfigPage').dispatchEvent(new w.Event('pagehide', { bubbles: true }));
+    q('#federationConfigPage').dispatchEvent(new w.Event('pageshow', { bubbles: true }));
+    await settle();
+    assert.equal(picker.options.length, 7);
+    assert.equal(picker.value, 'log');
+});
+
+test('settings shortcuts reveal the correct Advanced section despite a previous filter and never autosave', async t => {
+    const { q, w, calls } = await page(t, () => snapshot);
+    const search = q('#fedSettingsFilter');
+    const panel = q('#fedPanelAdvanced');
+    for (const [action, group, target] of [
+        ['connection-settings', 'network', '#fedConnectivityMode'],
+        ['introduction-settings', 'friends', '#fedChkFriendsOfFriends'],
+        ['copy-settings', 'playback', '#fedChkSmartSourceSelection']
+    ]) {
+        q('#fedTabAdvanced').click();
+        q('#fedSettingsAdvanced').click();
+        search.value = 'unmatched-filter';
+        search.dispatchEvent(new w.Event('input', { bubbles: true }));
+        q('#fedSettingsBasic').click();
+        q('#fedTabFriends').click();
+        q('[data-fed-action="' + action + '"]').click();
+        assert.equal(q('#fedSectionPicker').value, 'advanced');
+        assert.equal(panel.dataset.settingsView, 'advanced');
+        assert.equal(search.value, '');
+        assert.equal(q(target).closest('.fed-filter-hide'), null);
+        assert.equal(q('[data-fed-group="' + group + '"]').open, true);
+        assert.equal(w.document.activeElement, q(target));
+    }
+    await new Promise(resolve => w.setTimeout(resolve, 10));
+    assert.ok(!calls.some(c => c.options.method === 'POST' && c.route === 'Configuration'));
+});
+
+async function customLibraryPage(t, onPost) {
+    const ids = ['one', 'two', 'asleep', 'omitted'];
+    const config = {
+        RemoteServers: ids.map(Id => ({ Id, Name: Id, Kind: 0, Enabled: true })),
+        LibraryMappings: [{
+            AutoManaged: false, LocalLibraryName: 'Collection', MediaType: 'Movie', Enabled: true, AutoProvision: true,
+            RemoteLibrarySources: ids.map(ServerId => ({
+                ServerId, RemoteLibraryId: 'movies', ServerName: ServerId, RemoteLibraryName: 'Saved ' + ServerId
+            }))
+        }]
+    };
+    config.LibraryMappings.push({
+        AutoManaged: true, LocalLibraryName: 'Archive', MediaType: 'Movie', Enabled: false, AutoProvision: false,
+        RemoteLibrarySources: [{ ServerId: 'one', RemoteLibraryId: 'not-returned', RemoteLibraryName: 'Archive' }]
+    });
+    const original = structuredClone(config.LibraryMappings);
+    const sent = [];
+    const harness = await page(t, () => snapshot, {
+        Configuration: async options => {
+            if (options.method === 'POST') {
+                const mappings = JSON.parse(options.body).LibraryMappings;
+                sent.push(mappings);
+                if (onPost) { await onPost(sent.length); }
+                config.LibraryMappings = mappings;
+            }
+            return config;
+        },
+        GetRemoteLibraries: () => ({ success: true, servers: ['one', 'two', 'asleep'].map(serverId => ({
+            serverId, serverName: serverId,
+            error: serverId === 'asleep' ? 'Offline' : undefined,
+            libraries: [{ id:'movies', name:'Movies', collectionType:'movies' }, { id:'extra', name:'Bonus', collectionType:'movies' }]
+        })) })
+    });
+    const { q, w } = harness;
+    q('#fedTabLibraries').click();
+    async function edit() {
+        q('[data-fed-action="browse"]').click();
+        await settle();
+        assert.match(q('#fedMapLibs0').textContent, /Keeping 2 existing sources/);
+        assert.equal(q('.fedChkLib[data-sid="asleep"]'), null);
+        q('.fedChkLib[data-sid="one"][data-lid="movies"]').click();
+        q('.fedChkLib[data-sid="two"][data-lid="extra"]').click();
+        q('[data-fed-action="apply-libs"]').click();
+    }
+    function rename(name) {
+        const input = q('.fedMapName');
+        input.value = name;
+        input.dispatchEvent(new w.Event('input', { bubbles: true }));
+    }
+    return { q, w, edit, rename, sent, original };
+}
+
+test('unrelated settings autosave cannot leak custom edits and Undo restores the confirmed source list', async t => {
+    const { q, w, edit, sent, original, rename } = await customLibraryPage(t);
+    rename('Draft title');
+    await edit();
+    assert.equal(q('.fedMapName').value, 'Draft title');
+    q('#fedTabAdvanced').click();
+    q('#fedChkFastStart').click();
+    await new Promise(resolve => w.setTimeout(resolve, 570));
+    assert.deepEqual(sent, [original]);
+    q('#fedTabLibraries').click();
+    assert.equal(q('.fedMapName').value, 'Draft title');
+    assert.match(q('.fed-mapping .fed-selected').textContent, /Bonus/);
+    q('#fedBtnDiscardLibraries').click();
+    await settle();
+    assert.equal(q('.fedMapName').value, 'Collection');
+    assert.match(q('.fed-mapping .fed-selected').textContent, /Saved one/);
+    assert.doesNotMatch(q('.fed-mapping .fed-selected').textContent, /Bonus/);
+    assert.equal(q('#fedBtnSave').disabled, true);
+});
+
+test('explicit Save applies only the reviewed changes, retaining omitted and failed sources and edits made in flight', async t => {
+    let finish;
+    const gate = new Promise(resolve => { finish = resolve; });
+    const { q, edit, sent, original, rename } = await customLibraryPage(t, n => n === 1 ? gate : undefined);
+    await edit();
+    rename('Reviewed');
+    q('#fedBtnSave').click();
+    await settle();
+    assert.equal(sent[0][0].LocalLibraryName, 'Reviewed');
+    assert.deepEqual(sent[0][1], original[1], 'changing only a custom mapping preserves all saved automatic choices');
+    const sources = sent[0][0].RemoteLibrarySources;
+    assert.deepEqual(sources.slice(0, 3), original[0].RemoteLibrarySources.slice(1));
+    assert.equal(sources.length, 4);
+    assert.equal(sources[3].RemoteLibraryId, 'extra');
+    rename('Edited during save');
+    finish();
+    await settle();
+    assert.equal(q('#fedBtnSave').disabled, false);
+    assert.equal(q('.fedMapName').value, 'Edited during save');
+    assert.equal(sent.length, 1);
+    q('#fedBtnDiscardLibraries').click();
+    await settle();
+    assert.equal(q('.fedMapName').value, 'Reviewed');
+    assert.match(q('.fed-mapping .fed-selected').textContent, /Bonus/);
+});
+
+test('a queued explicit save freezes the library choices at the instant Save was pressed', async t => {
+    let finish;
+    const gate = new Promise(resolve => { finish = resolve; });
+    const { q, w, sent, rename } = await customLibraryPage(t, n => n === 1 ? gate : undefined);
+    q('#fedChkFastStart').click();
+    await new Promise(resolve => w.setTimeout(resolve, 560));
+    rename('Reviewed');
+    q('#fedBtnSave').click();
+    rename('Not yet approved');
+    finish();
+    await settle();
+    assert.deepEqual(sent.map(ms => ms[0].LocalLibraryName), ['Collection', 'Reviewed']);
+    assert.equal(q('#fedBtnSave').disabled, false);
+    assert.equal(q('.fedMapName').value, 'Not yet approved');
+});

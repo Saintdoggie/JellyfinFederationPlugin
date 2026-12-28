@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "1.4.0.0",
+        "changelog": "Lighter daily checks for unchanged libraries, faster catalog updates, phone navigation for every dashboard section and direct shortcuts to advanced settings. All existing settings remain available.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-28T18:48:08Z",
+        "sourceUrl": "https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/1.4.0/Jellyfin.Federation.zip",
+        "checksum": "f90cd59ae519b0bfa6284fa801cc9d11"
+      },
+      {
         "version": "1.3.0.0",
         "changelog": "Basic and Advanced settings, lighter idle polling, smaller repeat syncs between updated friends and Android static video playback from the owner. Existing connections and settings are retained. Includes the optional Rust and Blood checkpoint helper.",
         "targetAbi": "12.0.0.0",
@@ -737,6 +745,14 @@
     "owner": "Angablade",
     "category": "General",
     "versions": [
+      {
+        "version": "1.4.0.0",
+        "changelog": "Optional Plex integration for Federation 1.4.0.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-28T18:48:08Z",
+        "sourceUrl": "https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/1.4.0/Jellyfin.FederationPlex.zip",
+        "checksum": "cb973b455e9d5e2d555d0d2e7c0e634f"
+      },
       {
         "version": "1.3.0.0",
         "changelog": "Optional Plex integration for Federation 1.3.0.",

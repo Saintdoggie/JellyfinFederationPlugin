@@ -422,6 +422,43 @@ public class FederationLocalOnlyItemsFilterTests
     /// had been filled, which left short pages. The server leaves them out.
     /// </summary>
     [Fact]
+    public void OfflineMemoTracksChangingHostsAndDoesNotOutliveSyncInvalidation()
+    {
+        FederationLocalOnlyItemsFilter.ResetMemo();
+        try
+        {
+            var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+            var one = cache.UpsertRaw("Movies", "one", Guid.NewGuid(), new(), 0, "Movie");
+            var two = cache.UpsertRaw("Movies", "two", Guid.NewGuid(), new(), 0, "Movie");
+            var config = new Configuration.PluginConfiguration { RemoteServers =
+                [new() { Id = "one", Enabled = true }, new() { Id = "two", Enabled = true }] };
+            var id1 = Guid.NewGuid();
+            var id2 = Guid.NewGuid();
+            var down = "two";
+            var lookups = 0;
+            var filter = new FederationLocalOnlyItemsFilter(Mock.Of<ILibraryManager>(), NullLogger<FederationLocalOnlyItemsFilter>.Instance)
+            {
+                CacheOverride = cache, Settings = () => config, IsOffline = id => id == down,
+                ItemIdOf = entry => { lookups++; return entry.Key == one.Key ? id1 : id2; }
+            };
+
+            Assert.Equal(id2, Assert.Single(filter.UnavailableItemIds()));
+            Assert.Equal(id2, Assert.Single(filter.UnavailableItemIds()));
+            Assert.Equal(1, lookups);
+            down = "one";
+            Assert.Equal(id1, Assert.Single(filter.UnavailableItemIds()));
+            down = "";
+            Assert.Empty(filter.UnavailableItemIds());
+            config.RemoteServers[1].Enabled = false;
+            Assert.Equal(id2, Assert.Single(filter.UnavailableItemIds()));
+            two.AddSource("one", Guid.NewGuid(), 1);
+            FederationLocalOnlyItemsFilter.ResetMemo();
+            Assert.Empty(filter.UnavailableItemIds());
+        }
+        finally { FederationLocalOnlyItemsFilter.ResetMemo(); }
+    }
+
+    [Fact]
     public void OfflineServersTitles_AreLeftOutOfLibraryQueries_ButNotUncheckedOnes()
     {
         FederationLocalOnlyItemsFilter.ResetMemo();

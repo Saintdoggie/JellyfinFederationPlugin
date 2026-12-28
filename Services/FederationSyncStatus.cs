@@ -289,7 +289,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
         /// <summary>
         /// changes: only new or changed titles; full: every title (first sync,
-        /// changed settings or the daily refresh); legacy: an older friend that
+        /// changed settings or a scheduled full refresh); legacy: an older friend that
         /// cannot list its titles first; external: a Plex source.
         /// </summary>
         public string? Mode { get; set; }
