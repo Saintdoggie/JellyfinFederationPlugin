@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "1.5.0.0",
+        "changelog": "Atomic incremental saves for large catalogs and smaller changed-page transfers between updated friends. Clean shutdown consolidates the cache. Back up the JSON and its matching .progress file together.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-28T19:11:48Z",
+        "sourceUrl": "https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/1.5.0/Jellyfin.Federation.zip",
+        "checksum": "b4165a6229705d89d3845e12981f510d"
+      },
+      {
         "version": "1.4.0.0",
         "changelog": "Lighter daily checks for unchanged libraries, faster catalog updates, phone navigation for every dashboard section and direct shortcuts to advanced settings. All existing settings remain available.",
         "targetAbi": "12.0.0.0",
@@ -745,6 +753,14 @@
     "owner": "Angablade",
     "category": "General",
     "versions": [
+      {
+        "version": "1.5.0.0",
+        "changelog": "Optional Plex integration for Federation 1.5.0.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-28T19:11:48Z",
+        "sourceUrl": "https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/1.5.0/Jellyfin.FederationPlex.zip",
+        "checksum": "3fd90049d91c0310a554235e79e837d2"
+      },
       {
         "version": "1.4.0.0",
         "changelog": "Optional Plex integration for Federation 1.4.0.",

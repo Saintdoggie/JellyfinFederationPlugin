@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,6 +17,8 @@ public partial class FederationSyncServiceTests
     private sealed class ConditionalIndex(IndexedPeerHandler peer) : DelegatingHandler(peer)
     {
         public int Hits;
+        public int Patches;
+        public bool CorruptPatch;
         public bool Malformed;
         public bool Legacy;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
@@ -29,8 +32,19 @@ public partial class FederationSyncServiceTests
             var entries = original["Items"]!.AsArray().Select(pair =>
                 (Guid.Parse(pair![0]!.GetValue<string>()), pair[1]!.GetValue<string>())).ToArray();
             var (bytes, _) = PeerCatalogWire.EncodeIndexReply(entries, original["HasMore"]!.GetValue<bool>(),
-                original["NextCursor"]!.GetValue<int>(), tags.Single(), null);
-            if (JsonNode.Parse(bytes)!["UnchangedIndex"] != null) Hits++;
+                original["NextCursor"]!.GetValue<int>(), tags.Single(), null,
+                request.Headers.TryGetValues(PeerCatalogWire.BlockHeader, out var hints) ? hints.Single() : null);
+            var reply = JsonNode.Parse(bytes)!;
+            if (reply["UnchangedIndex"] != null) Hits++;
+            if (reply["ChangedBlocks"] != null)
+            {
+                Patches++;
+                if (CorruptPatch)
+                {
+                    reply["ChangedBlocks"]![0]!["Rows"]![0]![1] = "changed";
+                    bytes = JsonSerializer.SerializeToUtf8Bytes(reply);
+                }
+            }
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = Malformed ? new StringContent("{\"UnchangedIndex\":\"wrong\",\"TotalRecordCount\":0,\"NextCursor\":0,\"HasMore\":false}")
@@ -109,5 +123,110 @@ public partial class FederationSyncServiceTests
         Assert.Single(Page(rows[..1], tag)["Items"]!.AsArray());
         Assert.NotNull(Page(rows.Reverse().ToArray(), tag)["Items"]);
         Assert.NotNull(Page(rows, null)["Items"]);
+    }
+}
+
+public partial class FederationSyncServiceTests
+{
+    [Fact]
+    public async Task IndexBlocksRoundTripEditsAndDoNotCommitBadReplies()
+    {
+        var peer = new IndexedPeerHandler();
+        var ids = Enumerable.Range(0, 2100).Select(i => peer.Add("Movie", "Film " + i)).ToArray();
+        using var conditional = new ConditionalIndex(peer);
+        var (sync, cache, mapping, config, server) = CreateMovieSync(conditional);
+        sync.RetryDelays = [];
+        sync.IndexPageSize = 2100;
+        await RunWithStatusAsync(sync, mapping, config);
+        peer.Fetched.Clear();
+        // The first probe was a one-row request. Prime the stable page size.
+        await RunWithStatusAsync(sync, mapping, config);
+        peer.Change(ids[1200], "New name");
+        conditional.CorruptPatch = true;
+        var failed = await RunWithStatusAsync(sync, mapping, config);
+        Assert.Equal(FederationSyncStatus.Failed, failed.State);
+        Assert.Empty(peer.Fetched);
+        Assert.Equal(ids.Length, cache.Count);
+        Assert.Equal(1, conditional.Patches);
+        conditional.CorruptPatch = false;
+        var done = await RunWithStatusAsync(sync, mapping, config);
+        Assert.Equal(FederationSyncStatus.Done, done.State);
+        Assert.Equal(ids[1200], Assert.Single(peer.Fetched));
+        Assert.Equal("New name", cache.GetEntryByKey(cache.TryGetLocalKeyForRemoteItem(server.Id, ids[1200])!)!.Metadata.Name);
+        Assert.Equal(2, conditional.Patches);
+        peer.Fetched.Clear();
+        peer.Remove(ids[1400]);
+        await RunWithStatusAsync(sync, mapping, config);
+        Assert.Equal(2, conditional.Patches);
+        Assert.True(cache.HoldsRemoteItem(mapping.LocalLibraryName, server.Id, ids[1400]));
+        await RunWithStatusAsync(sync, mapping, config);
+        Assert.False(cache.HoldsRemoteItem(mapping.LocalLibraryName, server.Id, ids[1400]));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(511)]
+    [InlineData(512)]
+    [InlineData(7999)]
+    public void IndexBlockBoundariesAndLegacyPeers(int index)
+    {
+        var rows = Enumerable.Range(0, 8000).Select(i => (Guid.NewGuid(), "tag+/" + i)).ToArray();
+        var tag = PeerCatalogWire.IndexTag(rows);
+        const string blocks = PeerCatalogWire.BlockProtocol;
+        PeerCatalogWire.EncodeIndexReply(rows, false, rows.Length, tag, null, blocks);
+        Assert.Equal(PeerCatalogWire.IndexTag(rows), tag);
+        Assert.Equal("v1", blocks);
+        var updated = rows.ToArray();
+        updated[index] = (Guid.NewGuid(), "new");
+        var (bytes, _) = PeerCatalogWire.EncodeIndexReply(updated, true, 9005, tag, null, blocks);
+        Assert.True(bytes.Length < 40000);
+        using var reply = JsonDocument.Parse(bytes);
+        var page = PeerCatalogWire.ApplyBlocks(reply.RootElement, rows, tag, 1000);
+        Assert.NotNull(page);
+        Assert.True(page.HasMore);
+        Assert.Equal(9005, page.NextCursor);
+        Assert.Equal(updated, page.Entries.ToArray());
+        Assert.Null(PeerCatalogWire.ApplyBlocks(reply.RootElement, rows, "other", 1000));
+        Assert.Null(PeerCatalogWire.ApplyBlocks(reply.RootElement, rows, tag, 2000));
+        Assert.NotEqual(rows[index], updated[index]);
+        using var legacy = JsonDocument.Parse(PeerCatalogWire.EncodeIndexReply(updated, false, 8000, tag, null).Body);
+        Assert.Equal(8000, legacy.RootElement.GetProperty("Items").GetArrayLength());
+        using var invalid = JsonDocument.Parse(PeerCatalogWire.EncodeIndexReply(updated, false, 8000, tag, null, "bad").Body);
+        Assert.Equal(8000, invalid.RootElement.GetProperty("Items").GetArrayLength());
+    }
+
+    [Fact]
+    public void IndexBlockColdOwnerSendsCompletePageAndLearnsTheNewDigest()
+    {
+        var rows = Enumerable.Range(0, 2000).Select(i => (Guid.NewGuid(), "digest" + i)).ToArray();
+        var before = PeerCatalogWire.IndexTag(rows);
+        rows[1] = (Guid.NewGuid(), "updated");
+        var body = PeerCatalogWire.EncodeIndexReply(rows, false, rows.Length, before, null, PeerCatalogWire.BlockProtocol).Body;
+        Assert.Equal(rows.Length, JsonNode.Parse(body)!["Items"]!.AsArray().Count);
+        var updated = PeerCatalogWire.IndexTag(rows);
+        rows[2] = (Guid.NewGuid(), "another");
+        var patch = PeerCatalogWire.EncodeIndexReply(rows, false, rows.Length, updated, null, PeerCatalogWire.BlockProtocol).Body;
+        Assert.Single(JsonNode.Parse(patch)!["ChangedBlocks"]!.AsArray());
+    }
+
+    [Fact]
+    public void IndexBlocksNeverReuseChangedVisibilityOrAcceptReorderedParts()
+    {
+        var rows = Enumerable.Range(0, 3000).Select(i => (Guid.NewGuid(), "h"+i)).ToArray();
+        var tag = PeerCatalogWire.IndexTag(rows);
+        const string blocks = PeerCatalogWire.BlockProtocol;
+        PeerCatalogWire.EncodeIndexReply(rows, false, rows.Length, tag, null, blocks);
+        var updated = rows.ToArray();
+        updated[800] = (Guid.NewGuid(), "new");
+        updated[2090] = (Guid.NewGuid(), "new2");
+        var patch = JsonNode.Parse(PeerCatalogWire.EncodeIndexReply(updated, false, 3000, tag, null, blocks).Body)!;
+        var parts = patch["ChangedBlocks"]!.AsArray();
+        Assert.Equal(2, parts.Count);
+        Assert.DoesNotContain(rows[800].Item1.ToString("N"), patch.ToJsonString());
+        Assert.Equal(updated, PeerCatalogWire.ApplyBlocks(JsonSerializer.SerializeToElement(patch), rows, tag, 0)!.Entries.ToArray());
+        parts[1]!["Offset"] = parts[0]!["Offset"]!.GetValue<int>();
+        Assert.Null(PeerCatalogWire.ApplyBlocks(JsonSerializer.SerializeToElement(patch), rows, tag, 0));
+        var fewer = PeerCatalogWire.EncodeIndexReply(updated[..^1], false, 3000, tag, null, blocks);
+        Assert.Equal(2999, JsonNode.Parse(fewer.Body)!["Items"]!.AsArray().Count);
     }
 }

@@ -5354,7 +5354,8 @@ namespace Jellyfin.Plugin.Federation.Api
             var accepted = Request.Headers.AcceptEncoding.ToString();
             var (body, contentEncoding) = indexItems != null
                 ? PeerCatalogWire.EncodeIndexReply(indexItems, !exhausted, rawCursor,
-                    Request.Headers[PeerCatalogWire.IndexTagHeader].ToString(), accepted)
+                    Request.Headers[PeerCatalogWire.IndexTagHeader].ToString(), accepted,
+                    Request.Headers[PeerCatalogWire.BlockHeader].ToString())
                 : PeerCatalogWire.Encode(new System.Text.Json.Nodes.JsonObject
                 {
                     ["Items"] = pageItems,
@@ -5364,7 +5365,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 }.ToJsonString(), accepted);
             if (!lease.Current()) return StatusCode(403);
             Response.Headers.CacheControl = "private, no-store";
-            Response.Headers.Vary = index ? "Accept-Encoding, " + PeerCatalogWire.IndexTagHeader : "Accept-Encoding";
+            Response.Headers.Vary = index ? "Accept-Encoding, " + PeerCatalogWire.IndexTagHeader + ", " + PeerCatalogWire.BlockHeader : "Accept-Encoding";
             if (contentEncoding != null)
             {
                 // Jellyfin's own response compression is off for HTTPS, which is

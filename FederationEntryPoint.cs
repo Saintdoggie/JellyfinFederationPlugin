@@ -322,15 +322,22 @@ namespace Jellyfin.Plugin.Federation
         /// <inheritdoc />
         public async Task StopAsync(CancellationToken cancellationToken)
         {
-            _changeNotifier.Dispose();
-            if (Interlocked.Exchange(ref _flexStop, null) is { } stop)
+            try
             {
-                using (stop)
+                _changeNotifier.Dispose();
+                if (Interlocked.Exchange(ref _flexStop, null) is { } stop)
                 {
-                    stop.Cancel();
-                    try { if (_flexWatch != null) await _flexWatch.WaitAsync(cancellationToken).ConfigureAwait(false); }
-                    catch (OperationCanceledException) { }
+                    using (stop)
+                    {
+                        stop.Cancel();
+                        try { if (_flexWatch != null) await _flexWatch.WaitAsync(cancellationToken).ConfigureAwait(false); }
+                        catch (OperationCanceledException) { }
+                    }
                 }
+            }
+            finally
+            {
+                _federationManager.Cache.ConsolidateForShutdown();
             }
         }
 

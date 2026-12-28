@@ -10,7 +10,7 @@ The helper runs in a separate process with an empty environment. It reads serial
 
 On a fresh import the first save establishes a plain JSON file. During long indexed downloads the plugin checks progress every 2,000 titles by default. It saves at the first boundary and then at the first boundary after 10 seconds or five intervals, whichever comes first. A hard stop on a fast link may require downloading roughly 10,000 recent titles again. Slower connections are checked at each boundary. The previous schedule saved every 2,000 titles regardless of speed.
 
-A temporary `.progress` file holds a compressed snapshot with the base and result digests. A damaged or stale snapshot falls back to the previous JSON. The normal final save replaces the JSON and retires the snapshot. If you roll back, older versions can read the JSON but ignore interim progress.
+The `.progress` file can hold a complete compressed checkpoint or the latest committed incremental changes. The Rust and Blood helper only compresses checkpoints. Before a checkpoint replaces incremental changes, the plugin commits those changes to the base JSON. It checks both file fingerprints when restoring changes. A normal stop also consolidates committed changes for older builds. Keep the JSON and any matching `.progress` file together in backups. See [Saving changes and backups](../../README.md#saving-changes-and-backups).
 
 ## Build and verify
 
@@ -26,7 +26,7 @@ cp artifacts/friends/federation-pack Tests/bin/Release/net10.0/native/linux-x64/
 dotnet test Tests --no-build -c Release
 FEDERATION_BLOOD_CHECKPOINTS=1 FEDERATION_TEST_BLOOD=1 dotnet test Tests --no-build -c Release
 python3 scripts/package_friends.py artifacts/friends/federation-pack "$BLOOD_SDK"
-python3 scripts/release_prepare.py verify 1.4.0 artifacts/friends/release/Jellyfin.Federation.zip
+python3 scripts/release_prepare.py verify 1.5.0 artifacts/friends/release/Jellyfin.Federation.zip
 ```
 
 The build compiles the version-matched Plex integration separately. Companion is unchanged. The verifier checks the release archive against the build, the catalog and the pinned helper and notice hashes in SHA256SUMS. The packager refuses to replace a published catalog checksum with a different build.

@@ -48,29 +48,115 @@ internal static class PeerCatalogWire
     private const int MinimumCompressedLength = 1024;
     internal const string IndexTagHeader = "X-Federation-Index-Tag";
 
+    internal const string BlockHeader = "X-Federation-Index-Blocks";
+    internal const string BlockProtocol = "v1";
+    private const int BlockSize = 512;
+    private const int MaxBlockPage = 8000;
+
     // Both peers hash the same canonical UTF-8 [id, hash] array. Keep the
     // ordinary JSON writer's escaping (including '+' in Base64). Flush batches
     // into the digest so a match never needs a full serialized page in memory.
+    // Cache only digests of already-filtered pages. A lookup never grants
+    // access, skips visibility checks or returns the contents of another page.
+    // At most 1024 pages x 16 hashes. A cold or evicted page falls back to
+    // normal transfer. Never admit a caller-supplied tag as a cache key.
+    private static readonly Dictionary<string, string> BlockTags = new(StringComparer.Ordinal);
+    private static readonly Queue<string> BlockOrder = new();
+
+    private static string? PreviousBlocks(string tag)
+    {
+        lock (BlockTags) return BlockTags.GetValueOrDefault(tag);
+    }
+
+    private static void RememberBlocks(string tag, string blocks)
+    {
+        lock (BlockTags)
+        {
+            if (BlockTags.ContainsKey(tag)) return;
+            if (BlockOrder.Count >= 1024) BlockTags.Remove(BlockOrder.Dequeue());
+            BlockTags.Add(tag, blocks);
+            BlockOrder.Enqueue(tag);
+        }
+    }
+
+    internal static bool SupportsBlocks(int count) => count is > BlockSize and <= MaxBlockPage;
+
     internal static string IndexTag(IReadOnlyList<(Guid Id, string Hash)> rows)
+        => IndexTag(rows, false, out _);
+
+    // The optional summary is bounded to 16 hashes. Reuse the same serialized
+    // bytes for both levels so no item has to be encoded twice on a hit.
+    private static string IndexTag(IReadOnlyList<(Guid Id, string Hash)> rows, bool includeBlocks, out string? blocks)
     {
         using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var part = includeBlocks && SupportsBlocks(rows.Count)
+            ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
+        var tags = part == null ? null : new StringBuilder().Append(rows.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append(':');
         var buffer = new ArrayBufferWriter<byte>(8192);
         using var writer = new Utf8JsonWriter(buffer);
         writer.WriteStartArray();
         for (var i = 0; i < rows.Count; i++)
         {
             WriteIndexRow(writer, rows[i]);
-            if (writer.BytesPending >= 4096)
+            bool boundary = part != null && ((i + 1) % BlockSize == 0 || i + 1 == rows.Count);
+            if (writer.BytesPending >= 4096 || boundary)
             {
                 writer.Flush();
                 digest.AppendData(buffer.WrittenSpan);
+                part?.AppendData(buffer.WrittenSpan);
+                if (boundary) tags!.Append(Convert.ToHexString(part!.GetHashAndReset()));
                 buffer.ResetWrittenCount();
             }
         }
         writer.WriteEndArray();
         writer.Flush();
         digest.AppendData(buffer.WrittenSpan);
+        blocks = tags?.ToString();
         return Convert.ToHexString(digest.GetHashAndReset());
+    }
+
+    private static List<int>? ChangedBlocks(string? expected, string? actual)
+    {
+        if (actual == null || expected == null || expected.Length != actual.Length) return null;
+        var prefix = actual.IndexOf(':') + 1;
+        if (!expected.AsSpan(0, prefix).SequenceEqual(actual.AsSpan(0, prefix))) return null;
+        var changed = new List<int>();
+        for (int start = prefix, offset = 0; start < actual.Length; start += 64, offset += BlockSize)
+            if (!actual.AsSpan(start, 64).SequenceEqual(expected.AsSpan(start, 64))) changed.Add(offset);
+        return changed.Count > 0 && changed.Count * 2 <= (actual.Length - prefix) / 64 ? changed : null;
+    }
+
+    // A patch is valid only against our exact prior page. Rebuild into a
+    // separate array and verify the complete ordered result before publishing.
+    internal static PeerCatalogIndexPage? ApplyBlocks(JsonElement root, IReadOnlyList<(Guid Id, string Hash)> known,
+        string tag, int cursor)
+    {
+        if (known.Count is <= BlockSize or > MaxBlockPage
+            || root.TryGetProperty("Items", out _) || root.TryGetProperty("UnchangedIndex", out _)
+            || root.GetProperty("BaseIndex").GetString() != tag
+            || root.GetProperty("TotalRecordCount").GetInt32() != known.Count
+            || !root.GetProperty("NextCursor").TryGetInt32(out var next)
+            || (long)next - cursor < known.Count) return null;
+        var blocks = root.GetProperty("ChangedBlocks");
+        if (blocks.ValueKind != JsonValueKind.Array || blocks.GetArrayLength() is 0 or > 16) return null;
+        var updated = known.ToArray();
+        var last = -1;
+        foreach (var block in blocks.EnumerateArray())
+        {
+            int offset = block.GetProperty("Offset").GetInt32();
+            if (offset <= last || offset >= known.Count || offset % BlockSize != 0) return null;
+            last = offset;
+            var rows = block.GetProperty("Rows");
+            if (rows.GetArrayLength() != Math.Min(BlockSize, known.Count - offset)) return null;
+            foreach (var row in rows.EnumerateArray())
+            {
+                if (row.GetArrayLength() != 2 || !Guid.TryParseExact(row[0].GetString(), "N", out var id)
+                    || id == Guid.Empty || row[1].GetString() is not { Length: > 0 } hash) return null;
+                updated[offset++] = (id, hash);
+            }
+        }
+        if (IndexTag(updated) != root.GetProperty("UpdatedIndex").GetString()) return null;
+        return new PeerCatalogIndexPage(true, updated, root.GetProperty("HasMore").GetBoolean(), next);
     }
 
     private static void WriteIndexRow(Utf8JsonWriter writer, (Guid Id, string Hash) row)
@@ -84,13 +170,23 @@ internal static class PeerCatalogWire
     }
 
     internal static (byte[] Body, string? ContentEncoding) EncodeIndexReply(
-        IReadOnlyList<(Guid Id, string Hash)> visible, bool more, int cursor, string? requestedTag, string? acceptEncoding)
+        IReadOnlyList<(Guid Id, string Hash)> visible, bool more, int cursor, string? requestedTag, string? acceptEncoding,
+        string? requestedBlocks = null)
     {
-        // Only a matching nonempty page, after all viewer-specific filtering,
-        // can omit Items. Older peers and misses get the full list as before.
-        var match = visible.Count != 0 && requestedTag?.Length == 64
-            && string.Equals(requestedTag, IndexTag(visible), StringComparison.Ordinal);
-        var buffer = new ArrayBufferWriter<byte>(match ? 256 : 256 + Math.Min(visible.Count, 8000) * 72);
+        // This runs only after viewer-specific filtering. Old clients never
+        // send block hints. Changed page sizes fall back to a normal response.
+        var patches = requestedBlocks == BlockProtocol && SupportsBlocks(visible.Count);
+        var previous = patches && requestedTag?.Length == 64 ? PreviousBlocks(requestedTag) : null;
+        string? actualBlocks = null;
+        var actualTag = visible.Count != 0 && (patches || requestedTag?.Length == 64)
+            ? IndexTag(visible, patches && previous == null, out actualBlocks) : null;
+        var match = actualTag != null && requestedTag == actualTag;
+        if (!match && patches && previous != null)
+            actualTag = IndexTag(visible, true, out actualBlocks);
+        if (actualBlocks != null) RememberBlocks(actualTag!, actualBlocks);
+        var changed = match ? null : ChangedBlocks(previous, actualBlocks);
+        var capacity = changed == null ? Math.Min(visible.Count, MaxBlockPage) : changed.Count * BlockSize;
+        var buffer = new ArrayBufferWriter<byte>(match ? 256 : 256 + capacity * 72);
         using (var writer = new Utf8JsonWriter(buffer))
         {
             writer.WriteStartObject();
@@ -98,6 +194,23 @@ internal static class PeerCatalogWire
             writer.WriteBoolean("HasMore", more);
             writer.WriteNumber("NextCursor", cursor);
             if (match) writer.WriteString("UnchangedIndex", requestedTag);
+            else if (changed != null)
+            {
+                writer.WriteString("BaseIndex", requestedTag);
+                writer.WriteString("UpdatedIndex", actualTag);
+                writer.WriteStartArray("ChangedBlocks");
+                foreach (int offset in changed)
+                {
+                    writer.WriteStartObject();
+                    writer.WriteNumber("Offset", offset);
+                    writer.WriteStartArray("Rows");
+                    for (int i = offset; i < Math.Min(offset + BlockSize, visible.Count); i++)
+                        WriteIndexRow(writer, visible[i]);
+                    writer.WriteEndArray();
+                    writer.WriteEndObject();
+                }
+                writer.WriteEndArray();
+            }
             else
             {
                 writer.WriteStartArray("Items");

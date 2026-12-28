@@ -5,9 +5,9 @@
   "overview": "The Jellyfin Federation Plugin allows you to create a unified media library by aggregating content from multiple remote Jellyfin servers. Stream content from any server without file synchronization.",
   "owner": "Angablade",
   "category": "General",
-  "version": "1.4.0.0",
-  "changelog": "Lighter daily checks for unchanged libraries, faster catalog updates, phone navigation for every dashboard section and direct shortcuts to advanced settings. All existing settings remain available.",
+  "version": "1.5.0.0",
+  "changelog": "Atomic incremental saves for large catalogs and smaller changed-page transfers between updated friends. Clean shutdown consolidates the cache. Back up the JSON and its matching .progress file together.",
   "targetAbi": "12.0.0.0",
-  "timestamp": "2026-12-28T18:48:08Z",
+  "timestamp": "2026-12-28T19:11:48Z",
   "imageUrl": "https://raw.githubusercontent.com/CrankyVase/JellyfinFederationPlugin/master/logo.png"
 }

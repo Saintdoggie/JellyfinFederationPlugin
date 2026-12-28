@@ -37,6 +37,8 @@ The two-server fixture covers HEVC with TrueHD and DTS, 4K original-file deliver
 
 ## State right now (2026-12-28, CrankyVase fork)
 
+Version 1.5.0 uses one atomic .progress sidecar for either an intermediate compressed snapshot or a committed delta. Never remove it as a temporary file. CacheDelta.cs, CacheCheckpoint.cs and IncrementalCacheTests cover consolidation and recovery. Index block replies are opt-in and reconstructed against the prior page before verifying the full ordered result. Tests are in IndexTagTests.cs. The storage work reduces writes but still scans the serialized snapshot. The index work reduces response bytes but still enumerates visible titles.
+
 Version 1.4.0 keeps the 1.3 import format key for compatible upgrades. If the import interpretation changes, bump the version inside SyncContext. Changes to labels, navigation or the plugin assembly alone should not force a full import. IndexReviewTests cover the daily selective review, weekly full pass, clock changes and legacy stamps. PeerIndexHashCacheTests cover bounded admission when scans cross the cache limit. The 1.4.0 package and repository belong to CrankyVase. Companion has its own release process and remains unchanged.
 
 ## Previous state (2026-11-29)

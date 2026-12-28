@@ -71,6 +71,8 @@ namespace Jellyfin.Plugin.Federation.Services
         public void Initialize(string cacheFilePath)
         {
             _cacheFilePath = cacheFilePath ?? string.Empty;
+            _savedFingerprint = _baseFingerprint = null;
+            _hasProgress = _hasDelta = _invalidDelta = _closing = false;
             LoadFromDisk();
         }
 
@@ -777,36 +779,48 @@ namespace Jellyfin.Plugin.Federation.Services
                 // can stream straight to disk. If the clock is unchanged, compare
                 // the entire snapshot first: removals and index-only changes do
                 // not advance the timestamp. Never allocate one huge JSON buffer.
-                if (!_hasProgress && _savedFingerprint != null && payload.LastRefreshUtc == _savedRefreshUtc && File.Exists(_cacheFilePath)
+                if (!_hasProgress && (!_hasDelta || File.Exists(ProgressPath)) && _savedFingerprint != null && payload.LastRefreshUtc == _savedRefreshUtc && File.Exists(_cacheFilePath)
                     && SerializeSnapshot(payload, Stream.Null).AsSpan().SequenceEqual(_savedFingerprint))
                 {
                     _logger.LogDebug("[Federation] Cache unchanged; not rewriting {Path}", _cacheFilePath);
                     return true;
                 }
 
-                var compact = checkpoint && _baseFingerprint != null && File.Exists(_cacheFilePath);
-                var destination = compact ? ProgressPath : _cacheFilePath;
-                var tempPath = destination + ".tmp";
+                var compact = checkpoint && !_closing && _baseFingerprint != null && File.Exists(_cacheFilePath);
+                var delta = !checkpoint && !recovered ? TrySaveDelta(payload) : null;
+                var destination = compact || delta != null ? ProgressPath : _cacheFilePath;
                 byte[] fingerprint;
-                try
+                if (delta != null)
                 {
-                    using (var file = new FileStream(tempPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 131072))
-                        fingerprint = compact ? CompressSnapshot(payload, file) : SerializeSnapshot(payload, file);
-                    File.Move(tempPath, destination, true);
+                    fingerprint = delta;
                 }
-                catch
+                else
                 {
-                    try { File.Delete(tempPath); }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-                    if (compact)
+                    var tempPath = destination + ".tmp";
+                    try
                     {
-                        _logger.LogWarning("[Federation] Cannot save compressed progress. Trying the normal cache file");
-                        return WriteSnapshot(recovered);
+                        using (var file = new FileStream(tempPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 131072))
+                        {
+                            fingerprint = compact ? CompressSnapshot(payload, file) : SerializeSnapshot(payload, file);
+                            file.Flush(flushToDisk: true);
+                        }
+                        File.Move(tempPath, destination, true);
                     }
-                    throw;
+                    catch
+                    {
+                        try { File.Delete(tempPath); }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                        if (compact)
+                        {
+                            _logger.LogWarning("[Federation] Cannot save compressed progress. Trying the normal cache file");
+                            return WriteSnapshot(recovered);
+                        }
+                        throw;
+                    }
                 }
                 _hasProgress = compact;
-                if (!compact)
+                _hasDelta = delta != null;
+                if (!compact && !_hasDelta)
                 {
                     _baseFingerprint = fingerprint;
                     try { File.Delete(ProgressPath); }
@@ -1032,8 +1046,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 {
                     // A restart between quarantine and the first save isn't a clean install.
                     var dir = Path.GetDirectoryName(Path.GetFullPath(_cacheFilePath))!;
-                    _recoveryPending = Directory.Exists(dir)
-                        && Directory.EnumerateFiles(dir, Path.GetFileName(_cacheFilePath) + ".corrupt-*").Any();
+                    _recoveryPending = File.Exists(ProgressPath) || (Directory.Exists(dir)
+                        && Directory.EnumerateFiles(dir, Path.GetFileName(_cacheFilePath) + ".corrupt-*").Any());
                     return;
                 }
 
@@ -1095,7 +1109,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 _lastRefreshUtc = _savedRefreshUtc = payload.LastRefreshUtc;
-                _recoveryPending = payload.RecoveryPending;
+                _recoveryPending = _invalidDelta || payload.RecoveryPending;
                 _logger.LogInformation("[Federation] Loaded {Count} cache entries from {Path}", _entries.Count, _cacheFilePath);
             }
             catch (Exception ex)

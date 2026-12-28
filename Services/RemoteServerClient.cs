@@ -875,7 +875,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 var tag = known is { Count: > 0 } ? PeerCatalogWire.IndexTag(known) : null;
-                using var response = await SendGetAsync("/Plugins/Federation/Peer/Items?" + string.Join("&", queryParams), null, null, cancellationToken, acceptGzip: true, indexTag: tag).ConfigureAwait(false);
+                var blocks = PeerCatalogWire.SupportsBlocks(limit) ? PeerCatalogWire.BlockProtocol : null;
+                using var response = await SendGetAsync("/Plugins/Federation/Peer/Items?" + string.Join("&", queryParams), null, null, cancellationToken, acceptGzip: true, indexTag: tag, indexBlocks: blocks).ConfigureAwait(false);
                 if (await RecordCatalogFailureAsync(response, cancellationToken).ConfigureAwait(false))
                 {
                     return null;
@@ -885,6 +886,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 CountCatalogBytes(response, content);
                 using var doc = JsonDocument.Parse(content);
                 var root = doc.RootElement;
+                if (root.TryGetProperty("ChangedBlocks", out _) || root.TryGetProperty("BaseIndex", out _)
+                    || root.TryGetProperty("UpdatedIndex", out _))
+                    return known != null && tag != null && blocks != null
+                        ? PeerCatalogWire.ApplyBlocks(root, known, tag, cursor ?? 0) : null;
+
                 if (root.TryGetProperty("UnchangedIndex", out var unchanged))
                 {
                     // Fail closed on mixed or incomplete replies. A mismatch must
@@ -2755,7 +2761,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <see cref="IRemoteServerClientFactory"/>) outlives any single request
         /// and is reused across different local users.
         /// </summary>
-        private Task<HttpResponseMessage> SendGetAsync(string url, string? localActingUserId, string? localActingUserName, CancellationToken cancellationToken, bool acceptGzip = false, string? indexTag = null)
+        private Task<HttpResponseMessage> SendGetAsync(string url, string? localActingUserId, string? localActingUserName, CancellationToken cancellationToken, bool acceptGzip = false, string? indexTag = null, string? indexBlocks = null)
         {
             if (string.IsNullOrEmpty(localActingUserId) && !acceptGzip && indexTag == null)
             {
@@ -2769,6 +2775,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             if (indexTag != null) request.Headers.Add(PeerCatalogWire.IndexTagHeader, indexTag);
+            if (indexBlocks != null) request.Headers.Add(PeerCatalogWire.BlockHeader, indexBlocks);
 
             if (acceptGzip)
             {

@@ -13,8 +13,8 @@ namespace Jellyfin.Plugin.Federation.Services;
 
 public partial class FederationItemCache
 {
-    // Only intermediate saves are compressed. A previous plugin can always
-    // open the last ordinary JSON file. Bind progress to that exact generation.
+    // A single slot holds either a complete in-flight checkpoint or the
+    // latest committed delta. Both bind to the exact same base generation.
     private string ProgressPath => _cacheFilePath + ".progress";
     private static ReadOnlySpan<byte> ProgressMagic => "JFCP1"u8;
     private byte[]? _baseFingerprint;
@@ -25,7 +25,11 @@ public partial class FederationItemCache
 
     internal bool SaveCheckpoint()
     {
-        lock (_saveGate) return WriteSnapshot(recovered: false, checkpoint: true);
+        lock (_saveGate)
+        {
+            if (_closing || !ConsolidateDelta()) return false;
+            return WriteSnapshot(recovered: false, checkpoint: true);
+        }
     }
 
     private byte[] CompressSnapshot(CachePayload payload, FileStream file)
@@ -115,32 +119,48 @@ public partial class FederationItemCache
     private CachePayload? ReadProgress(FileStream file)
     {
         if (!File.Exists(ProgressPath)) return null;
+        // Unknown or torn headers may belong to a committed update. Keep
+        // destructive reconciliation blocked until a full recovery in that case.
+        bool delta = true;
         try
         {
             using var progress = File.OpenRead(ProgressPath);
             Span<byte> magic = stackalloc byte[ProgressMagic.Length];
             progress.ReadExactly(magic);
-            if (!magic.SequenceEqual(ProgressMagic)
-                || File.GetLastWriteTimeUtc(ProgressPath) < File.GetLastWriteTimeUtc(_cacheFilePath)) return null;
+            delta = !magic.SequenceEqual(ProgressMagic);
+            if (delta && !magic.SequenceEqual(DeltaMagic)) throw new InvalidDataException("Unknown progress format");
+            // A backup tool can restore the JSON after its change file. The
+            // parent digest, not the copy timestamp, identifies a delta's base.
+            if (!delta && File.GetLastWriteTimeUtc(ProgressPath) < File.GetLastWriteTimeUtc(_cacheFilePath)) return null;
             var parent = new byte[SHA256.HashSizeInBytes];
             var digest = new byte[SHA256.HashSizeInBytes];
             progress.ReadExactly(parent);
             progress.ReadExactly(digest);
-            if (!SHA256.HashData(file).AsSpan().SequenceEqual(parent)) return null;
-            using var gzip = new GZipStream(progress, CompressionMode.Decompress);
+            var original = SHA256.HashData(file);
+            if (!original.AsSpan().SequenceEqual(parent))
+            {
+                // The JSON can already be the committed result if the process
+                // stopped after promoting it but before retiring the sidecar.
+                _invalidDelta = delta && !original.AsSpan().SequenceEqual(digest);
+                return null;
+            }
+            using Stream decoded = delta ? new DeltaReader(file, progress)
+                : new GZipStream(progress, CompressionMode.Decompress);
             using var sha = SHA256.Create();
-            using var reader = new CryptoStream(gzip, sha, CryptoStreamMode.Read);
+            using var reader = new CryptoStream(decoded, sha, CryptoStreamMode.Read);
             var snapshot = JsonSerializer.Deserialize<CachePayload>(reader, CacheJsonOptions);
             if (snapshot?.Entries == null || !digest.AsSpan().SequenceEqual(sha.Hash))
                 throw new InvalidDataException("Incomplete cache checkpoint");
             _baseFingerprint = parent;
             _savedFingerprint = digest;
-            _hasProgress = true;
+            _hasDelta = delta;
+            _hasProgress = !delta;
             _logger.LogInformation("[Federation] Resuming from saved library progress");
             return snapshot;
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or JsonException or CryptographicException)
         {
+            _invalidDelta = delta;
             _logger.LogWarning(ex, "[Federation] Ignoring unreadable progress. Loading the previous library");
             return null;
         }
