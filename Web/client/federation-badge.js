@@ -996,6 +996,8 @@
   // Concurrent polls share a single request. A timed-out response must
   // never replace a newer catalog, even if a browser ignores cancellation.
   var catalogRequest = null;
+  // Keep the validator only in memory, alongside the accepted representation.
+  var catalogTag = '';
   var catalogNames = [];
   var lastCatalogAt = 0;
   function cancelCatalog() {
@@ -1019,9 +1021,15 @@
     }, 25000);
     var options = { credentials: 'same-origin', cache: 'no-store' };
     if (request.controller) { options.signal = request.controller.signal; }
+    if (catalogLoaded && catalogTag) { options.headers = { 'If-None-Match': catalogTag }; }
     request.done = federationFetch('/Plugins/Federation/ClientCatalog', options)
       .then(function (res) {
+        if (res.status === 304 && catalogRequest === request && token === (getToken() || '') && catalogTag) {
+          lastCatalogAt = Date.now();
+          return null;
+        }
         if (!res.ok) { throw new Error('Catalog unavailable'); }
+        request.tag = res.headers && res.headers.get ? res.headers.get('ETag') : '';
         return res.json();
       })
       .then(function (catalog) {
@@ -1063,6 +1071,7 @@
         recentImports = catalog.recentImports === true && (hasDirectFriends || hasFlex);
         if (offlineCount !== offlineSources || !recentImports) { clearFriendRows(friendLatest); }
         offlineSources = offlineCount;
+        catalogTag = /^W\/"[0-9a-f]{32}"$/.test(request.tag) ? request.tag : '';
         catalogLoaded = true;
         rememberFriendNames();
         scheduleScan();
@@ -4594,6 +4603,7 @@
     clearFriendRows(friendLatest);
     if (editionView) { editionView.links.remove(); editionView = null; }
     catalogLoaded = false;
+    catalogTag = '';
     clearFriendRows(friendFavorites);
     clearFriendRows(friendPopular);
     document.querySelectorAll('.federation-source-tag,.federation-badge-corner,.federation-origin-filter').forEach(function (el) { el.remove(); });

@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
@@ -35,6 +36,7 @@ namespace Jellyfin.Plugin.Federation.Services
         // Fingerprint of the file as last written or read, so an unchanged cache
         // (13 MB for 12,600 items) is not rewritten after every sync.
         private byte[]? _savedFingerprint;
+        private DateTime _savedRefreshUtc;
 
         /// <summary>Where the cache is stored; empty until initialized.</summary>
         public string CacheFilePath => _cacheFilePath;
@@ -194,21 +196,21 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public string? TryGetLocalKeyForRemoteItem(string serverId, Guid remoteItemId)
         {
-            if (_remoteIndex.TryGetValue((serverId, remoteItemId), out var key)
-                && _entries.TryGetValue(key, out var entry)
-                && entry.HasSource(serverId, remoteItemId))
-            {
-                return key;
-            }
+            return FindExact(serverId, remoteItemId, out var key) == null ? null : key;
+        }
 
-            return null;
+        private FederatedCacheEntry? FindExact(string serverId, Guid remoteItemId, out string? key)
+        {
+            return _remoteIndex.TryGetValue((serverId, remoteItemId), out key)
+                && _entries.TryGetValue(key, out var entry)
+                && entry.HasSource(serverId, remoteItemId) ? entry : null;
         }
 
         private void RemoveStaleIndexEntries()
         {
             foreach (var pair in _remoteIndex)
             {
-                if (TryGetLocalKeyForRemoteItem(pair.Key.ServerId, pair.Key.RemoteItemId) == null)
+                if (!_entries.TryGetValue(pair.Value, out var entry) || !entry.HasSource(pair.Key.ServerId, pair.Key.RemoteItemId))
                 {
                     // Compare both key and value so a concurrent re-key is preserved.
                     ((ICollection<KeyValuePair<(string ServerId, Guid RemoteItemId), string>>)_remoteIndex).Remove(pair);
@@ -239,15 +241,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 return;
             }
 
-            var sources = entry.GetSourcesSnapshot();
-            for (int i = 0; i < sources.Length; i++)
-            {
-                if (sources[i].ServerId == serverId && sources[i].RemoteItemId == remoteItemId)
-                {
-                    _remoteIndex[(serverId, remoteItemId)] = key;
-                    return;
-                }
-            }
+            if (entry.HasSource(serverId, remoteItemId))
+                _remoteIndex[(serverId, remoteItemId)] = key;
         }
 
         /// <summary>
@@ -264,14 +259,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             foreach (var kvp in _entries)
             {
-                var sources = kvp.Value.GetSourcesSnapshot();
-                for (int i = 0; i < sources.Length; i++)
-                {
-                    if (sources[i].RemoteItemId == remoteItemId)
-                    {
-                        return kvp.Value;
-                    }
-                }
+                if (kvp.Value.HasRemoteId(remoteItemId)) return kvp.Value;
             }
 
             return null;
@@ -348,8 +336,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 desiredKey = EditionIdentity.ProviderKey(desiredKey, title);
 
             string? incompatible = null;
-            if (TryGetLocalKeyForRemoteItem(serverId, remoteItemId) is { } existingKey
-                && _entries.TryGetValue(existingKey, out var existing)
+            if (FindExact(serverId, remoteItemId, out var existingKey) is { } existing && existingKey != null
                 && existing.MappingName.Equals(mappingName, StringComparison.OrdinalIgnoreCase) && existing.ItemType == itemType)
             {
                 if (Fits(existing))
@@ -357,7 +344,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     // A previously raw movie just gained the id of a known movie.
                     // Keep the established poster and move the complete file record.
                     if (itemType == "Movie" && IsRawKey(existingKey) && !IsRawKey(desiredKey)
-                        && existing.GetSourcesSnapshot() is [var copy]
+                        && existing.SingleSource() is { } copy
                         && (_entries.TryGetValue(desiredKey, out var known)
                             || (_aliases.TryGetValue(desiredKey, out var home) && _entries.TryGetValue(home, out known)))
                         && known != existing && Fits(known)
@@ -376,10 +363,10 @@ namespace Jellyfin.Plugin.Federation.Services
                 incompatible = existingKey;
                 // A refresh can be the first evidence that a shared card held
                 // different timelines. Quarantine it before it looks unambiguous.
-                if (itemType is "Movie" or "Episode" && existing.GetSourcesSnapshot().Length > 1)
+                if (itemType is "Movie" or "Episode" && existing.SourceCount > 1)
                     MarkProgressSplit(existing, serverId, remoteItemId);
                 existing.RemoveSources(serverId, new[] { remoteItemId });
-                if (existing.GetSourcesSnapshot().Length == 0) _entries.TryRemove(existingKey, out _);
+                if (existing.SourceCount == 0) _entries.TryRemove(existingKey, out _);
             }
 
             _entries.TryGetValue(desiredKey, out var exact);
@@ -448,6 +435,17 @@ namespace Jellyfin.Plugin.Federation.Services
         public int PruneServerSources(string mappingName, string serverId, IReadOnlyCollection<Guid> seenRemoteItemIds)
         {
             var removed = 0;
+            // Bulk callers can supply arrays. Keep membership checks linear
+            // for an entire mapping instead of scanning the array for each item.
+            if (seenRemoteItemIds is Guid[] or List<Guid> && seenRemoteItemIds.Count > 32)
+                seenRemoteItemIds = seenRemoteItemIds.ToHashSet();
+
+            // The predicate is consumed synchronously under each entry lock.
+            // Reuse it across the pass instead of allocating one per title.
+            string currentKey = string.Empty;
+            Func<Guid, bool> stale = id => !seenRemoteItemIds.Contains(id)
+                || _remoteIndex.TryGetValue((serverId, id), out var owner)
+                    && !string.Equals(owner, currentKey, StringComparison.OrdinalIgnoreCase);
             foreach (var kvp in _entries)
             {
                 var entry = kvp.Value;
@@ -459,11 +457,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 // A raw key can become the stable home of a provider match after
                 // a re-scrape. Prune exact sources, never an entire shared row.
                 // Even a seen copy is stale if a different key now owns it.
-                entry.PruneSources(serverId, id => !seenRemoteItemIds.Contains(id)
-                    || _remoteIndex.TryGetValue((serverId, id), out var owner)
-                        && !string.Equals(owner, entry.Key, StringComparison.OrdinalIgnoreCase));
-
-                if (entry.GetSourcesSnapshot().Length == 0 && _entries.TryRemove(kvp.Key, out _))
+                currentKey = entry.Key;
+                entry.PruneSources(serverId, stale);
+                if (entry.SourceCount == 0 && _entries.TryRemove(kvp.Key, out _))
                 {
                     removed++;
                 }
@@ -614,6 +610,11 @@ namespace Jellyfin.Plugin.Federation.Services
 
         private void IndexSources(FederatedCacheEntry entry)
         {
+            if (entry.SingleSource() is { } only)
+            {
+                _remoteIndex[(only.ServerId, only.RemoteItemId)] = entry.Key;
+                return;
+            }
             foreach (var source in entry.GetSourcesSnapshot())
             {
                 _remoteIndex[(source.ServerId, source.RemoteItemId)] = entry.Key;
@@ -640,12 +641,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// item - the condition for skipping its download as unchanged.
         /// </summary>
         public bool HoldsRemoteItem(string mappingName, string serverId, Guid remoteItemId)
-        {
-            var key = TryGetLocalKeyForRemoteItem(serverId, remoteItemId);
-            return key != null
-                && _entries.TryGetValue(key, out var entry)
-                && entry.MappingName.Equals(mappingName, StringComparison.OrdinalIgnoreCase);
-        }
+            => FindExact(serverId, remoteItemId, out _)?.MappingName.Equals(mappingName, StringComparison.OrdinalIgnoreCase) == true;
 
         private void RemoveSyncIndexes(string mappingName)
         {
@@ -667,13 +663,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     continue;
                 }
 
-                foreach (var source in entry.GetSourcesSnapshot())
-                {
-                    if (source.ServerId == serverId)
-                    {
-                        ids.Add(source.RemoteItemId);
-                    }
-                }
+                entry.CollectRemoteIds(serverId, ids);
             }
 
             return ids;
@@ -761,11 +751,13 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 // Sorted so the same content always serializes to the same bytes.
+                var snapshots = _entries.Values.Select(e => e.Snapshot()).ToList();
+                snapshots.Sort(static (a, b) => string.CompareOrdinal(a.Key, b.Key));
                 var payload = new CachePayload
                 {
                     RecoveryPending = _recoveryPending && !recovered,
                     LastRefreshUtc = _lastRefreshUtc,
-                    Entries = _entries.Values.Select(e => e.Snapshot()).OrderBy(e => e.Key, StringComparer.Ordinal).ToList(),
+                    Entries = snapshots,
                     // A prune or mapping rebuild can outpace the journal checkpoint.
                     ProgressSplits = _progressSplits.IsEmpty ? null : _progressSplits.OrderBy(p => p.Key, StringComparer.Ordinal).ToDictionary(),
                     SyncIndexes = _syncIndexes.Count == 0 ? null : _syncIndexes.OrderBy(pair => pair.Key, StringComparer.Ordinal).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase),
@@ -773,18 +765,33 @@ namespace Jellyfin.Plugin.Federation.Services
                     PendingRemovals = _pendingRemovals.Count == 0 ? null : _pendingRemovals.OrderBy(pair => pair.Key, StringComparer.Ordinal).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase)
                 };
 
-                var json = JsonSerializer.SerializeToUtf8Bytes(payload, CacheJsonOptions);
-                var fingerprint = System.Security.Cryptography.SHA256.HashData(json);
-                if (_savedFingerprint != null && fingerprint.AsSpan().SequenceEqual(_savedFingerprint) && File.Exists(_cacheFilePath))
+                // An upsert changes the persisted timestamp, so a new checkpoint
+                // can stream straight to disk. If the clock is unchanged, compare
+                // the entire snapshot first: removals and index-only changes do
+                // not advance the timestamp. Never allocate one huge JSON buffer.
+                if (_savedFingerprint != null && payload.LastRefreshUtc == _savedRefreshUtc && File.Exists(_cacheFilePath)
+                    && SerializeSnapshot(payload, Stream.Null).AsSpan().SequenceEqual(_savedFingerprint))
                 {
                     _logger.LogDebug("[Federation] Cache unchanged; not rewriting {Path}", _cacheFilePath);
                     return Task.CompletedTask;
                 }
 
                 var tempPath = _cacheFilePath + ".tmp";
-                File.WriteAllBytes(tempPath, json);
-                File.Move(tempPath, _cacheFilePath, true);
+                byte[] fingerprint;
+                try
+                {
+                    using (var file = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 131072))
+                        fingerprint = SerializeSnapshot(payload, file);
+                    File.Move(tempPath, _cacheFilePath, true);
+                }
+                catch
+                {
+                    try { File.Delete(tempPath); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                    throw;
+                }
                 _savedFingerprint = fingerprint;
+                _savedRefreshUtc = payload.LastRefreshUtc;
                 // Reconciliation stays protected through the recovery pass and any failed save.
                 if (recovered)
                 {
@@ -924,6 +931,68 @@ namespace Jellyfin.Plugin.Federation.Services
             return entry;
         }
 
+        private static byte[] SerializeSnapshot(CachePayload snapshot, Stream destination)
+        {
+            using var digest = SHA256.Create();
+            using var stream = new CryptoStream(destination, digest, CryptoStreamMode.Write, leaveOpen: true);
+            JsonSerializer.Serialize(stream, snapshot, CacheJsonOptions);
+            stream.FlushFinalBlock();
+            return digest.Hash!;
+        }
+
+        private void RestoreEntries(List<FederatedCacheEntry> entries)
+        {
+            _entries.Clear();
+            _remoteIndex.Clear();
+
+            // Share common strings for the lifetime of this catalog only.
+            var common = new Dictionary<string, string>(StringComparer.Ordinal);
+            string Shared(string value)
+            {
+                if (value == null || value.Length > 128) return value!;
+                if (common.TryGetValue(value, out var stored)) return stored;
+                if (common.Count < 1024) common.Add(value, value);
+                return value;
+            }
+
+            // Normal snapshots have one row per key and one owner per source.
+            // Preserve disk order for the edition migration that follows. Only
+            // legacy/conflicting records need the previous stable tie-break sort.
+            foreach (var entry in entries)
+            {
+                if (string.IsNullOrWhiteSpace(entry.Key)) throw new JsonException("Missing federation cache entry key");
+                entry.MappingName = Shared(entry.MappingName);
+                entry.ItemType = Shared(entry.ItemType);
+                // Iterate the private, freshly deserialized row before publishing it.
+                foreach (var source in entry.Sources)
+                {
+                    source.ServerId = Shared(source.ServerId);
+                    if (!_remoteIndex.TryAdd((source.ServerId, source.RemoteItemId), entry.Key))
+                    {
+                        RestoreConflictingEntries(entries);
+                        return;
+                    }
+                }
+                if (!_entries.TryAdd(entry.Key, entry))
+                {
+                    RestoreConflictingEntries(entries);
+                    return;
+                }
+            }
+        }
+
+        private void RestoreConflictingEntries(List<FederatedCacheEntry> entries)
+        {
+            _entries.Clear();
+            _remoteIndex.Clear();
+            foreach (var entry in entries.OrderBy(e => e.LastRefreshedUtc).ThenBy(e => e.Key, StringComparer.Ordinal))
+            {
+                if (string.IsNullOrWhiteSpace(entry.Key)) throw new JsonException("Missing federation cache entry key");
+                _entries[entry.Key] = entry;
+                IndexSources(entry);
+            }
+        }
+
         private void LoadFromDisk()
         {
             if (string.IsNullOrEmpty(_cacheFilePath))
@@ -942,9 +1011,16 @@ namespace Jellyfin.Plugin.Federation.Services
                     return;
                 }
 
-                var bytes = File.ReadAllBytes(_cacheFilePath);
-                _savedFingerprint = System.Security.Cryptography.SHA256.HashData(bytes);
-                var payload = JsonSerializer.Deserialize<CachePayload>(bytes, CacheJsonOptions);
+                // Hash the same bytes we parse. Never reopen a potentially replaced
+                // file to generate the fingerprint used by replay receipts.
+                CachePayload? payload;
+                using (var file = File.OpenRead(_cacheFilePath))
+                using (var sha = SHA256.Create())
+                using (var reader = new CryptoStream(file, sha, CryptoStreamMode.Read))
+                {
+                    payload = JsonSerializer.Deserialize<CachePayload>(reader, CacheJsonOptions);
+                    _savedFingerprint = sha.Hash;
+                }
                 if (payload?.Entries == null)
                 {
                     throw new JsonException("Missing federation cache entries");
@@ -954,18 +1030,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 // index. Restoring only _entries made every persisted stream
                 // return 404 after restart until its peer synced successfully.
                 // Rebuild all sources, including fallback servers, before use.
-                _entries.Clear();
-                _remoteIndex.Clear();
-                foreach (var entry in payload.Entries.OrderBy(e => e.LastRefreshedUtc).ThenBy(e => e.Key, StringComparer.Ordinal))
-                {
-                    if (string.IsNullOrWhiteSpace(entry.Key))
-                    {
-                        throw new JsonException("Missing federation cache entry key");
-                    }
-
-                    _entries[entry.Key] = entry;
-                    IndexSources(entry);
-                }
+                RestoreEntries(payload.Entries);
 
                 if (payload.ProgressSplits != null)
                 {
@@ -999,7 +1064,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
                 }
 
-                _lastRefreshUtc = payload.LastRefreshUtc;
+                _lastRefreshUtc = _savedRefreshUtc = payload.LastRefreshUtc;
                 _recoveryPending = payload.RecoveryPending;
                 _logger.LogInformation("[Federation] Loaded {Count} cache entries from {Path}", _entries.Count, _cacheFilePath);
             }
@@ -1140,6 +1205,35 @@ namespace Jellyfin.Plugin.Federation.Services
             }
         }
 
+        internal int SourceCount
+        {
+            get { lock (_sync) return Sources.Count; }
+        }
+
+        internal bool HasRemoteId(Guid id)
+        {
+            lock (_sync)
+            {
+                foreach (var source in Sources)
+                    if (source.RemoteItemId == id) return true;
+                return false;
+            }
+        }
+
+        internal void CollectRemoteIds(string serverId, HashSet<Guid> ids)
+        {
+            lock (_sync)
+            {
+                foreach (var source in Sources)
+                    if (source.ServerId == serverId) ids.Add(source.RemoteItemId);
+            }
+        }
+
+        internal FederatedSource? SingleSource()
+        {
+            lock (_sync) return Sources.Count == 1 ? Sources[0] : null;
+        }
+
         public FederatedSource[] GetSourcesSnapshot()
         {
             lock (_sync)
@@ -1174,7 +1268,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
             var legacy = Metadata.RemoteNativeId;
             return legacy != null
-                && (GetSourcesSnapshot().Length == 1 || ExternalItemIds.PlexRatingKeyToGuid(legacy) == source.RemoteItemId)
+                && (SourceCount == 1 || ExternalItemIds.PlexRatingKeyToGuid(legacy) == source.RemoteItemId)
                 ? legacy
                 : null;
         }
@@ -1234,9 +1328,15 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             lock (_sync)
             {
-                var removed = Sources.Where(s => s.ServerId == serverId && remove(s.RemoteItemId)).ToHashSet();
-                if (removed.Count == 0) return 0;
-                Sources = Sources.Where(s => !removed.Contains(s)).ToList();
+                HashSet<FederatedSource>? removed = null;
+                foreach (var source in Sources)
+                    if (source.ServerId == serverId && remove(source.RemoteItemId))
+                        (removed ??= new()).Add(source);
+                if (removed == null) return 0;
+                var kept = new List<FederatedSource>(Sources.Count - removed.Count);
+                foreach (var source in Sources)
+                    if (!removed.Contains(source)) kept.Add(source);
+                Sources = kept;
                 if (Sources.Count != 0 && ItemType is ("Movie" or "Episode"))
                 {
                     var prunes = ProgressPrunes ?? new FederationItemCache.ProgressSplit(ItemType, default);
@@ -1410,7 +1510,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
         private void ReSortSources()
         {
-            Sources = Sources.OrderBy(s => s.Priority).ThenBy(s => s.ServerId).ToList();
+            if (Sources.Count > 1) Sources = Sources.OrderBy(s => s.Priority).ThenBy(s => s.ServerId).ToList();
             PrimarySourceIndex = 0;
         }
     }

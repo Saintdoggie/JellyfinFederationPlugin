@@ -105,9 +105,21 @@ namespace Jellyfin.Plugin.Federation.Services
         // How many friends the check phase talks to at once.
         internal int MaxParallelFriends { get; set; } = 4;
 
-        // 100 ids keep each request line comfortably under common 8 KB limits
-        // (Kestrel, nginx), also behind a reverse proxy.
-        internal int IdsBatchSize { get; set; } = 100;
+        // 200 compact GUIDs occupy 6.6 KB. Keep the existing 100-ID path
+        // available for narrower proxies, active playback and smaller hosts.
+        internal int IdsBatchSize { get; set; } = PeerCatalogWire.MaxIdsPerRequest;
+        internal Func<bool>? BusyForTests { get; set; }
+
+        private bool BusyForImport()
+        {
+            if (BusyForTests != null) return BusyForTests();
+            var memory = GC.GetGCMemoryInfo();
+            if (memory.TotalAvailableMemoryBytes is > 0 and < 2_147_483_648L
+                || (memory.HighMemoryLoadThresholdBytes > 0 && memory.MemoryLoadBytes >= memory.HighMemoryLoadThresholdBytes))
+                return true;
+            var sessions = _serviceProvider.GetService<MediaBrowser.Controller.Session.ISessionManager>();
+            return sessions?.Sessions.Any(s => s.NowPlayingItem != null) == true;
+        }
 
         /// <summary>
         /// Stored per-title hashes are trusted for at most this long; then every
@@ -2334,6 +2346,9 @@ namespace Jellyfin.Plugin.Federation.Services
 
             var stored = _cache.GetSyncIndex(key);
             var index = new Dictionary<Guid, string>(stored?.Items.Count ?? 0);
+            // A large, known index is normally served from the peer's hash
+            // cache. Retry a rejected or stalled page at its original cursor.
+            bool largePage = IndexPageSize == 2000 && stored?.Items.Count > IndexPageSize && !BusyForImport();
             int? cursor = null;
             for (var page = 0; ; page++)
             {
@@ -2349,7 +2364,15 @@ namespace Jellyfin.Plugin.Federation.Services
                 var requestCursor = cursor;
                 var requestSize = page == 0 && stored == null ? 1 : IndexPageSize;
                 var indexPage = await WithRetriesAsync(
-                    () => client.GetCatalogIndexPageAsync(mediaType, source.RemoteLibraryId, requestCursor, requestSize, cancellationToken),
+                    async () =>
+                    {
+                        if (largePage && BusyForImport()) largePage = false;
+                        var size = largePage ? 8000 : requestSize;
+                        var start = System.Diagnostics.Stopwatch.GetTimestamp();
+                        var result = await client.GetCatalogIndexPageAsync(mediaType, source.RemoteLibraryId, requestCursor, size, cancellationToken).ConfigureAwait(false);
+                        if (result == null || System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalSeconds > 2) largePage = false;
+                        return result;
+                    },
                     "A title-list page",
                     server,
                     cancellationToken).ConfigureAwait(false);
@@ -2402,6 +2425,18 @@ namespace Jellyfin.Plugin.Federation.Services
                 Next = new SyncIndexSnapshot { Context = context, FullRefreshUtc = trusted ? stored!.FullRefreshUtc : now }
             };
 
+            if (trusted)
+            {
+                var retained = Math.Min(index.Count, stored!.Items.Count);
+                plan.Next.Items.EnsureCapacity(retained);
+                plan.Keep.EnsureCapacity(retained);
+            }
+            else
+            {
+                plan.ToFetch.EnsureCapacity(index.Count);
+                plan.Changed.EnsureCapacity(index.Count);
+            }
+
             foreach (var (id, hash) in index)
             {
                 if (trusted
@@ -2425,11 +2460,16 @@ namespace Jellyfin.Plugin.Federation.Services
                 plan.Changed.Add(id);
             }
 
-            if (stored != null)
+            // Equal cardinality plus a proven match for each incoming ID
+            // implies no deletions. Equal counts alone are never sufficient.
+            if (stored != null && (plan.ToFetch.Count > 0 || index.Count != stored.Items.Count))
             {
-                var gone = stored.Items.Where(pair => !index.ContainsKey(pair.Key)).ToList();
-                plan.Changed.UnionWith(gone.Select(pair => pair.Key));
-                plan.Removed = gone.Count(pair => !pair.Value.Skip);
+                foreach (var pair in stored.Items)
+                {
+                    if (index.ContainsKey(pair.Key)) continue;
+                    plan.Changed.Add(pair.Key);
+                    if (!pair.Value.Skip) plan.Removed++;
+                }
             }
 
             return new IndexPlanResult(true, plan);
@@ -2443,27 +2483,63 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var pending = new Queue<Task<List<BaseItemDto>?>>();
-            Task<List<BaseItemDto>?> Fetch(Guid[] ids) => WithRetriesAsync(async () =>
+            var slow = 0;
+            var busy = BusyForImport();
+            var target = Math.Clamp(IdsBatchSize, 1, PeerCatalogWire.MaxIdsPerRequest);
+            var checkedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            async Task<List<BaseItemDto>?> Read(Guid[] ids)
             {
+                if (ids.Length > 100 && client.SmallBatches)
+                {
+                    var first = await Read(ids[..100]).ConfigureAwait(false);
+                    if (first == null) return null;
+                    var rest = await Read(ids[100..]).ConfigureAwait(false);
+                    if (rest == null) return null;
+                    first.AddRange(rest);
+                    return first;
+                }
+
+                var start = System.Diagnostics.Stopwatch.GetTimestamp();
                 var items = await client.GetItemsAsync(mediaType: plan.MediaType, parentId: source.RemoteLibraryId,
                     ids: ids, limit: ids.Length, cancellationToken: stop.Token).ConfigureAwait(false);
-                // A truncated successful HTTP response can otherwise prune titles.
-                // Reject duplicates and unrelated IDs as well as a short list.
+                if (items == null || System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds > 750)
+                    System.Threading.Volatile.Write(ref slow, 1);
+                if (items == null && ids.Length > 100 && client.SmallBatches)
+                    return await Read(ids).ConfigureAwait(false);
                 if (items == null || items.Count != ids.Length) return null;
                 var expected = ids.ToHashSet();
                 return items.All(item => expected.Remove(item.Id)) ? items : null;
-            }, "A download batch", server, stop.Token);
+            }
 
             try
             {
-                foreach (var ids in plan.ToFetch.Chunk(Math.Max(1, IdsBatchSize)))
+                // Start with two in flight. Only ramp up after a successful
+                // batch. Drop back to two without abandoning pending results.
+                var position = 0;
+                var ramp = false;
+                while (position < plan.ToFetch.Count || pending.Count > 0)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    pending.Enqueue(Fetch(ids));
-                    if (pending.Count == 2) yield return await pending.Dequeue().ConfigureAwait(false);
+                    stop.Token.ThrowIfCancellationRequested();
+                    if (System.Diagnostics.Stopwatch.GetElapsedTime(checkedAt).TotalSeconds >= 1)
+                    {
+                        busy = BusyForImport();
+                        checkedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                    }
+                    var limited = busy || client.SmallBatches || System.Threading.Volatile.Read(ref slow) != 0;
+                    var width = !limited && ramp && target > 100 ? 4 : 2;
+                    var size = limited ? Math.Min(100, target) : target;
+                    while (position < plan.ToFetch.Count && pending.Count < width)
+                    {
+                        var ids = new Guid[Math.Min(size, plan.ToFetch.Count - position)];
+                        plan.ToFetch.CopyTo(position, ids, 0, ids.Length);
+                        position += ids.Length;
+                        pending.Enqueue(WithRetriesAsync(() => Read(ids), "A download batch", server, stop.Token));
+                    }
+                    var items = await pending.Dequeue().ConfigureAwait(false);
+                    yield return items;
+                    if (items == null) yield break;
+                    ramp = true;
                 }
-
-                if (pending.Count > 0) yield return await pending.Dequeue().ConfigureAwait(false);
             }
             finally
             {
@@ -2505,7 +2581,8 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var total = plan.Keep.Count;
-            var batchNumber = 0;
+            var imported = 0;
+            var checkpoint = Math.Max(1, SaveEveryBatches) * Math.Clamp(IdsBatchSize, 1, 100);
             try
             {
                 var bytesBefore = client.CatalogBytesReceived;
@@ -2572,7 +2649,9 @@ namespace Jellyfin.Plugin.Federation.Services
 
                     // Only publish immutable snapshots. A full dictionary copy per
                     // batch grows quadratically. Copy at disk checkpoints instead.
-                    if (++batchNumber % Math.Max(1, SaveEveryBatches) == 0)
+                    var previous = imported;
+                    imported += items.Count;
+                    if (imported / checkpoint != previous / checkpoint)
                     {
                         _cache.SetSyncIndex(plan.Key, CopyOf(plan.Next));
                         await _cache.SaveAsync(cancellationToken).ConfigureAwait(false);
@@ -2583,7 +2662,7 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 // An interrupted run can resume with every successfully imported
                 // item. This plan is no longer mutated after this point.
-                if (batchNumber > 0 || plan.ToFetch.Count == 0)
+                if (imported > 0 || plan.ToFetch.Count == 0)
                     _cache.SetSyncIndex(plan.Key, plan.Next);
             }
 

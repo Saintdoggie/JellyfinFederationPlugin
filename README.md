@@ -149,8 +149,15 @@ destination. **Select shown** and **Clear shown** affect only matching rows.
 Review the selected count and choose **Save library choices** to apply changes.
 
 Federation checks the saved index first on repeat syncs with compatible friends.
-When several metadata batches are needed, two can travel at once. They are
-applied in order. Incomplete replies are retried and cannot authorize removals.
+With an idle receiver, Federation can request up to four metadata batches at
+once after the first successful response. Active playback, low memory, slow
+downloads and short proxy request limits reduce that to two smaller batches.
+Results are applied in order. Incomplete replies are retried and cannot
+authorize removals. Recovery checkpoints still happen every 2,000 titles.
+
+Large catalogs load and save as a stream to limit memory use. An unchanged
+web catalog poll rechecks availability and uses a private HTTP validator to
+avoid sending the same list again. No new runtime or database is required.
 
 ### Design credit
 

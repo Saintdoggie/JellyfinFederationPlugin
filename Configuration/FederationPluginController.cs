@@ -757,22 +757,25 @@ namespace Jellyfin.Plugin.Federation.Api
         public ActionResult<object> GetClientCatalog()
         {
             var catalog = BuildClientCatalog();
-            var servers = Plugin.Instance?.Configuration?.RemoteServers ?? [];
-            var hasFriends = servers.Any(FriendLibrary.Direct);
-            var hasFlex = servers.Any(s => s.Enabled && FlexPrivacy.IsFlex(s));
-            var offlineSources = servers.Count(s => (FriendLibrary.Direct(s) || (s.Enabled && FlexPrivacy.IsFlex(s)))
-                && _availability.IsOffline(s.Id));
             Response.Headers.CacheControl = "private, no-store";
+            Response.Headers.ETag = catalog.Tag;
+            if (Request.GetTypedHeaders().IfNoneMatch?.Any(tag => tag.ToString() == catalog.Tag) == true)
+                return StatusCode(StatusCodes.Status304NotModified);
             return Ok(new { items = catalog.Items, unavailableIds = catalog.UnavailableIds,
-                hasFriends, hasFlex, offlineSources, recentImports = true });
+                hasFriends = catalog.HasFriends, hasFlex = catalog.HasFlex,
+                offlineSources = catalog.OfflineSources, recentImports = true });
         }
 
-        private (Dictionary<string, string> Items, List<string> UnavailableIds) BuildClientCatalog()
+        private CatalogProjection.Snapshot BuildClientCatalog()
         {
-            return CatalogProjection.Build(_federationManager.Cache.GetEntriesForAvailability(),
-                Plugin.Instance?.Configuration?.RemoteServers ?? new List<RemoteServer>(),
+            var config = Plugin.Instance?.Configuration;
+            var cache = _federationManager.Cache;
+            return CatalogProjection.For(cache).Read(cache.GetEntriesForAvailability(),
+                config?.RemoteServers ?? [],
                 id => _availability.GetAvailability(id)?.Reachability ?? ServerReachability.Unknown,
-                _federationManager.ComputeItemId);
+                _federationManager.ComputeItemId,
+                config?.HiddenFederatedItemIds is { Count: > 0 } hidden ? new(hidden, StringComparer.OrdinalIgnoreCase) : null,
+                HttpContext.RequestAborted);
         }
 
         /// <summary>

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using System.Text.Json;
 using Jellyfin.Plugin.Federation.Services;
 using MediaBrowser.Model.Dto;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -71,6 +72,73 @@ public class FederationCacheSerializationTests
         {
             File.Delete(path);
         }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ConflictingSourcesRestoreNewestOwnerThenOrdinalKeyRegardlessOfFileOrder(bool sameTime)
+    {
+        var directory = Directory.CreateTempSubdirectory("fed-owner-");
+        try
+        {
+            var path = Path.Combine(directory.FullName, "cache.json");
+            var shared = Guid.NewGuid();
+            var time = DateTime.UtcNow;
+            FederatedCacheEntry Entry(string key, DateTime refreshed) => new()
+            {
+                MappingName = "Movies", Key = key, LastRefreshedUtc = refreshed,
+                Sources = [new() { ServerId = "A", RemoteItemId = shared }]
+            };
+
+            var a = Entry("Movies/imdb:a", time);
+            var b = Entry("Movies/imdb:b", sameTime ? time : time.AddMinutes(-1));
+            var expected = sameTime ? b.Key : a.Key;
+            foreach (var rows in new[] { new[] { a, b }, new[] { b, a } })
+            {
+                File.WriteAllBytes(path, JsonSerializer.SerializeToUtf8Bytes(new { Entries = rows }));
+                var cache = CreateCache(path);
+                Assert.False(cache.DestructiveReconcileBlocked);
+                Assert.Equal(expected, cache.TryGetLocalKeyForRemoteItem("A", shared));
+                Assert.True(cache.HoldsRemoteItem("movies", "A", shared));
+                Assert.False(cache.HoldsRemoteItem("TV", "A", shared));
+                Assert.False(cache.HoldsRemoteItem("Movies", "a", shared));
+                Assert.Equal(1, cache.PruneServerSources("Movies", "A", [shared]));
+                Assert.Equal(expected, Assert.Single(cache.GetAllEntries()).Key);
+            }
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task LargeStreamingRestoreKeepsFingerprintSourcesAndExactNames()
+    {
+        var directory = Directory.CreateTempSubdirectory("fed-stream-");
+        try
+        {
+            var path = Path.Combine(directory.FullName, "cache.json");
+            var cache = CreateCache(path);
+            var ids = Enumerable.Range(0, 80).Select(_ => Guid.NewGuid()).ToArray();
+            var label = new string('λ', 18000);
+            foreach (var id in ids)
+                cache.UpsertRaw("Movies", "A", id, MakeItem(id == ids[0] ? label : "Movie"), 0, "Movie");
+            cache.UpsertRaw("Movies", "a", Guid.NewGuid(), MakeItem("Other"), 1, "Movie");
+            await cache.SaveAsync();
+
+            var written = File.GetLastWriteTimeUtc(path).AddMinutes(-5);
+            File.SetLastWriteTimeUtc(path, written);
+            var restored = CreateCache(path);
+            Assert.False(restored.DestructiveReconcileBlocked);
+            Assert.Equal(label, restored.TryFindEntryByRemoteItemId(ids[0])?.Metadata.Name);
+            Assert.True(restored.RemoteIdsHeldFor("movies", "A").SetEquals(ids));
+            Assert.Single(restored.RemoteIdsHeldFor("Movies", "a"));
+            Assert.Equal(0, restored.PruneServerSources("Movies", "A", ids));
+            await restored.SaveAsync();
+            Assert.Equal(written, File.GetLastWriteTimeUtc(path));
+            Assert.Equal(1, restored.PruneServerSources("Movies", "A", ids.Skip(1).ToList()));
+            Assert.Null(restored.TryFindEntryByRemoteItemId(ids[0]));
+        }
+        finally { directory.Delete(true); }
     }
 
     [Fact]

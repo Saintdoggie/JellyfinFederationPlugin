@@ -180,6 +180,10 @@ namespace Jellyfin.Plugin.Federation.Services
         public RemoteServer ServerConfig => _server;
 
         private long _catalogBytesReceived;
+        // Per-client and monotonic. Concurrent successful replies must not
+        // erase a reverse proxy's signal to switch back to short request lines.
+        private volatile bool _smallBatches;
+        internal bool SmallBatches => _smallBatches;
 
         /// <summary>
         /// Why the last catalog request to this friend failed, in words, or null.
@@ -316,6 +320,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 _logger.LogDebug("[Federation] Requesting items from {ServerName}: {Url}", _server.Name, url);
 
                 using var response = await SendGetAsync(url, localActingUserId, localActingUserName, cancellationToken, acceptGzip: true).ConfigureAwait(false);
+                if (ids is { Count: > 100 } && (int)response.StatusCode is 400 or 413 or 414 or 431)
+                    _smallBatches = true;
                 if (await RecordCatalogFailureAsync(response, cancellationToken).ConfigureAwait(false))
                 {
                     return null;

@@ -20,6 +20,86 @@ namespace Jellyfin.Plugin.Federation.Tests;
 /// </summary>
 public partial class FederationSyncServiceTests
 {
+    private sealed class WindowPeer(IndexedPeerHandler peer, bool narrow, int expectedWidth) : DelegatingHandler(peer)
+    {
+        public readonly System.Collections.Concurrent.ConcurrentBag<int> Requests = new();
+        public int Rejections, Peak;
+        private int _active, _accepted;
+        private readonly TaskCompletionSource _full = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(request.RequestUri!.Query);
+            if (!query.TryGetValue("ids", out var raw)) return await base.SendAsync(request, token);
+            var length = raw.ToString().Split(',').Length;
+            Requests.Add(length);
+            if (narrow && length > 100)
+            {
+                Rejections++;
+                return new HttpResponseMessage(HttpStatusCode.RequestUriTooLong);
+            }
+            var value = Interlocked.Increment(ref _active);
+            Peak = Math.Max(Peak, value);
+            try
+            {
+                var response = await base.SendAsync(request, token);
+                // Allow the first successful large batch to trigger the ramp.
+                // Then hold replies until the window fills, without relying on
+                // a particular scheduling delay on a busy CI host.
+                int sequence = Interlocked.Increment(ref _accepted);
+                if (expectedWidth == 4 && sequence == 1) return response;
+                if (value == expectedWidth) _full.TrySetResult();
+                await _full.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+                return response;
+            }
+            finally { Interlocked.Decrement(ref _active); }
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task BatchWindowKeepsPlaybackLightAndFallsBackForShortProxyLimits(bool busy, bool narrow)
+    {
+        var peer = new IndexedPeerHandler();
+        var ids = Enumerable.Range(0, 1201).Select(i => peer.Add("Movie", "Title " + i)).ToArray();
+        using var transport = new WindowPeer(peer, narrow, busy || narrow ? 2 : 4);
+        var (sync, cache, mapping, config, _) = CreateMovieSync(transport);
+        sync.BusyForTests = () => busy;
+        sync.RetryDelays = [];
+        var result = await RunWithStatusAsync(sync, mapping, config);
+        Assert.Equal(FederationSyncStatus.Done, result.State);
+        Assert.Equal(ids.Length, result.Downloaded);
+        Assert.Equal(ids.Length, cache.Count);
+        Assert.Equal(ids.Length, peer.Fetched.Count);
+        Assert.True(ids.ToHashSet().SetEquals(peer.Fetched));
+        Assert.Equal(narrow ? 1 : 0, transport.Rejections);
+        Assert.Equal(busy ? 100 : 200, transport.Requests.Max());
+        Assert.Equal(busy || narrow ? 2 : 4, transport.Peak);
+    }
+
+    [Fact]
+    public async Task RejectedLargeIndexRetriesAtTheSameCursorWithNormalPages()
+    {
+        var peer = new IndexedPeerHandler();
+        for (int i = 0; i < 2401; i++) peer.Add("Movie", "Title " + i);
+        var (sync, cache, mapping, config, _) = CreateMovieSync(peer);
+        sync.BusyForTests = () => false;
+        Assert.Equal(FederationSyncStatus.Done,(await RunWithStatusAsync(sync, mapping, config)).State);
+        peer.IndexLimits.Clear();
+        peer.Fetched.Clear();
+        peer.RejectWide = true;
+        Assert.Equal(FederationSyncStatus.Done,(await RunWithStatusAsync(sync, mapping, config)).State);
+        Assert.Equal(new[] {8000,2000,2000}, peer.IndexLimits);
+        Assert.Empty(peer.Fetched);
+        Assert.Equal(2401, cache.Count);
+        peer.IndexLimits.Clear();
+        sync.BusyForTests = () => true;
+        await RunWithStatusAsync(sync, mapping, config);
+        Assert.Equal(new[] {2000,2000}, peer.IndexLimits);
+    }
+
     [Fact]
     public async Task KnownPeerStartsAtFullSizeAndKeepsUnchangedTitles()
     {
@@ -688,6 +768,7 @@ public partial class FederationSyncServiceTests
         private readonly List<(Guid Id, string Type, string Name, Guid? Series, Guid? Season, int Version)> _items = new();
         private readonly Dictionary<Guid, string> _tvdb = new();
 
+        public bool RejectWide { get; set; }
         public List<int> IndexLimits { get; } = new();
         public string? Malformed { get; set; }
         public bool SupportsIndex { get; set; } = true;
@@ -796,6 +877,7 @@ public partial class FederationSyncServiceTests
                 }
 
                 IndexLimits.Add(limit);
+                if (RejectWide && limit > 2000) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
                 var slice = rows.Skip(cursor).Take(limit).ToList();
                 var next = cursor + slice.Count;
                 return Json(Page(slice.Select(x => $"[\"{x.Id:N}\",\"{x.Name.GetHashCode():x}-{x.Version}\"]"), next < rows.Count, next));
