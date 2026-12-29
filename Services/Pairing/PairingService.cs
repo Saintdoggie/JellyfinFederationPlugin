@@ -35,16 +35,14 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
         /// <summary>Most paired friends.</summary>
         public const int MaxPairedFriends = 50;
 
-        /// <summary>
-        /// Build gate for the Beta review: while true, pairing codes cannot be turned
-        /// on, no pairing port opens, and any saved <see cref="PluginConfiguration.PairingOptIn"/>
-        /// is ignored. Paired-friend records are kept, so flipping this back to false
-        /// restores them. Direct links are deliberately not affected.
-        /// </summary>
+        /// <summary>The legacy pairing protocol remains disabled, including saved opt-ins.</summary>
         public const bool ReviewLocked = true;
 
-        /// <summary>The message shown wherever the review gate blocks pairing.</summary>
-        public const string ReviewLockedMessage = "Pairing codes are disabled in this build while the feature is under review.";
+        /// <summary>Only an explicit v2 setup can enable a link.</summary>
+        public const string ReviewLockedMessage = "Legacy pairing is disabled. Use the new pairing codes on both servers.";
+
+        internal static string? Unavailable => HybridPairing.Unavailable
+            ?? (QuicTransportHost.Available ? null : QuicTransportHost.Reason);
 
         internal const string CertificateFolder = "pairing";
 
@@ -94,9 +92,18 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
         /// </summary>
         /// <param name="config">The plugin configuration, or null.</param>
         /// <returns>True only when pairing is opted in and not review-locked.</returns>
-        internal static bool IsEnabled(PluginConfiguration? config) => IsEnabled(config?.PairingOptIn == true, ReviewLocked);
+        internal static bool IsEnabled(PluginConfiguration? config) => config?.HybridPairingOptIn == true && Unavailable == null;
 
-        /// <summary>Pure form of <see cref="IsEnabled(PluginConfiguration?)"/> (tests).</summary>
+        private static bool HybridFriend(RemoteServer friend) => friend.Paired && friend.PairingVersion == HybridPairing.Version;
+
+        internal static RemoteServer? ActiveFriend(string id)
+        {
+            var config = Config;
+            return !IsEnabled(config) ? null : config!.RemoteServers.FirstOrDefault(s => s.Id == id
+                && HybridFriend(s) && FriendPrivacyPolicy.Active(s));
+        }
+
+        /// <summary>The original pairing switch, independent of the v2 opt-in.</summary>
         /// <param name="configuredOn">The saved admin opt-in.</param>
         /// <param name="reviewLocked">The build's review gate.</param>
         /// <returns>True only when both allow pairing.</returns>
@@ -162,7 +169,7 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
             var config = Config;
             if (!IsEnabled(config))
             {
-                return (null, default, ReviewLocked ? ReviewLockedMessage : "Pairing codes are switched off under Settings → Connection.");
+                return (null, default, Unavailable ?? "Pairing codes are switched off under Settings → Connection.");
             }
 
             if (!QuicTransportHost.Available)
@@ -187,8 +194,10 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                 return (null, default, "No free pairing port in " + config.PairingPortFirst + "-" + config.PairingPortLast + ".");
             }
 
-            var ephemeral = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
-            var certificate = CreateCertificate();
+            ECDiffieHellman? ephemeral = null;
+            X509Certificate2? certificate = null;
+            MLKem? kem = null;
+            var kept = false;
             try
             {
                 var (endpoints, stun) = await DiscoverEndpointsAsync(port, cancellationToken).ConfigureAwait(false);
@@ -197,6 +206,10 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                     throw new InvalidOperationException("This server couldn't find its own internet address (STUN didn't answer).");
                 }
 
+                if (!IsEnabled(Config)) return (null, default, "Pairing is switched off.");
+                ephemeral = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+                kem = MLKem.GenerateKey(HybridPairing.Algorithm);
+                certificate = CreateCertificate();
                 var now = Now();
                 var offer = new PairingCode
                 {
@@ -209,19 +222,32 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                     Endpoints = endpoints,
                     Name = ServerName()
                 };
-                var (bytes, text) = offer.Encode();
-                var pending = new PendingOffer(offer, bytes, ephemeral, certificate, port, stun);
-                _offers[Convert.ToHexString(PairingCode.HashOffer(bytes))] = pending;
-                pending.StartKeepAlive(_shutdown.Token);
+                var envelope = HybridPairing.Encode(offer, kem.ExportEncapsulationKey());
+                var pending = new PendingOffer(offer, envelope.Frame, ephemeral, kem, certificate, port, stun);
+                lock (_configGate)
+                {
+                    if (!IsEnabled(Config) || _offers.Count >= MaxPendingOffers)
+                        return (null, default, "Pairing is off or there are too many pending codes.");
+                    _offers[Convert.ToHexString(envelope.Id)] = pending;
+                    kept = true;
+                    pending.StartKeepAlive(_shutdown.Token);
+                }
                 _logger.LogInformation("[Federation] Made a pairing code on port {Port} (expires {Expires:t} UTC)", port.Port, offer.Expires);
-                return (text, offer.Expires, null);
+                return (envelope.Text, offer.Expires, null);
             }
             catch (Exception ex) when (ex is InvalidOperationException or SocketException or CryptographicException)
             {
-                port.Dispose();
-                ephemeral.Dispose();
-                certificate.Dispose();
                 return (null, default, ex.Message);
+            }
+            finally
+            {
+                if (!kept)
+                {
+                    port.Dispose();
+                    ephemeral?.Dispose();
+                    kem?.Dispose();
+                    certificate?.Dispose();
+                }
             }
         }
 
@@ -248,7 +274,7 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
             var config = Config;
             if (!IsEnabled(config))
             {
-                return (null, null, ReviewLocked ? ReviewLockedMessage : "Pairing codes are switched off under Settings → Connection.");
+                return (null, null, Unavailable ?? "Pairing codes are switched off under Settings → Connection.");
             }
 
             if (!QuicTransportHost.Available)
@@ -256,13 +282,15 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                 return (null, null, "Pairing isn't available on this server: " + QuicTransportHost.Reason + ".");
             }
 
-            var (offer, offerBytes, error) = PairingCode.TryDecode(offerText, PairingCodeKind.Offer, Now());
+            var first = HybridPairing.Read(offerText, PairingCodeKind.Offer);
+            if (first == null) return (null, null, "Paste a complete JFP2 invitation from the other server.");
+            var (offer, _, error) = PairingCode.TryDecode(first.Inner, PairingCodeKind.Offer, Now());
             if (offer == null)
             {
                 return (null, null, error);
             }
 
-            var offerHash = PairingCode.HashOffer(offerBytes);
+            var offerHash = first.Id;
             if (_offers.ContainsKey(Convert.ToHexString(offerHash)))
             {
                 return (null, null, "That's a code this server made. Send it to your friend, and enter the answer they send back.");
@@ -285,8 +313,6 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                 return (null, null, "No free pairing port in " + config.PairingPortFirst + "-" + config.PairingPortLast + ".");
             }
 
-            using var ephemeral = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
-            var certificate = CreateCertificate();
             var keep = false;
             try
             {
@@ -296,6 +322,8 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                     return (null, null, "This server couldn't find its own internet address (STUN didn't answer).");
                 }
 
+                using var ephemeral = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+                using var certificate = CreateCertificate();
                 var now = Now();
                 var answer = new PairingCode
                 {
@@ -314,32 +342,31 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                     answer.Expires = now + TimeSpan.FromMinutes(1);
                 }
 
-                var (_, answerText) = answer.Encode(offer.Secret);
-                var key = PairingCrypto.DerivePairKey(ephemeral, offer.PublicKey, offer.Secret, answer.Secret, offerHash, offer.CertificateFingerprint, answer.CertificateFingerprint);
+                if (now >= offer.Expires) return (null, null, "This invitation expired. Ask for a new one.");
+                using var kem = MLKem.ImportEncapsulationKey(HybridPairing.Algorithm, first.Material);
+                kem.Encapsulate(out byte[] ciphertext, out byte[] secret);
+                var reply = HybridPairing.Encode(answer, ciphertext, offer.Secret);
+                var (key, safety) = HybridPairing.Finish(ephemeral, offer, answer, first.Frame, reply.Frame, secret, answering: true);
                 var friendId = AddPairedFriend(
                     claimedName: offer.Name,
                     key,
                     certificate,
                     peerFingerprint: offer.CertificateFingerprint,
                     ownFingerprint: answer.CertificateFingerprint,
-                    safety: PairingCrypto.SafetyNumber(offerHash, offer.CertificateFingerprint, answer.CertificateFingerprint, offer.PublicKey, answer.PublicKey),
+                    safety,
                     endpoints: peerEndpoints,
                     port);
                 keep = true;
                 _logger.LogInformation("[Federation] Answered a pairing code from a server that calls itself {Name}; waiting for the link", Printable(offer.Name));
-                return (answerText, friendId, null);
+                return (reply.Text, friendId, null);
             }
-            catch (Exception ex) when (ex is SocketException or CryptographicException or IOException)
+            catch (Exception ex) when (ex is SocketException or CryptographicException or IOException or UnauthorizedAccessException)
             {
                 return (null, null, ex.Message);
             }
             finally
             {
-                if (!keep)
-                {
-                    port.Dispose();
-                    certificate.Dispose();
-                }
+                if (!keep) port.Dispose();
             }
         }
 
@@ -349,10 +376,12 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
         {
             if (!IsEnabled(Config))
             {
-                return (null, ReviewLocked ? ReviewLockedMessage : "Pairing codes are switched off under Settings → Connection.");
+                return (null, Unavailable ?? "Pairing codes are switched off under Settings → Connection.");
             }
 
-            var hash = PairingCode.PeekOfferHash(answerText);
+            var reply = HybridPairing.Read(answerText, PairingCodeKind.Answer);
+            if (reply == null) return (null, "Paste the complete JFP2 answer from the other server.");
+            var hash = PairingCode.PeekOfferHash(reply.Inner);
             if (hash == null)
             {
                 return (null, "That isn't an answer code. Check it was copied whole.");
@@ -363,7 +392,7 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                 return (null, "This answer isn't for a code this server made, or that code was used, cancelled or expired. Make a new code.");
             }
 
-            var (answer, _, error) = PairingCode.TryDecode(answerText, PairingCodeKind.Answer, Now(), pending.Offer.Secret);
+            var (answer, _, error) = PairingCode.TryDecode(reply.Inner, PairingCodeKind.Answer, Now(), pending.Offer.Secret);
             if (answer == null)
             {
                 return (null, error);
@@ -384,20 +413,22 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
             var port = pending.TakePort();
             try
             {
-                var key = PairingCrypto.DerivePairKey(pending.Ephemeral, answer.PublicKey, pending.Offer.Secret, answer.Secret, hash, pending.Offer.CertificateFingerprint, answer.CertificateFingerprint);
+                var (key, safety) = HybridPairing.Finish(pending.Ephemeral, pending.Offer, answer, pending.Bytes, reply.Frame,
+                    pending.Kem.Decapsulate(reply.Material), answering: false);
+                using var certificate = pending.TakeCertificate();
                 var friendId = AddPairedFriend(
                     claimedName: answer.Name,
                     key,
-                    pending.TakeCertificate(),
+                    certificate,
                     peerFingerprint: answer.CertificateFingerprint,
                     ownFingerprint: pending.Offer.CertificateFingerprint,
-                    safety: PairingCrypto.SafetyNumber(hash, pending.Offer.CertificateFingerprint, answer.CertificateFingerprint, pending.Offer.PublicKey, answer.PublicKey),
+                    safety,
                     endpoints: peerEndpoints,
                     port);
                 _logger.LogInformation("[Federation] Accepted the answer from a server that calls itself {Name}; connecting", Printable(answer.Name));
                 return (friendId, null);
             }
-            catch (Exception ex) when (ex is CryptographicException or IOException)
+            catch (Exception ex) when (ex is CryptographicException or IOException or UnauthorizedAccessException)
             {
                 port.Dispose();
                 return (null, ex.Message);
@@ -461,12 +492,12 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
             return new PairingStatus
             {
                 Enabled = IsEnabled(config),
-                Available = !ReviewLocked && QuicTransportHost.Available,
-                Reason = ReviewLocked ? ReviewLockedMessage : QuicTransportHost.Reason,
+                Available = Unavailable == null,
+                Reason = Unavailable ?? QuicTransportHost.Reason,
                 PortFirst = config?.PairingPortFirst ?? 0,
                 PortLast = config?.PairingPortLast ?? 0,
                 PendingCodes = _offers.Select(o => new PendingCodeStatus { Id = o.Key, Expires = o.Value.Offer.Expires, Port = o.Value.Port }).ToList(),
-                Friends = (config?.RemoteServers ?? new List<RemoteServer>()).Where(s => s.Paired).Select(s =>
+                Friends = (config?.RemoteServers ?? new List<RemoteServer>()).Where(HybridFriend).Select(s =>
                 {
                     _friends.TryGetValue(s.Id, out var runtime);
                     return new PairedFriendStatus
@@ -532,7 +563,7 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
             }
 
             var config = Config;
-            var friend = config?.RemoteServers.FirstOrDefault(s => s.Id == friendId && s.Paired);
+            var friend = ActiveFriend(friendId);
             if (config == null || friend == null)
             {
                 return (null, "unknown");
@@ -591,8 +622,8 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
         private async ValueTask<Stream> OpenLinkStreamAsync(IPAddress address, CancellationToken cancellationToken)
         {
             var id = FederationHttp.PairingIdOf(address);
-            var runtime = id == null ? null : _friends.Values.FirstOrDefault(r => r.PairingId == id);
-            if (runtime?.Link is not { IsClosed: false } link)
+            var runtime = id == null || !IsEnabled(Config) ? null : _friends.Values.FirstOrDefault(r => r.PairingId == id);
+            if (runtime?.Link is not { IsClosed: false } link || ActiveFriend(runtime.FriendId) == null)
             {
                 throw new HttpRequestException("The paired friend's link isn't up right now.");
             }
@@ -636,10 +667,15 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
         /// <summary>Starts a link keeper for each paired friend, and stops the ones no longer wanted.</summary>
         internal void Reconcile()
         {
+            lock (_configGate) ReconcileLocked();
+        }
+
+        private void ReconcileLocked()
+        {
             PruneOffers();
             var config = Config;
             var wanted = IsEnabled(config) && QuicTransportHost.Available
-                ? config!.RemoteServers.Where(s => s.Paired && s.Enabled).ToDictionary(s => s.Id, StringComparer.Ordinal)
+                ? config!.RemoteServers.Where(s => HybridFriend(s) && FriendPrivacyPolicy.Active(s)).ToDictionary(s => s.Id, StringComparer.Ordinal)
                 : new Dictionary<string, RemoteServer>(StringComparer.Ordinal);
             foreach (var (id, runtime) in _friends.ToList())
             {
@@ -729,6 +765,7 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                 Name = "Paired friend",
                 Enabled = true,
                 Paired = true,
+                PairingVersion = HybridPairing.Version,
                 PairingId = FederationHttp.FormatPairingId(BitConverter.ToUInt64(RandomNumberGenerator.GetBytes(8))),
                 PairPeerFingerprint = Convert.ToHexString(peerFingerprint).ToLowerInvariant(),
                 PairKey = Convert.ToBase64String(key),
@@ -748,18 +785,36 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                 StreamingMode = StreamingMode.Proxy,
             };
             friend.Url = FederationHttp.PairUrl(ulong.Parse(friend.PairingId, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture));
-            SaveCertificate(friend.Id, certificate);
+            CryptographicOperations.ZeroMemory(key);
             lock (_configGate)
             {
+                if (config != Config || !IsEnabled(config) || config.RemoteServers.Count(s => s.Paired) >= MaxPairedFriends)
+                    throw new IOException("Pairing is off, full or the settings changed. Start again.");
+                if (config.RemoteServers.Any(s => s.Paired && s.PairPeerFingerprint == friend.PairPeerFingerprint))
+                    throw new IOException("That pairing code was already used.");
+                SaveCertificate(friend.Id, certificate);
                 config.RemoteServers.Add(friend);
-                Plugin.Instance!.SaveConfiguration();
-            }
-
-            certificate.Dispose();
-            var runtime = CreateRuntime(friend, port) ?? throw new IOException("The pairing couldn't start.");
-            if (_friends.TryAdd(friend.Id, runtime))
-            {
-                runtime.Start(_shutdown.Token);
+                try
+                {
+                    var runtime = CreateRuntime(friend, port) ?? throw new IOException("The pairing couldn't start.");
+                    try
+                    {
+                        Plugin.Instance!.SaveConfiguration();
+                        if (!_friends.TryAdd(friend.Id, runtime)) throw new IOException("A pairing is already starting.");
+                        runtime.Start(_shutdown.Token);
+                    }
+                    catch
+                    {
+                        _ = runtime.StopAsync();
+                        throw;
+                    }
+                }
+                catch
+                {
+                    config.RemoteServers.Remove(friend);
+                    DeleteCertificate(friend.Id);
+                    throw;
+                }
             }
 
             return friend.Id;
@@ -793,7 +848,7 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
         {
             lock (_configGate)
             {
-                var friend = Config?.RemoteServers.FirstOrDefault(s => s.Id == friendId && s.Paired);
+                var friend = ActiveFriend(friendId);
                 if (friend == null)
                 {
                     return null;
@@ -810,7 +865,7 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
 
         private async Task SendConfirmedAndHelloAsync(string friendId, bool sendConfirmed, CancellationToken cancellationToken)
         {
-            var friend = Config?.RemoteServers.FirstOrDefault(s => s.Id == friendId && s.Paired);
+            var friend = ActiveFriend(friendId);
             if (friend == null || !friend.PairSafetyConfirmed || !_friends.TryGetValue(friendId, out var runtime) || runtime.Link is not { IsClosed: false })
             {
                 return;
@@ -892,8 +947,8 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
             var friendId = runtime.FriendId;
             _ = _forwarder.RunAsync(link, () =>
             {
-                var friend = Config?.RemoteServers.FirstOrDefault(s => s.Id == friendId && s.Paired && s.Enabled);
-                return friend == null ? null : (friend.Id, friend.IssuedApiKey, friend.PairSafetyConfirmed);
+                var friend = ActiveFriend(friendId);
+                return friend == null ? null : (friend.Id, friend.IssuedApiKey, friend.PairSafetyConfirmed && friend.PairPeerConfirmed);
             });
             _ = SendConfirmedAndHelloAsync(friendId, sendConfirmed: true, _shutdown.Token);
         }
@@ -973,7 +1028,7 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
         {
             foreach (var (id, offer) in _offers.ToList())
             {
-                if (Now() > offer.Offer.Expires && _offers.TryRemove(id, out _))
+                if ((!IsEnabled(Config) || Now() >= offer.Offer.Expires) && _offers.TryRemove(id, out _))
                 {
                     offer.Dispose();
                 }
@@ -1054,19 +1109,23 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
             var path = CertificatePath(friendId);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllBytes(temp, Array.Empty<byte>());
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            {
-                File.SetUnixFileMode(temp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            }
-
+            if (!OperatingSystem.IsLinux()) throw new IOException("Pairing requires Linux.");
+            var bytes = certificate.Export(X509ContentType.Pkcs12);
             try
             {
-                File.WriteAllBytes(temp, certificate.Export(X509ContentType.Pkcs12));
+                using (var output = new FileStream(temp, new FileStreamOptions
+                {
+                    Access = FileAccess.Write, Mode = FileMode.CreateNew, Share = FileShare.None,
+                    UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+                }))
+                {
+                    output.Write(bytes);
+                }
                 File.Move(temp, path, overwrite: false);
             }
             finally
             {
+                CryptographicOperations.ZeroMemory(bytes);
                 // Only this call's own temporary file; gone already after the move.
                 if (File.Exists(temp))
                 {
@@ -1108,11 +1167,12 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
             private PairPort? _port;
             private X509Certificate2? _certificate;
 
-            public PendingOffer(PairingCode offer, byte[] bytes, ECDiffieHellman ephemeral, X509Certificate2 certificate, PairPort port, IPEndPoint? stun)
+            public PendingOffer(PairingCode offer, byte[] bytes, ECDiffieHellman ephemeral, MLKem kem, X509Certificate2 certificate, PairPort port, IPEndPoint? stun)
             {
                 Offer = offer;
                 Bytes = bytes;
                 Ephemeral = ephemeral;
+                Kem = kem;
                 _certificate = certificate;
                 _port = port;
                 Port = port.Port;
@@ -1124,6 +1184,8 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
             public byte[] Bytes { get; }
 
             public ECDiffieHellman Ephemeral { get; }
+
+            public MLKem Kem { get; }
 
             public int Port { get; }
 
@@ -1172,6 +1234,8 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                 Interlocked.Exchange(ref _port, null)?.Dispose();
                 Interlocked.Exchange(ref _certificate, null)?.Dispose();
                 Ephemeral.Dispose();
+                Kem.Dispose();
+                CryptographicOperations.ZeroMemory(Bytes);
                 Offer.Secret.AsSpan().Clear();
             }
         }
@@ -1245,6 +1309,7 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
 
                 Interlocked.Exchange(ref _port, null)?.Dispose();
                 _certificate.Dispose();
+                CryptographicOperations.ZeroMemory(_key);
                 _stop.Dispose();
             }
 
@@ -1438,6 +1503,9 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
     /// <summary>Pairing status for the admin page.</summary>
     public sealed class PairingStatus
     {
+        /// <summary>Gets the only supported exchange version.</summary>
+        public int HybridVersion => HybridPairing.Version;
+
         /// <summary>Gets or sets a value indicating whether pairing is switched on.</summary>
         public bool Enabled { get; set; }
 

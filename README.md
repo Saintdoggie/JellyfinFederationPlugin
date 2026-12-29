@@ -4,17 +4,17 @@
 
 Disclaimer: this fork has been primarily written by AI, and has not had a human review: use at your own risk.
 
-Jellyfin Federation connects your Jellyfin server with your friends' servers. Their libraries
-show up in yours and play from their server, with no copying or syncing of files.
+Jellyfin Federation connects your Jellyfin server with your friends' servers. You can browse
+their titles in your own libraries without copying the files. A reachable Direct friend can send video straight to your player. A friend paired by code uses a private link to your server.
 
 This is NOT true federation: it does not connect you to unknown public Jellyfin servers. You only
 connect with servers whose admins you send a friend request to (or accept one from).
 
-Current release: **1.7.0** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
+Current release: **1.8.0** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
 
 ## Get started
 
-1. Open **Dashboard → Plugins → Federation** and choose **Add a friend**. Both admins approve the connection and decide which libraries to share.
+1. Open **Dashboard → Plugins → Federation** and choose **Add a friend**. If neither of you has a reachable server address, supported Linux servers can [pair without a domain](docs/PAIRING.md). Each admin approves the connection and chooses which libraries to share.
 2. In **Libraries**, pick the libraries you want. Review suggested matches and choose **Save library choices**.
 3. Watch from the usual Movies and Shows screens. You can close the dashboard during a sync.
 
@@ -36,9 +36,17 @@ Upgrading from 1.3.0 can reuse compatible index entries. The first daily review 
 
 ### When a friend is slow
 
+For a new native playback request with a verified direct copy, Federation gives alternate servers 750 ms more to reply. A named version, resume, selected track or conversion keeps the normal checks. When Jellyfin asks for the same already negotiated file during a seek, a warm lookup can skip unrelated friends. If a sync detects a changed file, the next playback lookup refreshes its tracks.
+
+For a failed sync, use **Check connection** on the affected friend. **Connection settings** opens that exact friend’s controls.
+
 An independent library can finish while another friend is still being checked. A library that combines sources waits for all of its contributors. Imports involving the same friend or local library keep their original order. Database writes stay serialized. A stalled download that has already started can still delay other work.
 
 A retry shows progress for the libraries involved in that run. Other libraries keep their own history. Switching sources in Jellyfin Web returns the active view to its first page and leaves unrelated pagination alone.
+
+### No public server address
+
+Open **Settings → Pair without a domain (beta)**. Exchange two private codes and compare the safety number on a call. Both admins confirm before choosing libraries. This option starts off. Paired playback flows through the viewer’s server because the app cannot reach the owner. Ordinary Direct friendships keep their existing path. [Requirements, setup and privacy](docs/PAIRING.md)
 
 ### Dashboard privacy
 
@@ -66,7 +74,7 @@ With both peers on 1.5.0 or newer, a warmed index page can send only the changed
 
 The built-in compressor works automatically. [Optional Rust and Blood compression and build instructions](native/blood/README.md) are available for Linux x64.
 
-### Upgrading to 1.7
+### Upgrading to 1.8
 
 Back up the Jellyfin configuration, database and Federation plugin data before upgrading. Install the new version, restart Jellyfin and check the last successful sync for each library. For rollback, stop Jellyfin and restore the previous plugin and matching backup together.
 
@@ -118,10 +126,9 @@ Open **Settings → Advanced** to search all settings.
 
 ## Requirements
 
-- Jellyfin 12.x for the current release (1.7.0, built for .NET 10).
+- Jellyfin 12.x for the current release (1.8.0, built for .NET 10).
 - Jellyfin 10.11.x: use 0.0.135 (the last 10.11 build). The 12.x plugin cannot load on 10.11.
-- Your server must be reachable by your friends (port forwarding to your own domain, or Tailscale
-  with Funnel; the Friends tab helps set this up).
+- Use a server address your friends can reach, or [pair by code](docs/PAIRING.md) on supported Linux servers. Pairing requires outbound UDP, QUIC and ML-KEM support on both sides. Some routers prevent a direct server link.
 
 ## Installation
 
@@ -129,7 +136,7 @@ Open **Settings → Advanced** to search all settings.
    `https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/manifest.json`
 2. Install the **Jellyfin Federation** plugin from the catalog.
 3. Restart Jellyfin, then open Dashboard → Plugins → Federation.
-4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-1.7.0.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
+4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-1.8.0.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
 
 Existing friend connections and settings are kept when you update. Plex settings and cached titles
 are also retained while the add-in is absent, but those sources cannot refresh or play until it is installed.

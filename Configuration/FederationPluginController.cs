@@ -529,6 +529,7 @@ namespace Jellyfin.Plugin.Federation.Api
                     config.AllowPlayWithoutBurnedSubtitle = existing.AllowPlayWithoutBurnedSubtitle;
                     config.DirectLinkOptIn = existing.DirectLinkOptIn;
                     config.PairingOptIn = existing.PairingOptIn;
+                    config.HybridPairingOptIn = existing.HybridPairingOptIn;
                     config.PairingPortFirst = existing.PairingPortFirst;
                     config.PairingPortLast = existing.PairingPortLast;
                     config.DirectLinkStunServers = existing.DirectLinkStunServers;
@@ -7685,6 +7686,7 @@ namespace Jellyfin.Plugin.Federation.Api
         private static void CopyPairing(RemoteServer from, RemoteServer to)
         {
             to.Paired = from.Paired;
+            to.PairingVersion = from.PairingVersion;
             to.PairingId = from.PairingId;
             to.PairPeerFingerprint = from.PairPeerFingerprint;
             to.PairKey = from.PairKey;

@@ -327,38 +327,120 @@ namespace Jellyfin.Plugin.Federation.Services
                 var identities = candidates.Select(c => VersionIdentity(c.Server, c.Src)).ToArray();
                 var snapshots = candidates.Select(c => (Issuer: PeerPlaybackGrants.Issuer.Capture(c.Server),
                     c.Src.RemoteItemId, c.Src.LinkedRevision, c.Src.RecoveryIdentity, c.Server.StreamingMode, c.Server.Kind)).ToArray();
-                var fetchTasks = candidates.Select(c => FetchRemoteSourceAsync(c.Server, c.Src, localUserId, playPathCts.Token)).ToArray();
+                bool Current(int c, FederatedSource[]? current)
+                {
+                    var candidate = candidates[c];
+                    return current?.Contains(candidate.Src) == true
+                        && identities[c] == VersionIdentity(candidate.Server, candidate.Src)
+                        && StillPermitted(candidate.Server, candidate.Src, entry, localUserId)
+                        && _federationManager.GetServer(candidate.Src.ServerId) is { Enabled: true } peer
+                        && !LinkCatalog.IsHiddenLinkedSource(peer) && PeerPlaybackGrants.Issuer.Capture(peer) == snapshots[c].Issuer
+                        && peer.Kind == snapshots[c].Kind && peer.StreamingMode == snapshots[c].StreamingMode
+                        && candidate.Src.RemoteItemId == snapshots[c].RemoteItemId && candidate.Src.LinkedRevision == snapshots[c].LinkedRevision
+                        && candidate.Src.RecoveryIdentity == snapshots[c].RecoveryIdentity
+                        && AllowedForViewer(_accessControl, _federationManager.Cache, peer, localUserId, entry, candidate.Src);
+                }
 
-                // Path-building (a token mint for a Direct-mode candidate, an
-                // effectively-synchronous local URL build for a Proxy-mode one) runs
-                // concurrently with the metadata fetches above, not serially before
-                // them - see the comment on `candidates` above. Both Task.WhenAll
-                // calls are issued back-to-back with no `await` between them so both
-                // sets of remote calls are already in flight before either is
-                // awaited.
-                var pathTasks = candidates.Select((c, i) => BuildPlaybackPathAsync(c.Server, c.Src, entry.ItemType, localUserId, playPathCts.Token, snapshots[i].Issuer)).ToArray();
+                var fetchTasks = new Task<IReadOnlyList<MediaSourceInfo>>[candidates.Count];
+                var pathTasks = new Task<string?>[candidates.Count];
+                void Start(int c)
+                {
+                    var (_, src, server, _) = candidates[c];
+                    fetchTasks[c] = FetchRemoteSourceAsync(server, src, localUserId, playPathCts.Token);
+                    pathTasks[c] = BuildPlaybackPathAsync(server, src, entry.ItemType, localUserId, playPathCts.Token, snapshots[c].Issuer);
+                }
+
+                // An exact lookup by Jellyfin's source manager only consumes one id.
+                // A warm, already negotiated single-file copy can answer immediately.
+                // A cold or uncertain result rejoins the normal parallel lookup.
+                var context = _httpContextAccessor.HttpContext;
+                var profile = FederationPlaybackProfileFilter.Get(context);
+                var only = -1;
+                if (deviceAwareWanted && candidates.Count > 1 && profile == null && localUserId is Guid viewer
+                    && !string.IsNullOrWhiteSpace(authorization?.DeviceId)
+                    && Guid.TryParse(FederationMediaSourceManager.RequestedSourceId(item.Id), out var exact) && exact == item.Id
+                    && ViewerCopyBinding.Shared.Find(viewer, authorization.DeviceId, item.Id) is { RemoteMediaSourceId: null } boundCopy)
+                {
+                    var at = candidates.FindIndex(c => c.Src.RecoveryIdentity != null && c.Src.LinkedRevision == null
+                        && IsPeerDirect(c.Server) && SourceCandidateFactory.Key(c.Src) == boundCopy.CopyKey);
+                    if (at >= 0)
+                    {
+                        Start(at);
+                        if (fetchTasks[at].IsCompletedSuccessfully && pathTasks[at].IsCompletedSuccessfully
+                            && pathTasks[at].Result != null && fetchTasks[at].Result is [var file]
+                            && EditionIdentity.Automatic(candidates[at].Src, file, true)
+                            && Current(at, _federationManager.Cache.GetEntryByKey(entry.Key)?.GetSourcesSnapshot()))
+                            only = at;
+                    }
+                }
+
+                for (var c = 0; c < candidates.Count; c++)
+                {
+                    if (fetchTasks[c] != null) continue;
+                    if (only < 0) Start(c);
+                    else
+                    {
+                        fetchTasks[c] = Task.FromResult<IReadOnlyList<MediaSourceInfo>>([]);
+                        pathTasks[c] = Task.FromResult<string?>(null);
+                    }
+                }
+
                 var fetchWhenAll = Task.WhenAll(fetchTasks);
                 var pathWhenAll = Task.WhenAll(pathTasks);
-                await Task.WhenAll(fetchWhenAll, pathWhenAll).ConfigureAwait(false);
+                var batch = Task.WhenAll(fetchWhenAll, pathWhenAll);
+                bool[]? skipped = null;
+                // Let responsive peers compete normally. Only a fully authorized
+                // direct original can end the wait early. Never shorten a browse,
+                // resume, version pick, conversion or mixed-transport negotiation.
+                if (!batch.IsCompleted && candidates.Count > 1 && automatic && !adaptive && nativeOriginalWanted
+                    && profile != null && localUserId.HasValue && item is Video && anchor?.RecoveryIdentity != null
+                    && FederationPlaybackProfileFilter.StartBitrateLimit(context) is long limit
+                    && candidates.All(c => IsPeerDirect(c.Server) && c.Src.LinkedRevision == null && !c.Server.IsThroughLink))
+                {
+                    // Smart selection can bind a healthy sibling to the item id.
+                    // Otherwise only the configured primary can answer that id.
+                    var remaining = Enumerable.Range(0, candidates.Count)
+                        .Where(c => deviceAwareWanted || candidates[c].Index == primaryIndex)
+                        .Select(c => (Index: c, Ready: Task.WhenAll(fetchTasks[c], pathTasks[c]))).ToList();
+                    while (!batch.IsCompleted && remaining.Count != 0 && !playPathCts.IsCancellationRequested)
+                    {
+                        var ready = await Task.WhenAny(remaining.Select(x => x.Ready)).ConfigureAwait(false);
+                        var at = remaining.FindIndex(x => x.Ready == ready);
+                        var candidate = remaining[at].Index;
+                        remaining.RemoveAt(at);
+                        var (_, src, server, _) = candidates[candidate];
+                        if (!ready.IsCompletedSuccessfully || pathTasks[candidate].Result is not { } path
+                            || fetchTasks[candidate].Result is not [var file]
+                            || !EditionIdentity.Automatic(src, file, true)
+                            || !PlayerReach.PlayerCanOpen(path, context?.Connection.RemoteIpAddress)
+                            || !FitsDirectStart(server, file, path, profile, limit, authorization?.User?.AudioLanguagePreference))
+                            continue;
 
+                        try { await batch.WaitAsync(AlternateWait, playPathCts.Token).ConfigureAwait(false); }
+                        catch (TimeoutException)
+                        {
+                            if (batch.IsCompleted || playPathCts.IsCancellationRequested) break;
+                            if (!Current(candidate, _federationManager.Cache.GetEntryByKey(entry.Key)?.GetSourcesSnapshot())) continue;
+                            skipped = fetchTasks.Select((task, i) => !task.IsCompleted || !pathTasks[i].IsCompleted).ToArray();
+                            if (candidates.FindIndex(c => c.Index == primaryIndex) is >= 0 and var primary && skipped[primary])
+                                primaryAvailable = false;
+                            playPathCts.Cancel();
+                        }
+                        catch (OperationCanceledException) when (playPathCts.IsCancellationRequested) { }
+                        break;
+                    }
+                }
+
+                await batch.ConfigureAwait(false);
+                if (cancellationToken.IsCancellationRequested) return [];
                 var remoteResults = fetchWhenAll.Result;
                 var paths = pathWhenAll.Result;
-                // A catalogue refresh, credential change or denial can race either
-                // await. Do not let the cached-description fallback revive that path.
+                // Recheck every returned path after the last await, including the
+                // first one. An interrupted probe never supplies cached fallback.
                 var current = _federationManager.Cache.GetEntryByKey(entry.Key)?.GetSourcesSnapshot();
                 for (var c = 0; c < candidates.Count; c++)
                 {
-                    var candidate = candidates[c];
-                    if (current?.Contains(candidate.Src) != true
-                        || identities[c] != VersionIdentity(candidate.Server, candidate.Src)
-                        || !StillPermitted(candidate.Server, candidate.Src, entry, localUserId)
-                        || _federationManager.GetServer(candidate.Src.ServerId) is not { Enabled: true } peer
-                        || LinkCatalog.IsHiddenLinkedSource(peer) || PeerPlaybackGrants.Issuer.Capture(peer) != snapshots[c].Issuer
-                        || peer.Kind != snapshots[c].Kind || peer.StreamingMode != snapshots[c].StreamingMode
-                        || candidate.Src.RemoteItemId != snapshots[c].RemoteItemId || candidate.Src.LinkedRevision != snapshots[c].LinkedRevision
-                        || candidate.Src.RecoveryIdentity != snapshots[c].RecoveryIdentity
-                        || !AllowedForViewer(_accessControl, _federationManager.Cache, peer, localUserId, entry, candidate.Src))
-                        paths[c] = null;
+                    if (skipped?[c] == true || !Current(c, current)) paths[c] = null;
                 }
 
                 // Proxy mode otherwise pays for this sequentially before the first
@@ -401,6 +483,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 for (int c = 0; c < candidates.Count; c++)
                 {
                     var (i, src, server, sourceName) = candidates[c];
+                    if (skipped?[c] == true || (only >= 0 && c != only)) continue;
                     var path = paths[c];
                     if (path == null)
                     {
@@ -578,7 +661,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 // of the play (which arrives without them) gets the same copy back.
                 // A copy the viewer picked by name keeps its own id.
                 ordered = ordered.OrderByDescending(p => p.Automatic).ToList();
-                var itemIdPosition = -1;
+                var itemIdPosition = only >= 0 ? 0 : -1;
                 if (deviceAware && localUserId.HasValue)
                 {
                     var explicitPick = !string.IsNullOrEmpty(requestedId) && !(Guid.TryParse(requestedId, out var requestedGuid) && requestedGuid == item.Id);
@@ -796,6 +879,22 @@ namespace Jellyfin.Plugin.Federation.Services
                 _logger.LogDebug("[Federation] Playback source preparation finished in {ElapsedMs} ms", preparationTimer.Elapsed.TotalMilliseconds);
             }
         }
+
+        private bool FitsDirectStart(RemoteServer server, MediaSourceInfo file, string path,
+            MediaBrowser.Model.Dlna.DeviceProfile profile, long limit, string? language)
+        {
+            var bitrate = SourceBitrate(file);
+            return bitrate > 0 && bitrate <= limit && (profile.MaxStreamingBitrate is not > 0 || bitrate <= profile.MaxStreamingBitrate)
+                && SourceFitGroup(server, file) == 0 && !(ProjectedStart(server, file) > StartEstimator.StartBudgetSeconds)
+                && !VersionPath(path, server, file, false).Contains("capMbps=", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrEmpty(file.Container)
+                && file.MediaStreams?.Any(t => t.Type == MediaStreamType.Audio && !string.IsNullOrEmpty(t.Codec)) == true
+                && DevicePlayFit.Evaluate(profile, file.Container, file.MediaStreams, language)
+                    is { Fit: PlayFit.Direct, HasPreferredLanguage: true };
+        }
+
+        // Only starts with a compatible direct copy get this optional wait.
+        internal TimeSpan AlternateWait { get; set; } = TimeSpan.FromMilliseconds(750);
 
         /// <summary>Test seam: the own file's tracks (Jellyfin reads them from its database).</summary>
         internal Func<BaseItem, IReadOnlyList<MediaStream>> OwnStreams { get; set; } = item => item.GetMediaStreams();
@@ -1166,6 +1265,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 localActingUserId: localUserId?.ToString("N")).ConfigureAwait(false);
 
             var remotes = info?.MediaSources?.Where(source => source != null).ToArray() ?? Array.Empty<MediaSourceInfo>();
+            if (cancellationToken.IsCancellationRequested) return [];
             if (remotes.Length == 0)
             {
                 _logger.LogWarning(
@@ -1558,6 +1658,7 @@ namespace Jellyfin.Plugin.Federation.Services
             var grant = await client.GetItemGrantAsync(src.RemoteItemId.ToString("N"), cancellationToken,
                 localUserId?.ToString("N"), expectedRevision: src.LinkedRevision).ConfigureAwait(false);
             if (!client.CurrentPairing || !issuer.Matches(client.ServerConfig) || !issuer.Current()) return null;
+            if (cancellationToken.IsCancellationRequested) return null;
             var token = grant.Token;
             if (grant.Linked != (src.LinkedRevision != null) || (grant.Linked && grant.Revision != src.LinkedRevision)) return null;
 

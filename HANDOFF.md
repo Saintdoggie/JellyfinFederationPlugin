@@ -35,7 +35,11 @@ Compatible native clients receive the signed proxy playback address on the recei
 
 The two-server fixture covers HEVC with TrueHD and DTS, 4K original-file delivery, nonzero byte ranges and Moonfin Android TV and tvOS request patterns. Re-run the high-bitrate path with `FEDERATION_QA_4K_TRANSPORT=1 FEDERATION_QA_NATIVE_AUDIO=truehd python3 scripts/federation_peer_smoke.py`. Actual living-room playback and WAN buffering still need verification.
 
-## State right now (2026-12-28, Saintdoggie repository)
+## State right now (2026-12-29, Saintdoggie repository)
+
+Version 1.8.0 adds a separate, off-by-default Linux pairing beta. Only an explicit HybridVersion 2 opt-in and new JFP2 codes can start it. Old PairingOptIn values and unversioned rows stay inactive. See docs/PAIRING.md for the two-way procedure, IP disclosure and the distinction between hybrid setup and the QUIC video transport. Test with two isolated routers and a local STUN responder. Preserve the 1.1.0 and previous-version upgrade checks.
+
+Playback now distinguishes a fresh play from enumeration and resume. Recheck PlaybackRecoveryControllerTests, PlaybackMetadataCacheTests, RelayHeaderTests and SegmentReadAheadTests when changing media sources, limits or read-ahead. An incomplete catalog page must leave saved titles intact. CatalogPageIntegrityTests covers older and indexed friends.
 
 Use Saintdoggie/JellyfinFederationPlugin on origin for releases and the catalog. Versions 1.2.0 through 1.6.0 and the four checkpoints have been mirrored here with their original ZIPs. Check migration from 1.1.0 as well as the previous release. The parallel grant code lives in PlaybackGrantRequests.cs and the Android alternate copy regression is in federation_owned_title_smoke.py.
 

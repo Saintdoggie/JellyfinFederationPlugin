@@ -93,6 +93,7 @@ namespace Jellyfin.Plugin.Federation.Services
     public sealed class FederationPlaybackProfileFilter : IAsyncActionFilter
     {
         private const string ItemKey = "Federation.DeviceProfile";
+        private static readonly object StartKey = new();
         private const string SourceKey = "Federation.RequestedMediaSourceId";
 
         /// <summary>The device profile sent with this request, or null.</summary>
@@ -102,6 +103,45 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <summary>The media source id named in the body of this play request, or null.</summary>
         internal static string? GetRequestedMediaSourceId(HttpContext? context)
             => context != null && context.Items.TryGetValue(SourceKey, out var value) ? value as string : null;
+
+        // An explicit playback start may have a bounded wait for duplicate
+        // copies. Enumeration, resumes and track/quality overrides need the
+        // entire set. Keep this opt-in request state separate from the profile.
+        internal static long? StartBitrateLimit(HttpContext? context)
+            => context != null && context.Items.TryGetValue(StartKey, out var limit) ? limit as long? : null;
+
+        private static bool IsFreshStart(ActionExecutingContext action, object body, out long limit)
+        {
+            limit = long.MaxValue;
+            var query = action.HttpContext.Request.Query;
+            var playing = false;
+            foreach (var name in new[] { "IsPlayback", "StartTimeTicks", "AudioStreamIndex", "SubtitleStreamIndex",
+                "MaxStreamingBitrate", "EnableDirectPlay", "LiveStreamId" })
+            {
+                action.ActionArguments.TryGetValue(char.ToLowerInvariant(name[0]) + name[1..], out var argument);
+                foreach (var raw in new[] { body.GetType().GetProperty(name)?.GetValue(body), argument, query[name].ToString() })
+                {
+                    if (raw?.ToString() is not { Length: > 0 } value) continue;
+                    if (name == "IsPlayback")
+                    {
+                        if (!bool.TryParse(value, out var play) || !play) return false;
+                        playing = true;
+                    }
+                    else if (name == "MaxStreamingBitrate")
+                    {
+                        if (!long.TryParse(value, out var rate) || rate <= 0) return false;
+                        limit = Math.Min(limit, rate);
+                    }
+                    else if (name == "EnableDirectPlay")
+                    {
+                        if (!bool.TryParse(value, out var allow) || !allow) return false;
+                    }
+                    else if (name != "StartTimeTicks" || value != "0") return false;
+                }
+            }
+
+            return playing;
+        }
 
         /// <summary>Test seam and internal callers: attaches a profile to a request.</summary>
         internal static void Set(HttpContext context, DeviceProfile profile) => context.Items[ItemKey] = profile;
@@ -165,6 +205,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
                         DivertOwnedTitlePick(context, argument);
                         PlaybackContinuity.MarkResume(context.HttpContext, argument);
+                        if (IsFreshStart(context, argument, out var limit)) context.HttpContext.Items[StartKey] = limit;
                         return;
                     }
                 }

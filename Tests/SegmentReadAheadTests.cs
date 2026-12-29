@@ -206,6 +206,128 @@ public class SegmentReadAheadTests
         Assert.Equal(0, readAhead.HeldBytes);
     }
 
+    private static SegmentReadAhead.Entry ClaimBeforeResponse(SegmentReadAhead ahead, HttpContent content)
+    {
+        var response = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ahead.RememberPlaylist("f1", Gateway + "main.m3u8", PlaylistText(2));
+        ahead.After("f1", Segment(0), 1, (_, _) => response.Task);
+        var held = ahead.Take("f1", Segment(1));
+        Assert.NotNull(held);
+        response.SetResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+        return held;
+    }
+
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(10, 0)]
+    [InlineData(2, 3)]
+    [InlineData(536870913, 1)]
+    public async Task ClaimedBadResponseFallsBackBeforeSendingHeaders(long length, int actual)
+    {
+        using var ahead = new SegmentReadAhead(now: () => DateTime.UtcNow);
+        var body = new ByteArrayContent(new byte[actual]);
+        body.Headers.ContentLength = length;
+        using var held = ClaimBeforeResponse(ahead, body);
+        using var output = new MemoryStream();
+        var headers = false;
+        Assert.False(await held.TryServeAsync(output, () => headers = true, default).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(headers);
+        Assert.False(await held.WaitHeadAsync(default));
+        Assert.Empty(output.ToArray());
+        Assert.Equal(0, ahead.HeldBytes);
+    }
+
+    [Theory]
+    [InlineData(3, false)] // truncated
+    [InlineData(4, true)]
+    [InlineData(5, false)] // extra byte in a separate read after the nominal final chunk
+    public async Task ClaimedSegmentStreamsImmediatelyButCannotCompleteWithTheWrongLength(int actual, bool valid)
+    {
+        using var ahead = new SegmentReadAhead(now: () => DateTime.UtcNow);
+        var split = new SplitBody(actual);
+        var content = new StreamContent(split);
+        content.Headers.ContentLength = 4;
+        using var held = ClaimBeforeResponse(ahead, content);
+        using var output = new MemoryStream();
+        var headers = 0;
+        var delivery = held.TryServeAsync(output, () => headers++, default);
+        await WaitUntil(() => output.Length == 2);
+        Assert.Equal(1, headers);
+        Assert.False(delivery.IsCompleted);
+        split.Continue.SetResult();
+        if (valid)
+        {
+            Assert.True(await delivery.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(new byte[] { 0, 1, 2, 3 }, output.ToArray());
+        }
+        else
+        {
+            await Assert.ThrowsAnyAsync<IOException>(() => delivery.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.InRange(output.Length, 2, 3);
+        }
+
+        Assert.Equal(1, headers);
+        held.Dispose();
+        Assert.Equal(0, ahead.HeldBytes);
+    }
+
+    [Fact]
+    public async Task FailureDuringRevalidationDoesNotReplayBufferedPrefix()
+    {
+        using var ahead = new SegmentReadAhead(now: () => DateTime.UtcNow);
+        var split = new SplitBody(2);
+        var content = new StreamContent(split);
+        content.Headers.ContentLength = 4;
+        using var held = ClaimBeforeResponse(ahead, content);
+        Assert.True(await held.WaitHeadAsync(default).WaitAsync(TimeSpan.FromSeconds(5)));
+        split.Continue.SetResult();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (await held.WaitHeadAsync(timeout.Token)) await Task.Delay(5, timeout.Token);
+        using var output = new MemoryStream();
+        Assert.False(await held.TryServeAsync(output, () => Assert.Fail("premature success"), timeout.Token));
+        Assert.Empty(output.ToArray());
+        held.Dispose();
+        Assert.Equal(0, ahead.HeldBytes);
+    }
+
+    [Fact]
+    public async Task CancelledViewerDoesNotWriteQueuedBytesOrRequestFallback()
+    {
+        using var ahead = new SegmentReadAhead(now: () => DateTime.UtcNow);
+        var split = new SplitBody(4);
+        var content = new StreamContent(split);
+        content.Headers.ContentLength = 4;
+        var held = ClaimBeforeResponse(ahead, content);
+        using var output = new MemoryStream();
+        using var stop = new CancellationTokenSource();
+        using (held)
+        {
+            Assert.True(await held.WaitHeadAsync(default).WaitAsync(TimeSpan.FromSeconds(5)));
+            stop.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => held.TryServeAsync(output,
+                () => Assert.Fail("cancelled request should not send headers"), stop.Token));
+        }
+        Assert.Empty(output.ToArray());
+        await split.Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, ahead.HeldBytes);
+    }
+
+    private sealed class SplitBody(int length) : MemoryStream(Enumerable.Range(0, length).Select(i => (byte)i).ToArray())
+    {
+        public TaskCompletionSource Continue { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Cancelled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (Position >= 2)
+            {
+                try { await Continue.Task.WaitAsync(cancellationToken); }
+                catch (OperationCanceledException) { Cancelled.TrySetResult(); throw; }
+            }
+            return await base.ReadAsync(buffer[..Math.Min(buffer.Length, 2)], cancellationToken);
+        }
+    }
+
     [Fact]
     public async Task ALinkDropMidSegment_ReachesThePlayer_AsAnIOError()
     {

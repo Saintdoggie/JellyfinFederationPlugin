@@ -268,7 +268,7 @@ namespace Jellyfin.Plugin.Federation.Services.DirectLink
             _sweeper?.Dispose();
             lock (_gate)
             {
-                foreach (var entry in _entries.Values)
+                foreach (var entry in _liveEntries.ToArray())
                 {
                     entry.Dispose();
                 }
@@ -343,42 +343,53 @@ namespace Jellyfin.Plugin.Federation.Services.DirectLink
 
                 using (response)
                 {
-                    if (response.StatusCode != HttpStatusCode.OK || response.Content.Headers.ContentLength > MaxSegmentBytes)
+                    var declared = response.Content.Headers.ContentLength;
+                    if (response.StatusCode != HttpStatusCode.OK || declared is <= 0 or > MaxSegmentBytes)
                     {
                         throw new IOException("the friend didn't send the segment");
                     }
 
                     entry.SetHead(response);
-                    await using var body = await response.Content.ReadAsStreamAsync(entry.Stopping).ConfigureAwait(false);
+                    using var stall = CancellationTokenSource.CreateLinkedTokenSource(entry.Stopping);
+                    stall.CancelAfter(HeadTimeout);
+                    await using var body = await response.Content.ReadAsStreamAsync(stall.Token).ConfigureAwait(false);
                     long total = 0;
+                    var capacity = (int)Math.Min(ChunkSize, _entryMaxBytes);
                     while (true)
                     {
-                        var buffer = new byte[ChunkSize];
-                        var read = await body.ReadAsync(buffer.AsMemory(0, (int)Math.Min(ChunkSize, _entryMaxBytes)), entry.Stopping).ConfigureAwait(false);
+                        var buffer = new byte[capacity];
+                        stall.CancelAfter(HeadTimeout);
+                        var read = await body.ReadAsync(buffer.AsMemory(), stall.Token).ConfigureAwait(false);
                         if (read == 0)
                         {
+                            if (total == 0 || declared != null)
+                                throw new IOException("Incomplete segment");
                             break;
                         }
 
                         total += read;
-                        if (total > MaxSegmentBytes)
+                        if (total > MaxSegmentBytes || total > declared)
+                            throw new IOException("Segment exceeds its expected length");
+
+                        // A player may treat the last declared byte as success.
+                        // Verify EOF before releasing the final chunk. All earlier
+                        // chunks remain available immediately, even for large files.
+                        var final = total == declared;
+                        if (final)
                         {
-                            throw new IOException("segment too large to hold");
+                            stall.CancelAfter(HeadTimeout);
+                            if (await body.ReadAsync(new byte[1], stall.Token).ConfigureAwait(false) != 0)
+                                throw new IOException("Unexpected bytes after segment");
                         }
 
-                        // Every live entry has an equal share of the global budget,
-                        // so an unclaimed producer cannot fill the budget and starve
-                        // a claimed producer whose reader is draining its share.
+                        // Waiting for buffer space is not an upstream stall.
+                        stall.CancelAfter(Timeout.InfiniteTimeSpan);
                         var chunk = read == buffer.Length ? buffer : buffer.AsSpan(0, read).ToArray();
                         while (!TryAddWithBudget(entry, chunk))
                         {
                             await Task.Delay(50, entry.Stopping).ConfigureAwait(false);
                         }
-                    }
-
-                    if (response.Content.Headers.ContentLength is { } declared && total != declared)
-                    {
-                        throw new IOException("segment length didn't match its Content-Length");
+                        if (final) break;
                     }
 
                     entry.Finish(null);
@@ -450,6 +461,7 @@ namespace Jellyfin.Plugin.Federation.Services.DirectLink
             private readonly object _lock = new();
             private long _buffered;
             private bool _disposed;
+            private IOException? _failure;
 
             internal Entry(SegmentReadAhead owner, string key, object list, int index, string target, DateTime createdUtc)
             {
@@ -484,28 +496,55 @@ namespace Jellyfin.Plugin.Federation.Services.DirectLink
 
             internal CancellationToken Stopping => _stop.Token;
 
-            /// <summary>Waits for the friend's answer.</summary>
-            /// <returns>False when the friend didn't send it (fetch it the usual way).</returns>
-            public Task<bool> WaitHeadAsync(CancellationToken cancellationToken) => _head.Task.WaitAsync(cancellationToken);
-
-            /// <summary>Copies the segment to <paramref name="destination"/> as it arrives.</summary>
-            /// <returns>A task.</returns>
-            /// <exception cref="IOException">The link went away mid-segment.</exception>
-            public async Task ServeAsync(Stream destination, CancellationToken cancellationToken)
+            /// <summary>Wait for a usable chunk, not an unverified HTTP status.</summary>
+            public async Task<bool> WaitHeadAsync(CancellationToken cancellationToken)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!await _head.Task.WaitAsync(cancellationToken).ConfigureAwait(false)) return false;
+                lock (_lock) return !_disposed && _failure == null;
+            }
+
+            /// <summary>Copies the segment as it arrives. An interrupted segment is never reported as complete.</summary>
+            public Task ServeAsync(Stream destination, CancellationToken cancellationToken)
+                => CopyAsync(destination, null, cancellationToken);
+
+            // Only a prefetch failure BEFORE preparing the first write can
+            // restart at byte zero. Once handed to the response the stream
+            // must either finish successfully or be aborted, never spliced.
+            internal async Task<bool> TryServeAsync(Stream destination, Action beginResponse, CancellationToken cancellationToken)
+            {
+                var started = false;
+                try
+                {
+                    await CopyAsync(destination, () =>
+                    {
+                        started = true;
+                        beginResponse();
+                    }, cancellationToken).ConfigureAwait(false);
+                    return true;
+                }
+                catch (IOException) when (!started && !cancellationToken.IsCancellationRequested)
+                {
+                    return false;
+                }
+            }
+
+            private async Task CopyAsync(Stream destination, Action? begin, CancellationToken cancellationToken)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
                 await foreach (var chunk in _chunks.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     lock (_lock)
                     {
-                        if (_disposed)
-                        {
-                            throw new ObjectDisposedException(nameof(Entry));
-                        }
-
+                        if (_disposed) throw new ObjectDisposedException(nameof(Entry));
+                        if (_failure != null) throw _failure;
                         _buffered -= chunk.Length;
                     }
 
                     _owner.Account(-chunk.Length);
+                    begin?.Invoke();
+                    begin = null;
                     await destination.WriteAsync(chunk, cancellationToken).ConfigureAwait(false);
                 }
             }
@@ -546,7 +585,6 @@ namespace Jellyfin.Plugin.Federation.Services.DirectLink
                 Headers = response.Headers.Concat(response.Content.Headers)
                     .GroupBy(h => h.Key, StringComparer.OrdinalIgnoreCase)
                     .ToDictionary(g => g.Key, g => g.SelectMany(h => h.Value).ToArray(), StringComparer.OrdinalIgnoreCase);
-                _head.TrySetResult(true);
             }
 
             internal bool Add(byte[] chunk, long budget)
@@ -558,14 +596,17 @@ namespace Jellyfin.Plugin.Federation.Services.DirectLink
                         return false;
                     }
 
+                    if (!_chunks.Writer.TryWrite(chunk)) return false;
                     _buffered += chunk.Length;
                     _owner.Account(chunk.Length);
-                    return _chunks.Writer.TryWrite(chunk);
+                    _head.TrySetResult(true);
+                    return true;
                 }
             }
 
-            internal void Finish(Exception? error)
+            internal void Finish(IOException? error)
             {
+                lock (_lock) _failure = error;
                 _head.TrySetResult(false);
                 _chunks.Writer.TryComplete(error);
             }

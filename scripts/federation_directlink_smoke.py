@@ -514,11 +514,11 @@ def dial_back_checks(a, b):
 def pair(a, b):
     """Pair A and B with two codes and the safety check, through the admin APIs only."""
     for s in (a, b):
-        s.call('/Plugins/Federation/Settings/Pairing', data={'EnablePairing': True, 'PortFirst': 47950, 'PortLast': 47959})
+        s.call('/Plugins/Federation/Settings/Pairing', data={'EnablePairing': True, 'HybridVersion': 2, 'PortFirst': 47950, 'PortLast': 47959})
     offer = a.call('/Plugins/Federation/Pairing/Offer', data={})
-    qa.check(offer.get('success') and offer.get('code'), f'no offer: {offer}')
+    qa.check(offer.get('success') and offer.get('code'), 'no invitation returned')
     answer = b.call('/Plugins/Federation/Pairing/Answer', data={'Code': offer['code']})
-    qa.check(answer.get('success'), f'answer failed: {answer}')
+    qa.check(answer.get('success'), 'no answer returned')
     done = a.call('/Plugins/Federation/Pairing/Complete', data={'Code': answer['code']})
     qa.check(done.get('success'), f'complete failed: {done}')
     return offer['code'], answer['code'], done['friendId'], answer['friendId']
@@ -542,7 +542,7 @@ def paired_checks(a, b):
         holder['offer'], holder['answer'], holder['b_on_a'], holder['a_on_b'] = pair(a, b)
         st_a = wait_for(lambda: (lambda f: f if f and f['State'] == 'connected' else None)(paired_status(a, holder['b_on_a'])), 'A never connected', seconds=60)
         st_b = wait_for(lambda: (lambda f: f if f and f['State'] == 'connected' else None)(paired_status(b, holder['a_on_b'])), 'B never connected', seconds=60)
-        return st_a['SafetyNumber'] == st_b['SafetyNumber'] and len(st_a['SafetyNumber']) == 35, f"A {st_a['SafetyNumber']} / B {st_b['SafetyNumber']} via {st_a['Detail']}"
+        return st_a['SafetyNumber'] == st_b['SafetyNumber'] and len(st_a['SafetyNumber']) == 35, 'matching 30-digit safety number'
     guard('[paired] 1. two codes connect both servers, and both show the same safety number', paired)
     if 'b_on_a' not in holder:
         return
@@ -592,7 +592,7 @@ def paired_checks(a, b):
     def played(where, base):
         def run():
             r = play(a, holder['item'], where, base)
-            return segments_ok(r), f'sizes={[(s, n) for s, n, _ in r["sizes"]]} first={r["segment_urls"][0][:90]}'
+            return segments_ok(r), f'sizes={[(s, n) for s, n, _ in r["sizes"]]}'
         return run
     guard('[paired] 6a. a home viewer plays through A (video over the link)', played('a', LAN['a']))
 

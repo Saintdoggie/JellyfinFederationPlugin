@@ -572,6 +572,9 @@ namespace Jellyfin.Plugin.Federation.Configuration
         /// </summary>
         public bool PairingOptIn { get; set; }
 
+        /// <summary>Gets or sets explicit consent for v2. Legacy pairing settings never turn it on.</summary>
+        public bool HybridPairingOptIn { get; set; }
+
         /// <summary>Gets or sets the first UDP port pairings may use (each pairing keeps one).</summary>
         public int PairingPortFirst { get; set; } = 47950;
 
@@ -1142,6 +1145,9 @@ namespace Jellyfin.Plugin.Federation.Configuration
         /// Set only by the pairing service; the main Save keeps it as it was.
         /// </summary>
         public bool Paired { get; set; }
+
+        /// <summary>Gets or sets the version of the exchange that established this friend.</summary>
+        public int PairingVersion { get; set; }
 
         /// <summary>Gets or sets the 64-bit pairing id (16 hex digits) in this friend's link address.</summary>
         public string PairingId { get; set; } = string.Empty;

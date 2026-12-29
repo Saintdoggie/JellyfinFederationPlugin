@@ -85,6 +85,7 @@ namespace Jellyfin.Plugin.Federation.Configuration
                 using (held)
                 {
                     var revalidated = await RevalidateReadAheadAsync(link, target, cancellationToken).ConfigureAwait(false);
+                    if (cancellationToken.IsCancellationRequested) return;
                     if (revalidated != true)
                     {
                         if (revalidated == null)
@@ -99,35 +100,24 @@ namespace Jellyfin.Plugin.Federation.Configuration
                         return;
                     }
 
-                    bool arrived;
                     try
                     {
-                        arrived = await held.WaitHeadAsync(cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        return;
-                    }
-
-                    if (arrived)
-                    {
-                        SegmentReadAhead.Shared.After(server.Id, target, depth, ReadAheadFetch(link));
-                        WriteHead(StatusCodes.Status200OK, held.ContentType, held.Headers, held.ContentLength);
-                        try
+                        if (await held.TryServeAsync(Response.Body, () =>
                         {
-                            await held.ServeAsync(Response.Body, cancellationToken).ConfigureAwait(false);
-                        }
-                        catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or ObjectDisposedException
-                            || (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
-                        {
-                            // The link went away mid-piece; the player retries.
-                            HttpContext.Abort();
-                        }
-
+                            SegmentReadAhead.Shared.After(server.Id, target, depth, ReadAheadFetch(link));
+                            WriteHead(StatusCodes.Status200OK, held.ContentType, held.Headers, held.ContentLength);
+                        }, cancellationToken).ConfigureAwait(false)) return;
+                    }
+                    catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or OperationCanceledException)
+                    {
+                        // Once delivery starts the player must retry a failed
+                        // segment. Never append a fresh response to a partial one.
+                        HttpContext.Abort();
                         return;
                     }
                 }
 
+                if (cancellationToken.IsCancellationRequested) return;
                 // The friend didn't send it ahead: ask the usual way.
             }
 

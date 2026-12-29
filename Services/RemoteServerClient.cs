@@ -38,9 +38,8 @@ namespace Jellyfin.Plugin.Federation.Services
         // resume, player re-requesting PlaybackInfo seconds apart, seeking back
         // into the same session) while staying short enough that a remote-side
         // library rescan or sharing-scope change is picked up within minutes.
-        private static readonly ConcurrentDictionary<string, (DateTime Expires, PlaybackInfoResponse Response)> PlaybackInfoCache = new();
+        private static readonly PlaybackMetadataCache PlaybackInfoCache = new();
         private static readonly TimeSpan PlaybackInfoCacheTtl = TimeSpan.FromMinutes(15);
-        private static readonly PlaybackRequestGate PlaybackInfoRequests = new();
 
         // Same rationale as PlaybackInfoCache above (a client is constructed per
         // call, so this has to be static to survive between them). Keeps one sync
@@ -358,11 +357,20 @@ namespace Jellyfin.Plugin.Federation.Services
                 {
                     try
                     {
-                        items.Add(ParseItem(itemElement));
+                        var item = ParseItem(itemElement);
+                        if (item.Id == Guid.Empty)
+                        {
+                            throw new FormatException("Remote catalog item has no usable Id.");
+                        }
+
+                        items.Add(item);
                     }
                     catch (Exception ex)
                     {
                         _logger.LogWarning(ex, "[Federation] Error parsing item from {ServerName}", _server.Name);
+                        // A legacy sync prunes from the rows on this page. Never
+                        // turn an unreadable row into a missing title at EOF.
+                        if (!slim) return null;
                     }
                 }
 
@@ -903,24 +911,36 @@ namespace Jellyfin.Plugin.Federation.Services
                         return null;
                     return new PeerCatalogIndexPage(true, known, root.GetProperty("HasMore").GetBoolean(), next);
                 }
-                if (!root.TryGetProperty("Items", out var itemsElement) || itemsElement.ValueKind != JsonValueKind.Array
-                    || !root.TryGetProperty("HasMore", out var hasMoreProp) || hasMoreProp.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+                if (!root.TryGetProperty("Items", out var itemsElement) || itemsElement.ValueKind != JsonValueKind.Array)
+                    return null;
+
+                // Older friends ignore index=true and send full objects, or an
+                // empty list without paging fields. Once index rows arrive,
+                // inconsistent replies must fail the sync, not erase its index.
+                var count = itemsElement.GetArrayLength();
+                if (count > 0 && itemsElement[0].ValueKind == JsonValueKind.Object)
+                    return !cursor.HasValue && itemsElement.EnumerateArray().All(row => row.ValueKind == JsonValueKind.Object)
+                        ? PeerCatalogIndexPage.Unsupported : null;
+
+                if (!root.TryGetProperty("HasMore", out var hasMoreProp) || hasMoreProp.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
                     || !root.TryGetProperty("NextCursor", out var cursorProp) || !cursorProp.TryGetInt32(out var nextCursor))
+                    return count == 0 && !cursor.HasValue ? PeerCatalogIndexPage.Unsupported : null;
+
+                // The count echoes visible rows. The raw cursor may also skip
+                // hidden rows, but cannot advance less than the visible count.
+                var advance = (long)nextCursor - (cursor ?? 0);
+                if (advance < count || (advance == 0 && hasMoreProp.GetBoolean())
+                    || (root.TryGetProperty("TotalRecordCount", out var total) && (!total.TryGetInt32(out var advertised) || advertised != count)))
                 {
-                    return PeerCatalogIndexPage.Unsupported;
+                    _logger.LogWarning("[Federation] Inconsistent catalog index page from {ServerName}", _server.Name);
+                    return null;
                 }
 
-                var entries = new List<(Guid Id, string Hash)>();
+                var entries = new List<(Guid Id, string Hash)>(count);
                 foreach (var entry in itemsElement.EnumerateArray())
                 {
-                    if (entry.ValueKind != JsonValueKind.Array)
-                    {
-                        // An older friend ignored index=true and sent full items.
-                        return PeerCatalogIndexPage.Unsupported;
-                    }
-
-                    if (entry.GetArrayLength() != 2
-                        || !Guid.TryParse(entry[0].GetString(), out var id)
+                    if (entry.ValueKind != JsonValueKind.Array || entry.GetArrayLength() != 2
+                        || !Guid.TryParse(entry[0].GetString(), out var id) || id == Guid.Empty
                         || entry[1].GetString() is not { Length: > 0 } hash)
                     {
                         _logger.LogWarning("[Federation] Malformed catalog index entry from {ServerName}", _server.Name);
@@ -997,6 +1017,8 @@ namespace Jellyfin.Plugin.Federation.Services
             string? localActingUserId = null,
             string? localActingUserName = null)
         {
+            PlaybackMetadataCache.Slot? slot = null;
+            bool entered = false;
             try
             {
                 // userId is unused under the scoped-federation-token model - kept
@@ -1005,18 +1027,20 @@ namespace Jellyfin.Plugin.Federation.Services
                 // Metadata is authorized per viewer. Keep credentials/addresses in
                 // the identity too so reconfiguration cannot reuse an old response.
                 // Hash structured values; never put a raw credential in a cache key.
-                var identity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-                    JsonSerializer.Serialize(new[] { _binding.Fingerprint, localActingUserId ?? string.Empty }))));
-                var cacheKey = $"{_binding.ServerId}:{identity}:{itemId}";
-                using var lease = await PlaybackInfoRequests.EnterAsync(cacheKey, cancellationToken).ConfigureAwait(false);
+                var identity = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+                    new[] { _binding.Fingerprint, localActingUserId ?? string.Empty })));
+                slot = PlaybackInfoCache.Acquire(_binding.ServerId, itemId, identity);
+                await slot.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                entered = true;
+                if (slot.Retired) return null;
                 // A standalone client can still probe the peer without a plugin
                 // configuration, but it must not reuse a detached grant's metadata.
                 var current = CurrentPairing;
                 if (!current && Plugin.Instance != null) return null;
-                if (current && PlaybackInfoCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTime.UtcNow)
+                if (current && slot.Response != null && slot.Expires > DateTime.UtcNow)
                 {
                     _logger.LogDebug("[Federation] Using cached playback info for item {ItemId} from {ServerName}", itemId, _server.Name);
-                    return cached.Response;
+                    return slot.Retired ? null : slot.Response;
                 }
 
                 var url = $"/Plugins/Federation/Peer/PlaybackInfo/{itemId}";
@@ -1035,10 +1059,11 @@ namespace Jellyfin.Plugin.Federation.Services
                     _server.Name,
                     playbackInfo?.MediaSources?.Count ?? 0);
 
-                if (!CurrentPairing) return null;
+                if (!CurrentPairing || slot.Retired) return null;
                 if (playbackInfo != null && (playbackInfo.MediaSources?.Count ?? 0) > 0)
                 {
-                    PlaybackInfoCache[cacheKey] = (DateTime.UtcNow + PlaybackInfoCacheTtl, playbackInfo);
+                    slot.Expires = DateTime.UtcNow + PlaybackInfoCacheTtl;
+                    slot.Response = playbackInfo;
                 }
 
                 if ((playbackInfo?.MediaSources?.Count ?? 0) == 0)
@@ -1055,14 +1080,26 @@ namespace Jellyfin.Plugin.Federation.Services
                         playbackInfo?.ErrorCode ?? "(none)");
                 }
 
-                return playbackInfo;
+                return slot.Retired ? null : playbackInfo;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return null;
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error getting playback info for item {ItemId} from remote server {ServerName}", itemId, _server.Name);
                 return null;
             }
+            finally
+            {
+                if (entered) slot!.Gate.Release();
+                if (slot != null) PlaybackInfoCache.Release(slot);
+            }
         }
+
+        internal static void InvalidatePlaybackInfo(string serverId, IEnumerable<Guid> remoteItemIds)
+            => PlaybackInfoCache.Invalidate(serverId, remoteItemIds);
 
         /// <summary>
         /// Gets system information from the remote server.
@@ -2007,10 +2044,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var prefix = serverId + ":";
-            foreach (var key in PlaybackInfoCache.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
-            {
-                PlaybackInfoCache.TryRemove(key, out _);
-            }
+            PlaybackInfoCache.Invalidate(serverId);
 
             foreach (var key in UserSessionTokenCache.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
             {
@@ -2521,12 +2555,12 @@ namespace Jellyfin.Plugin.Federation.Services
                 item.DateCreated = dateCreated;
             }
 
-            if (itemElement.TryGetProperty("ProductionYear", out var yearProp) && yearProp.TryGetInt32(out var year))
+            if (itemElement.TryGetProperty("ProductionYear", out var yearProp) && yearProp.ValueKind != JsonValueKind.Null && yearProp.TryGetInt32(out var year))
             {
                 item.ProductionYear = year;
             }
 
-            if (itemElement.TryGetProperty("RunTimeTicks", out var runtimeProp) && runtimeProp.TryGetInt64(out var runtime))
+            if (itemElement.TryGetProperty("RunTimeTicks", out var runtimeProp) && runtimeProp.ValueKind != JsonValueKind.Null && runtimeProp.TryGetInt64(out var runtime))
             {
                 item.RunTimeTicks = runtime;
             }
@@ -2647,7 +2681,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 item.SeasonName = seasonNameProp.GetString();
             }
 
-            if (itemElement.TryGetProperty("ParentIndexNumber", out var parentIndexProp) && parentIndexProp.TryGetInt32(out var parentIndex))
+            if (itemElement.TryGetProperty("ParentIndexNumber", out var parentIndexProp) && parentIndexProp.ValueKind != JsonValueKind.Null && parentIndexProp.TryGetInt32(out var parentIndex))
             {
                 item.ParentIndexNumber = parentIndex;
             }
@@ -2655,7 +2689,7 @@ namespace Jellyfin.Plugin.Federation.Services
             if (itemElement.TryGetProperty("IndexNumberEnd", out var end) && end.ValueKind == JsonValueKind.Number
                 && end.TryGetInt32(out var endIndex)) item.IndexNumberEnd = endIndex;
 
-            if (itemElement.TryGetProperty("IndexNumber", out var indexProp) && indexProp.TryGetInt32(out var indexNum))
+            if (itemElement.TryGetProperty("IndexNumber", out var indexProp) && indexProp.ValueKind != JsonValueKind.Null && indexProp.TryGetInt32(out var indexNum))
             {
                 item.IndexNumber = indexNum;
             }

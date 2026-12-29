@@ -493,6 +493,121 @@ public sealed class PlaybackRecoveryControllerTests : IDisposable
         }
     }
 
+    private void NativePlayback(string mode)
+    {
+        _auth.Client = mode == "browser" ? "Jellyfin Web" : "Jellyfin Android TV";
+        _plugin.Configuration.SmartSourceSelection = true;
+        foreach (var server in _plugin.Configuration.RemoteServers)
+        {
+            server.WanCapMode = WanCapMode.Off;
+            var source = _peers[server.Id].Item;
+            var file = source.MediaSources![0];
+            file.MediaStreams = source.MediaStreams;
+            file.RunTimeTicks = source.RunTimeTicks;
+            file.Container = "mp4";
+            file.MediaStreams[0].Codec = mode == "codec" && server.Id == "origin" ? "hevc" : "h264";
+            file.MediaStreams[1].Codec = "aac";
+        }
+        var mvc = new ActionContext(_controller.HttpContext, new Microsoft.AspNetCore.Routing.RouteData(),
+            new Microsoft.AspNetCore.Mvc.Abstractions.ActionDescriptor { RouteValues = new Dictionary<string, string?> { ["controller"] = "MediaInfo" } });
+        var dto = new
+        {
+            DeviceProfile = new MediaBrowser.Model.Dlna.DeviceProfile
+            {
+                MaxStreamingBitrate = mode == "devicecap" ? 8000000 : 60000000,
+                DirectPlayProfiles = [new MediaBrowser.Model.Dlna.DirectPlayProfile
+                { Type = MediaBrowser.Model.Dlna.DlnaProfileType.Video, Container = "mp4", VideoCodec = "h264", AudioCodec = "aac" }]
+            },
+            IsPlayback = mode != "versions",
+            StartTimeTicks = mode == "resume" ? 60000000L : 0L,
+            MaxStreamingBitrate = mode == "cap" ? 5000000 : 60000000,
+            SubtitleStreamIndex = mode == "subtitle" ? (int?)2 : null
+        };
+        new FederationPlaybackProfileFilter().OnActionExecuting(new Microsoft.AspNetCore.Mvc.Filters.ActionExecutingContext(
+            mvc, [], new Dictionary<string, object?> { ["body"] = dto }, _controller));
+    }
+
+    [Theory]
+    [InlineData("play", true)]
+    [InlineData("grant", true)]
+    [InlineData("slow-primary", true)]
+    [InlineData("codec", false)]
+    [InlineData("cap", false)]
+    [InlineData("devicecap", false)]
+    [InlineData("resume", false)]
+    [InlineData("browser", false)]
+    [InlineData("versions", false)]
+    [InlineData("subtitle", false)]
+    [InlineData("mixed", false)]
+    [InlineData("denied", false)]
+    public async Task NativeStartOnlyStopsWaitingForOptionalCopiesAfterDirectPreflight(string mode, bool early)
+    {
+        NativePlayback(mode);
+        if (early)
+        {
+            Assert.Equal(60000000, FederationPlaybackProfileFilter.StartBitrateLimit(_controller.HttpContext));
+            Assert.Equal("origin", _manager.GetPlaybackSource(_entry)?.ServerId);
+            Assert.NotNull(_entry.GetPrimarySource()?.RecoveryIdentity);
+            var file = _peers["origin"].Item.MediaSources![0];
+            var fit = DevicePlayFit.Evaluate(FederationPlaybackProfileFilter.Get(_controller.HttpContext), file.Container, file.MediaStreams, _user.AudioLanguagePreference);
+            Assert.Equal(PlayFit.Direct, fit.Fit);
+            Assert.True(fit.HasPreferredLanguage);
+        }
+        _provider.AlternateWait = TimeSpan.FromMilliseconds(35);
+        if (mode == "mixed") _plugin.Configuration.RemoteServers[1].StreamingMode = StreamingMode.Proxy;
+        if (mode == "denied") _peers["origin"].Status = HttpStatusCode.Forbidden;
+        var slow = _peers[mode == "slow-primary" ? "origin" : "alternate"];
+        slow.DelayGrant = mode == "grant";
+        slow.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var play = _provider.GetMediaSources(_movie, default);
+            await slow.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            if (early)
+            {
+                var only = Assert.Single(await play.WaitAsync(TimeSpan.FromSeconds(3)));
+                Assert.True(only.SupportsDirectPlay);
+                Assert.StartsWith(mode == "slow-primary" ? "https://alternate.invalid/" : "https://origin.invalid/", only.Path);
+                Assert.Equal(_movie.Id.ToString("N"), only.Id);
+                await slow.Canceled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            else
+            {
+                await Task.Delay(110);
+                Assert.False(play.IsCompleted);
+                slow.Hold.SetResult();
+                Assert.Contains(await play, p => p.Path.Contains("alternate", StringComparison.Ordinal));
+            }
+        }
+        finally { slow.Hold.TrySetResult(); }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task ExactWarmSeekOnlyContactsThisDevicesBoundOwner(int index)
+    {
+        _plugin.Configuration.SmartSourceSelection = true;
+        var src = _entry.GetSourcesSnapshot()[index];
+        var other = _peers[index == 0 ? "alternate" : "origin"];
+        ViewerCopyBinding.Shared.Bind(_user.Id, "web", _movie.Id, SourceCandidateFactory.Key(src), null);
+        var inner = new Mock<IMediaSourceManager>();
+        inner.Setup(m => m.GetPlaybackMediaSources(_movie, null!, false, false, It.IsAny<CancellationToken>()))
+            .Returns(async () => (await _provider.GetMediaSources(_movie, default)).ToList());
+        var manager = new FederationMediaSourceManager(inner.Object);
+        _controller.Request.QueryString = new QueryString("?MediaSourceId=" + FederationMediaSourceProvider.BuildSourceId(src));
+        Assert.Single(await _provider.GetMediaSources(_movie, default));
+        _controller.Request.QueryString = QueryString.Empty;
+        for (var i = 0; i < 5; i++)
+        {
+            var chosen = await manager.GetMediaSource(_movie, _movie.Id.ToString("N"), null!, false, default);
+            Assert.StartsWith("https://" + src.ServerId + ".invalid/", chosen.Path);
+        }
+        Assert.Equal(0, other.Calls);
+        Assert.False(other.GrantViewer.Task.IsCompleted);
+        Assert.Equal(2, (await _provider.GetMediaSources(_movie, default)).Count());
+    }
+
     private sealed class Peer(BaseItemDto item) : HttpMessageHandler
     {
         public TaskCompletionSource<string> GrantViewer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -500,7 +615,22 @@ public sealed class PlaybackRecoveryControllerTests : IDisposable
         public BaseItemDto Item => item;
         public Action? During;
         public HttpStatusCode Status = HttpStatusCode.OK;
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        public bool DelayGrant;
+        public TaskCompletionSource? Hold;
+        public readonly TaskCompletionSource Waiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Canceled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (Hold != null && (request.Method == HttpMethod.Post) == DelayGrant)
+            {
+                Waiting.TrySetResult();
+                try { await Hold.Task.WaitAsync(cancellationToken); }
+                catch (OperationCanceledException) { Canceled.TrySetResult(); throw; }
+            }
+            return await Respond(request);
+        }
+
+        private Task<HttpResponseMessage> Respond(HttpRequestMessage request)
         {
             if (request.Method == HttpMethod.Post && request.RequestUri!.AbsolutePath == "/Plugins/Federation/PlaybackToken")
             {

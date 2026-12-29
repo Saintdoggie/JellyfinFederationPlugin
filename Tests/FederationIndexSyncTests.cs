@@ -233,6 +233,55 @@ public partial class FederationSyncServiceTests
             .Single(e => e.GetSourcesSnapshot().Any(s => s.RemoteItemId == movies[1])).Metadata.Name);
     }
 
+    private sealed class MoviePlaybackPeer(IndexedPeerHandler peer) : DelegatingHandler(peer)
+    {
+        public int Requests;
+        public string Container = "mp4";
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (!request.RequestUri!.AbsolutePath.StartsWith("/Plugins/Federation/Peer/PlaybackInfo/", StringComparison.Ordinal))
+                return base.SendAsync(request, token);
+
+            Requests++;
+            var body = System.Text.Json.JsonSerializer.Serialize(new { MediaSources = new[] { new { Container } } });
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) });
+        }
+    }
+
+    [Fact]
+    public async Task IndexSync_OnlyRefreshesPlaybackOfReplacedAndMissingFilesAfterACompleteIndex()
+    {
+        var peer = new IndexedPeerHandler();
+        var replaced = peer.Add("Movie", "First version");
+        var missing = peer.Add("Movie", "Leaving");
+        var stable = peer.Add("Movie", "Staying");
+        var playback = new MoviePlaybackPeer(peer);
+        var (sync, _, mapping, config, server) = CreateMovieSync(playback);
+        var client = LastClientFactory!.Object.GetClient(server)!;
+        sync.IndexPageSize = 1;
+        async Task<string?> Container(Guid id)
+            => (await client.GetPlaybackInfoAsync(id.ToString("N")))?.MediaSources?.Single().Container;
+
+        await InvokeRefreshMappingAsync(sync, mapping, config);
+        foreach (var id in new[] { replaced, missing, stable }) Assert.Equal("mp4", await Container(id));
+        await InvokeRefreshMappingAsync(sync, mapping, config);
+        peer.Change(replaced, "New encoding");
+        peer.Remove(missing);
+        peer.FailIndexAfterFirstPage = true;
+        playback.Container = "mkv";
+        await InvokeRefreshMappingAsync(sync, mapping, config);
+        foreach (var id in new[] { replaced, missing, stable }) Assert.Equal("mp4", await Container(id));
+        Assert.Equal(3, playback.Requests);
+
+        peer.FailIndexAfterFirstPage = false;
+        await InvokeRefreshMappingAsync(sync, mapping, config);
+        Assert.Equal("mkv", await Container(replaced));
+        Assert.Equal("mkv", await Container(missing));
+        Assert.Equal("mp4", await Container(stable));
+        Assert.Equal(5, playback.Requests);
+    }
+
     [Fact]
     public async Task IndexSync_FailedIndex_KeepsEverything()
     {

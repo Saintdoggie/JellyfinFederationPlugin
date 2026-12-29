@@ -38,6 +38,44 @@ public class PairingCodeTests
     };
 
     [Fact]
+    public void HybridSetup_BothAdminsGetTheSameKeyAndSafetyNumber()
+    {
+        if (!MLKem.IsSupported) return;
+        using var a = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        using var b = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        using var kem = MLKem.GenerateKey(HybridPairing.Algorithm);
+        var invitation = Offer(a, new string('a', 40));
+        var first = HybridPairing.Encode(invitation, kem.ExportEncapsulationKey());
+        Assert.InRange(first.Text.Length, 1, 2000);
+        Assert.Null(HybridPairing.Read(invitation.Encode().Text, PairingCodeKind.Offer));
+        Assert.Null(HybridPairing.Read(first.Text, PairingCodeKind.Answer));
+        Assert.Null(HybridPairing.Read(first.Text[..^8], PairingCodeKind.Offer));
+        Assert.Null(HybridPairing.Read(first.Text + " ", PairingCodeKind.Offer));
+        var received = HybridPairing.Read(first.Text, PairingCodeKind.Offer)!;
+        var offer = PairingCode.TryDecode(received.Inner, PairingCodeKind.Offer, Now).Code!;
+        Assert.Null(PairingCode.TryDecode(received.Inner, PairingCodeKind.Offer, Now.AddMinutes(16)).Code);
+        using var peer = MLKem.ImportEncapsulationKey(HybridPairing.Algorithm, received.Material);
+        peer.Encapsulate(out byte[] ciphertext, out byte[] secret);
+        var answer = AnswerFor(received.Frame, b);
+        var reply = HybridPairing.Encode(answer, ciphertext, offer.Secret);
+        Assert.InRange(reply.Text.Length, 1, 2000);
+        var responding = HybridPairing.Finish(b, offer, answer, received.Frame, reply.Frame, secret, true);
+        Assert.All(secret, value => Assert.Equal(0, value));
+        var back = HybridPairing.Read(reply.Text, PairingCodeKind.Answer)!;
+        Assert.Equal(first.Id, PairingCode.PeekOfferHash(back.Inner));
+        var readAnswer = PairingCode.TryDecode(back.Inner, PairingCodeKind.Answer, Now, invitation.Secret).Code!;
+        var initiating = HybridPairing.Finish(a, invitation, readAnswer, first.Frame, back.Frame, kem.Decapsulate(back.Material), false);
+        Assert.Equal(responding.Key, initiating.Key);
+        Assert.Equal(responding.Safety, initiating.Safety);
+        Assert.Equal(35, initiating.Safety.Length);
+        peer.Encapsulate(out byte[] fresh, out byte[] otherSecret);
+        var second = HybridPairing.Encode(answer, fresh, offer.Secret);
+        var different = HybridPairing.Finish(b, offer, answer, first.Frame, second.Frame, otherSecret, true);
+        Assert.NotEqual(responding.Key, different.Key);
+        Assert.NotEqual(responding.Safety, different.Safety);
+    }
+
+    [Fact]
     public void Offer_RoundTrips()
     {
         using var key = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);

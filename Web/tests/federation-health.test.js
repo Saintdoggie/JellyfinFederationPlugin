@@ -1027,3 +1027,157 @@ test('a completed retry leaves historical failures accessible without reporting 
     assert.equal(retry.getAttribute('data-server-id'), 'north');
     assert.equal(retry.disabled, false);
 });
+
+test('failed sync checks only the saved friend, shows safe guidance, and opens its Connection controls', async t => {
+    const source = { state:'failed', key:'failed', serverId:'b', serverName:'Same name', localLibraryName:'Movies',
+        remoteLibraryName:'Cinema', error:'This friend no longer accepts this server’s key.' };
+    const { q, calls, w } = await page(t, () => snapshot, {
+        Configuration: () => ({ RemoteServers:[friendRow('a','Same name'), friendRow('b','Same name')] }),
+        'Sync/Status': () => ({ libraries:[source, { ...source, key:'other' }] }),
+        TestServer: () => ({success:true, message:'private-failure', serverInfo:{name:'private-friend', suggestedUserId:'user-id'}})
+    });
+    q('#fedTabLibraries').click();
+    assert.equal(w.document.querySelectorAll('[data-fed-action="sync-check"]').length, 1);
+    assert.match(q('.fed-sync-advice').textContent, /Reconnect/);
+    assert.equal(calls.filter(c => c.route === 'TestServer').length, 0);
+    q('[data-fed-action="sync-check"]').click();
+    await settle();
+    assert.deepEqual(JSON.parse(calls.find(c => c.route === 'TestServer').options.body), { Id:'b', Url:'https://b.invalid' });
+    assert.match(q('.fed-sync-advice').textContent, /Connection works/);
+    assert.doesNotMatch(q('#fedSyncStatusList').textContent, /https:|private|user-id/);
+    q('[data-fed-action="sync-manage"]').click();
+    assert.equal(w.document.activeElement, q('#fedSrvStatus1').closest('.fed-server').querySelector('[data-section="connection"]'));
+    assert.equal(calls.filter(c => c.options.method === 'PUT').length, 0);
+});
+
+test('failed Flex sync checks only by ID, never prints errors and cancels a late check', async t => {
+    const gate = deferredReply();
+    let checks = 0;
+    const { q, calls } = await page(t, () => snapshot, {
+        'Sync/Status': () => ({ libraries:[{serverId:'flex', state:'failed', key:'x', serverName:'Flex', error:'unreachable'}] }),
+        TestServer: () => ++checks === 1 ? { success:false, message:'https://private.invalid' } : gate.response
+    });
+    q('#fedTabLibraries').click();
+    const button = q('[data-fed-action="sync-check"]');
+    button.click();
+    await settle();
+    assert.deepEqual(JSON.parse(calls.find(c => c.route === 'TestServer').options.body), {Id:'flex'});
+    assert.match(q('.fed-sync-advice').textContent, /Flex did not connect/);
+    assert.doesNotMatch(q('.fed-sync-advice').textContent, /private/);
+    button.click();
+    button.click();
+    q('#fedTabFriends').click();
+    assert.equal(calls.filter(c => c.route === 'TestServer').at(-1).options.signal.aborted, true);
+    gate.finish({success:true});
+    await settle();
+    assert.equal(checks, 2);
+    assert.doesNotMatch(q('.fed-sync-advice').textContent, /Connection works/);
+});
+
+async function pairingPage(t, routes) {
+    const ui = await page(t, () => snapshot, routes);
+    ui.q('#fedTabAdvanced').click();
+    const opened = new Promise(resolve => ui.q('#fedPairingCard').addEventListener('toggle', resolve, { once:true }));
+    ui.q('[data-fed-action="pairing-open"]').click();
+    await opened;
+    await settle();
+    return ui;
+}
+
+test('pairing stays locked on missing, old and unsupported versions and never silently enables', async t => {
+    const stale = { enabled:true, available:true, friends:[{ serverId:'old', name:'Old friend', safetyNumber:'old' }] };
+    let data = stale;
+    const { q, intervals, calls } = await pairingPage(t, { 'Pairing/Status': () => data });
+    const poll = intervals.find(i => i.fn.name === 'loadPairingStatus').fn;
+    for (const invalid of [stale, { ...stale, hybridVersion:1 }, { ...stale, hybridVersion:2, available:false }]) {
+        data = invalid;
+        await poll();
+        await settle();
+        assert.equal(q('#fedChkEnablePairing').disabled, true);
+        assert.equal(q('#fedPairingSteps').hidden, true);
+        assert.equal(q('.fedPairConfirmChk'), null);
+        q('[data-fed-action="pairing-make"]').click();
+    }
+    assert.equal(calls.filter(c => c.options.method === 'POST').length, 0);
+});
+
+test('pairing requires explicit v2 opt-in, validates codes, confirms only the current number and clears on sign-out', async t => {
+    const config = { hybridVersion:2, available:true, enabled:false, portFirst:47950, portLast:47999, friends:[] };
+    const friend = { serverId:'f1', name:'Test', callsItself:'<b>Friend</b>', safetyNumber:'01234 56789 12345 12345 12345 12345', confirmed:false };
+    const { q, w, calls, intervals, changeUser } = await pairingPage(t, {
+        'Pairing/Status': () => config,
+        'Settings/Pairing': opts => { config.enabled = JSON.parse(opts.body).EnablePairing; return { success:true }; },
+        'Pairing/Offer': () => ({ Success:true, Code:'JFP2.first', Expires:new Date(Date.now() + 900000).toISOString() }),
+        'Pairing/Answer': () => ({ success:true, code:'JFP2.second' }),
+        'Pairing/Complete': () => { config.friends = [friend]; return { success:true }; },
+        'Pairing/f1/Confirm': () => { friend.confirmed = true; return { success:true }; }
+    });
+    const posts = route => calls.filter(c => c.route === route && c.options.method === 'POST');
+    const action = name => q('[data-fed-action="pairing-' + name + '"]');
+    assert.equal(q('#fedPairingCard').open, true);
+    assert.equal(q('#fedPanelAdvanced').dataset.settingsView, 'advanced');
+    assert.equal(q('#fedChkEnablePairing').disabled, false);
+    assert.equal(action('make').disabled, true);
+    assert.equal(posts('Settings/Pairing').length, 0);
+    q('#fedChkEnablePairing').click();
+    await settle();
+    assert.deepEqual(JSON.parse(posts('Settings/Pairing')[0].options.body),
+        { HybridVersion:2, EnablePairing:true, PortFirst:47950, PortLast:47999 });
+    assert.equal(q('#fedPairingSteps').hidden, false);
+    action('make').click();
+    await settle();
+    assert.equal(q('#fedPairingOfferCode').value, 'JFP2.first');
+    for (const code of ['JFP1.abc', 'JFP2.'+'a'.repeat(1996), '', 'https://not-a-code.invalid']) {
+        q('#fedPairingAnswerInput').value = code;
+        action('answer').click();
+    }
+    assert.equal(posts('Pairing/Answer').length, 0);
+    q('#fedPairingAnswerInput').value = 'JFP2.offer';
+    action('answer').click();
+    await settle();
+    assert.equal(q('#fedPairingAnswerCode').value, 'JFP2.second');
+    assert.equal(q('#fedPairingAnswerInput').value, '');
+    q('#fedPairingCompleteInput').value = 'JFP2.answer';
+    action('complete').click();
+    await settle();
+    assert.equal(q('#fedPairingOfferCode').value, '');
+    assert.equal(q('#fedPairingFriends b'), null);
+    assert.equal(action('confirm').disabled, true);
+    q('.fedPairConfirmChk').click();
+    assert.equal(action('confirm').disabled, false);
+    friend.safetyNumber = '12345 67890 12345 12345 12345 12345';
+    intervals.find(i => i.fn.name === 'loadPairingStatus').fn();
+    await settle();
+    assert.equal(action('confirm').disabled, true);
+    assert.equal(posts('Pairing/f1/Confirm').length, 0);
+    q('.fedPairConfirmChk').click();
+    action('confirm').click();
+    await settle();
+    assert.deepEqual(JSON.parse(posts('Pairing/f1/Confirm')[0].options.body), {SafetyNumber:friend.safetyNumber});
+    assert.match(q('#fedPairingFriends').textContent, /Waiting for your friend/);
+    q('#fedPairingCompleteInput').value = 'JFP2.secret';
+    changeUser();
+    intervals.filter(i => i.ms === 2000).forEach(i => i.fn());
+    await settle();
+    assert.equal(q('#fedPairingCompleteInput').value, '');
+    assert.equal(q('#fedPairingAnswerCode').value, '');
+    assert.equal(q('#fedPairingFriends').textContent, '');
+    assert.doesNotMatch(JSON.stringify(w.localStorage), /JFP2/);
+});
+
+test('a pairing answer that arrives after leaving Settings is ignored', async t => {
+    const gate = deferredReply();
+    const {q, calls} = await pairingPage(t, {
+        'Pairing/Status': () => ({ HybridVersion:2, Enabled:true, Available:true, PortFirst:45000, PortLast:45050 }),
+        'Pairing/Answer': () => gate.response
+    });
+    q('#fedPairingAnswerInput').value = 'JFP2.offer';
+    q('[data-fed-action="pairing-answer"]').click();
+    q('#fedTabFriends').click();
+    assert.equal(calls.find(c => c.route === 'Pairing/Answer').options.signal.aborted, true);
+    gate.finish({success:true, code:'JFP2.late'});
+    await settle();
+    assert.equal(q('#fedPairingAnswerCode').value, '');
+    assert.equal(q('#fedPairingAnswerInput').value, '');
+    assert.equal(q('#fedPairingSteps').hidden, true);
+});

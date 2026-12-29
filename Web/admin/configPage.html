@@ -202,6 +202,12 @@
                     margin-top: 0.9em; padding: 0.1em 0 0.1em 1em; border-left: 2px solid var(--fed-border-soft);
                     display: flex; flex-direction: column; gap: 0.9em;
                 }
+                #fedPairingSteps[hidden] { display:none; }
+                #fedPairingCard .fed-pair-step { padding:.9em; margin-top:.75em; background:var(--fed-input-bg); border-radius:.65em; }
+                #fedPairingCard .fed-pair-step h4 { margin:0 0 .45em; }
+                #fedPairingCard .fed-pair-step label { display:block; margin-block:.6em .25em; }
+                #fedPairingCard .fed-pair-step .emby-button { margin-inline:0; }
+                #fedPairingCard .fed-pair-code { color:var(--fed-text); background:var(--fed-surface); border:1px solid var(--fed-border); padding:.65em; border-radius:.45em; }
                 #federationConfigPage .fed-pair-code { width:100%; box-sizing:border-box; font-family:monospace; font-size:.9em; overflow-wrap:anywhere; word-break:break-all; }
                 #federationConfigPage .fed-pair-safety { font-family:monospace; font-size:1.8em; letter-spacing:.08em; font-weight:bold; margin:.4em 0; overflow-wrap:anywhere; }
                 #federationConfigPage .fed-subcard { padding-left: 1em; border-left: 2px solid var(--fed-border-soft); }
@@ -225,6 +231,9 @@
                 #fedNextStep #fedNextHint { flex:1 1 14em; line-height:1.45; }
                 #fedSyncStatusList .fed-syncrow, #fedSyncStatusList .fed-syncrow-head > span { min-width:0; overflow-wrap:anywhere; }
                 #fedSyncStatusList .fed-syncstate { white-space:normal; }
+                #fedSyncStatusList .fed-sync-tools { display:flex; align-items:center; flex-wrap:wrap; gap:.3em .55em; margin-block:.55em; }
+                #fedSyncStatusList .fed-sync-tools button { margin:0; white-space:normal; }
+                #fedSyncStatusList .fed-sync-advice { color:var(--fed-secondary); line-height:1.45; margin:.4em 0; font-size:.92em; }
                 #fedSyncStatusList .fed-repair { margin-top:.6em; font-size:.9em; }
                 #fedSyncStatusList .fed-repair summary { cursor:pointer; color:var(--fed-secondary); }
                 #fedSyncStatusList button { max-width:100%; white-space:normal; overflow-wrap:anywhere; }
@@ -1216,7 +1225,7 @@
                             <button type="button" class="fed-seg-btn" id="fedSettingsAdvanced" aria-pressed="false" data-fed-action="settings-advanced">Advanced</button>
                         </div>
                     </div>
-                    <p class="fed-hint" id="fedBasicHint">For sync, connections, video conversion and sharing, open Advanced.</p>
+                    <p class="fed-hint" id="fedBasicHint">For sync, connections, video conversion and sharing, open Advanced. <button type="button" class="fed-setting-jump" data-fed-action="pairing-open">Pair without a domain (beta)</button></p>
                     <div class="fed-settings-filter" id="fedSettingsFilterBar">
                         <label class="inputLabel" for="fedSettingsFilter">Find a setting</label>
                         <div class="fed-settings-filter-row">
@@ -1483,40 +1492,56 @@
                                 <div class="fed-srvstatus" id="fedDirectLinkSaveStatus" style="display:none;"></div>
                             </div>
                             <details class="fed-details fed-subdetails" id="fedPairingCard" data-fed-save="pairing">
-                                <summary>Pairing codes <span class="fed-summary-hint">not available in this build</span></summary>
+                                <summary>Pair by code <span class="fed-summary-hint">Beta · supported Linux servers only</span></summary>
                                 <div class="fed-details-body">
-                                    <p class="fieldDescription">For friends whose server can't be reached from the internet: you swap two codes and the servers connect directly. Pairing is being reviewed and can't be turned on right now. Paired friends are kept, but their links stay off until it's back. Direct links are not affected.</p>
-                                    <label class="fed-check-label"><input type="checkbox" id="fedChkEnablePairing" class="emby-checkbox fed-check" disabled title="Pairing codes are disabled in this build while the feature is under review." /> Allow pairing codes</label>
+                                    <p class="fieldDescription">Connect two supported Linux servers without a domain, VPS or port forwarding. Both admins need the new pairing version. Some routers block the UDP traffic this needs.</p>
+                                    <p class="fed-hint">Only pair with someone you trust. Codes contain IP addresses and expire after 15 minutes. Exchange them privately. STUN providers see your public IP address.</p>
+                                    <p class="fed-hint">Jellyfin players cannot use this link directly. Your server relays video from paired friends to your devices. Regular friends keep their existing playback route.</p>
+                                    <label class="fed-check-label"><input type="checkbox" id="fedChkEnablePairing" class="emby-checkbox fed-check" disabled /> Allow pairing codes on this server</label>
+                                    <details class="fed-subdetails"><summary>UDP port range</summary>
                                     <div class="fed-inline">
                                         <div class="inputContainer">
                                             <label class="inputLabel" for="fedPairPortFirst">First port</label>
-                                            <input type="number" id="fedPairPortFirst" class="emby-input" min="1024" max="65535" step="1" />
+                                            <input type="number" id="fedPairPortFirst" disabled class="emby-input" min="1024" max="65535" step="1" />
                                         </div>
                                         <div class="inputContainer">
                                             <label class="inputLabel" for="fedPairPortLast">Last port</label>
-                                            <input type="number" id="fedPairPortLast" class="emby-input" min="1024" max="65535" step="1" />
+                                            <input type="number" id="fedPairPortLast" disabled class="emby-input" min="1024" max="65535" step="1" />
                                         </div>
                                     </div>
+                                    </details>
                                     <div class="fed-srvstatus" id="fedPairingSaveStatus" style="display:none;"></div>
-                                    <p class="fed-hint" id="fedPairingSummary"></p>
+                                    <p class="fed-hint" id="fedPairingSummary" role="status">Checking availability…</p>
                                     <div id="fedPairingSteps" hidden>
-                                        <button is="emby-button" type="button" class="raised emby-button" data-fed-action="pairing-make" disabled>Make a pairing code</button>
-                                        <div class="fed-srvstatus" id="fedPairingMakeStatus" style="display:none;"></div>
-                                        <div id="fedPairingOfferBox" style="display:none;">
-                                            <textarea id="fedPairingOfferCode" class="fed-pair-code" rows="4" readonly spellcheck="false"></textarea>
-                                            <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="pairing-copy" data-target="fedPairingOfferCode">Copy</button>
-                                            <p class="fed-hint" id="fedPairingOfferExpires"></p>
+                                        <p>Choose one person to start. Keep this panel open while you exchange codes.</p>
+                                        <div class="fed-pair-step">
+                                            <h4>Start a connection</h4>
+                                            <button type="button" class="raised emby-button" data-fed-action="pairing-make" disabled>Make a pairing code</button>
+                                            <div class="fed-srvstatus" id="fedPairingMakeStatus" role="status" style="display:none;"></div>
+                                            <div id="fedPairingOfferBox" style="display:none;">
+                                                <label for="fedPairingOfferCode">Send this code to your friend</label>
+                                                <textarea id="fedPairingOfferCode" class="fed-pair-code" rows="3" autocomplete="off" readonly spellcheck="false"></textarea>
+                                                <button type="button" class="emby-button button-flat" data-fed-action="pairing-copy" data-target="fedPairingOfferCode">Copy code</button>
+                                                <span class="fed-hint" id="fedPairingOfferExpires"></span>
+                                            </div>
+                                            <label for="fedPairingCompleteInput">Paste the answer your friend sends back</label>
+                                            <textarea id="fedPairingCompleteInput" class="fed-pair-code" rows="2" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="JFP2.…"></textarea>
+                                            <button type="button" class="raised emby-button" data-fed-action="pairing-complete" disabled>Finish exchange</button>
+                                            <div class="fed-srvstatus" id="fedPairingCompleteStatus" role="status" style="display:none;"></div>
                                         </div>
-                                        <textarea id="fedPairingAnswerInput" class="fed-pair-code" rows="3" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="Paste your friend's code here"></textarea>
-                                        <button is="emby-button" type="button" class="raised emby-button" data-fed-action="pairing-answer" disabled>Make an answer code</button>
-                                        <div class="fed-srvstatus" id="fedPairingAnswerStatus" style="display:none;"></div>
-                                        <div id="fedPairingAnswerBox" style="display:none;">
-                                            <textarea id="fedPairingAnswerCode" class="fed-pair-code" rows="4" readonly spellcheck="false"></textarea>
-                                            <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="pairing-copy" data-target="fedPairingAnswerCode">Copy</button>
+                                        <div class="fed-pair-step">
+                                            <h4>Answer an invitation</h4>
+                                            <label for="fedPairingAnswerInput">Paste your friend’s pairing code</label>
+                                            <textarea id="fedPairingAnswerInput" class="fed-pair-code" rows="2" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="JFP2.…"></textarea>
+                                            <button type="button" class="raised emby-button" data-fed-action="pairing-answer" disabled>Make an answer code</button>
+                                            <div class="fed-srvstatus" id="fedPairingAnswerStatus" role="status" style="display:none;"></div>
+                                            <div id="fedPairingAnswerBox" style="display:none;">
+                                                <label for="fedPairingAnswerCode">Send this answer back to your friend</label>
+                                                <textarea id="fedPairingAnswerCode" class="fed-pair-code" rows="3" autocomplete="off" readonly spellcheck="false"></textarea>
+                                                <button type="button" class="emby-button button-flat" data-fed-action="pairing-copy" data-target="fedPairingAnswerCode">Copy answer</button>
+                                            </div>
                                         </div>
-                                        <textarea id="fedPairingCompleteInput" class="fed-pair-code" rows="3" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="Paste your friend's answer code here"></textarea>
-                                        <button is="emby-button" type="button" class="raised emby-button" data-fed-action="pairing-complete" disabled>Finish pairing</button>
-                                        <div class="fed-srvstatus" id="fedPairingCompleteStatus" style="display:none;"></div>
+                                        <p>Before sharing, both admins must compare the full safety number by phone or in person and confirm it below.</p>
                                     </div>
                                     <div id="fedPairingPending"></div>
                                     <h4 class="fed-subhead">Paired friends</h4>
@@ -1743,6 +1768,7 @@
                     function dashboardActive() {
                         if (!dashboardOwner) { return true; }
                         if (currentServerEditor(dashboardOwner)) { return true; }
+                        if (pairingOwner) { stopPairingPoll(); }
                         // A retained SPA page can survive a change of user or server.
                         // Do not expose the previous dashboard or send its pending edits.
                         if (activePage && !activePage.querySelector('.fed-session-changed')) {
@@ -2542,85 +2568,155 @@
                     }
 
                     var pairingTimer = null;
-                    var pairingTicked = {};
-                    var pairingFormLoaded = false;
+                    var pairingOwner, pairingRead, pairingWrite;
+                    var pairingAvailable = false, pairingEnabled = false;
+                    var pairingExpiry = {};
 
-                    function pairingStateText(f) {
-                        var labels = { connecting: 'Connecting', reconnecting: 'Reconnecting', connected: 'Connected', refused: 'Refused', stopped: 'Stopped' };
-                        return (labels[f.State] || f.State || 'Unknown') + (f.Detail ? ' - ' + f.Detail : '');
+                    function pairField(o, name) {
+                        if (!o) { return; }
+                        return o[name] !== undefined ? o[name] : o[name[0].toLowerCase() + name.slice(1)];
+                    }
+
+                    function clearPairingCode(kind) {
+                        clearTimeout(pairingExpiry[kind]);
+                        q('#fedPairing' + kind + 'Code').value = '';
+                        q('#fedPairing' + kind + 'Box').style.display = 'none';
+                    }
+
+                    function clearPairingDraft() {
+                        clearPairingCode('Offer');
+                        clearPairingCode('Answer');
+                        q('#fedPairingAnswerInput').value = '';
+                        q('#fedPairingCompleteInput').value = '';
+                        q('#fedPairingOfferExpires').textContent = '';
+                        q('#fedPairingFriends').textContent = '';
+                        q('#fedPairingFriends')._lastPairHtml = null;
+                        q('#fedPairingPending').textContent = '';
+                    }
+
+                    function pairingControls() {
+                        var busy = !!pairingWrite;
+                        ['#fedChkEnablePairing', '#fedPairPortFirst', '#fedPairPortLast'].forEach(function (selector) {
+                            q(selector).disabled = !pairingAvailable || busy;
+                        });
+                        q('#fedPairingSteps').hidden = !pairingEnabled;
+                        q('#fedPairingCard').querySelectorAll('button[data-fed-action], textarea, .fedPairConfirmChk').forEach(function (control) {
+                            var confirm = control.classList.contains('fedPairConfirmBtn');
+                            control.disabled = !pairingEnabled || busy || (confirm && !control.parentNode.querySelector('.fedPairConfirmChk').checked);
+                        });
                     }
 
                     function renderPairingStatus(res) {
-                        var sum = q('#fedPairingSummary');
-                        // The form fields are filled once (and again after a save), so the
-                        // 5-second refresh never undoes something the admin is typing.
-                        if (!pairingFormLoaded) {
-                            pairingFormLoaded = true;
-                            q('#fedChkEnablePairing').checked = res.Enabled === true;
-                            if (res.PortFirst) { q('#fedPairPortFirst').value = res.PortFirst; }
-                            if (res.PortLast) { q('#fedPairPortLast').value = res.PortLast; }
-                        }
-                        if (sum) {
-                            sum.textContent = res.Available === false
-                                ? "Pairing isn't available on this server: " + (res.Reason || 'unknown')
-                                : (res.Enabled === true ? 'Pairing is on.' : 'Pairing is off. No pairing port is open.');
-                        }
-
-                        var pending = q('#fedPairingPending');
-                        if (pending) {
-                            pending.innerHTML = (res.PendingCodes || []).map(function (c) {
-                                return '<div class="fed-inline"><span class="fed-hint">Waiting code, expires ' + escapeHtml(new Date(c.Expires).toLocaleString()) + '</span> '
-                                    + '<button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="pairing-cancel" data-id="' + escapeHtml(c.Id) + '">Cancel</button></div>';
-                            }).join('');
-                        }
-
-                        var list = q('#fedPairingFriends');
-                        if (!list) { return; }
-                        Array.prototype.forEach.call(list.querySelectorAll('.fedPairConfirmChk'), function (c) {
-                            pairingTicked[c.getAttribute('data-id') + ':' + c.getAttribute('data-safety-number')] = c.checked;
-                        });
-                        var friends = res.Friends || [];
-                        if (!friends.length) {
-                            list.textContent = 'Nobody paired yet.';
+                        var version = pairField(res, 'HybridVersion');
+                        var enabled = pairField(res, 'Enabled');
+                        pairingAvailable = version === 2 && pairField(res, 'Available') === true && typeof enabled === 'boolean';
+                        pairingEnabled = pairingAvailable && enabled;
+                        var summary = q('#fedPairingSummary');
+                        q('#fedChkEnablePairing').checked = pairingEnabled;
+                        if (!pairingEnabled) { clearPairingDraft(); }
+                        pairingControls();
+                        if (!pairingAvailable) {
+                            var reason = pairField(res, 'Reason');
+                            summary.textContent = !res ? 'Could not check pairing. Reopen this section to try again.'
+                                : version !== 2 ? 'Pairing is unavailable. Both servers need a plugin with version 2 pairing codes.'
+                                : /ML-KEM|OpenSSL/i.test(reason) ? 'Pairing requires .NET 10 with ML-KEM support and OpenSSL 3.5 or newer.'
+                                : /Linux/i.test(reason) ? 'This beta requires Linux on both servers.'
+                                : 'Pairing is unavailable on this server. Check Linux, QUIC and hybrid key support.';
                             return;
                         }
 
-                        list.innerHTML = friends.map(function (f) {
+                        ['First', 'Last'].forEach(function (side) {
+                            var input = q('#fedPairPort' + side);
+                            if (input !== input.ownerDocument.activeElement && !autosaveTimers.pairing) {
+                                input.value = pairField(res, 'Port' + side) || '';
+                            }
+                        });
+                        summary.textContent = pairingEnabled ? 'Pairing is on.' : 'Pairing is off. Both admins must turn it on to exchange codes.';
+                        if (!pairingEnabled) { return; }
+
+                        var pending = pairField(res, 'PendingCodes') || [];
+                        q('#fedPairingPending').innerHTML = pending.map(function (c) {
+                            return '<div class="fed-inline"><span class="fed-hint">Invitation expires ' + escapeHtml(new Date(pairField(c, 'Expires')).toLocaleString()) + '</span>'
+                                + '<button type="button" class="emby-button button-flat" data-fed-action="pairing-cancel" data-id="' + escapeHtml(pairField(c, 'Id')) + '">Cancel invitation</button></div>';
+                        }).join('');
+                        var list = q('#fedPairingFriends');
+                        var friends = pairField(res, 'Friends') || [];
+                        var checked = Array.from(list.querySelectorAll('.fedPairConfirmChk:checked'));
+                        var html = friends.map(function (record) {
+                            var f = {};
+                            ['ServerId','Name','CallsItself','SafetyNumber','Confirmed','FriendConfirmed','Ready','State'].forEach(function (key) {
+                                f[key] = pairField(record, key);
+                            });
                             var id = escapeHtml(f.ServerId);
                             var safetyNumber = escapeHtml(f.SafetyNumber);
-                            var h = '<div class="fed-subcard" style="margin:.8em 0;"><strong>' + escapeHtml(f.Name) + '</strong> '
-                                + '<span class="fed-muted">calls itself ' + escapeHtml(f.CallsItself) + ' (taken from the code, not checked)</span>'
-                                + '<div class="fed-hint">' + escapeHtml(pairingStateText(f)) + '</div>';
-                            if (!f.Confirmed) {
-                                var ticked = pairingTicked[f.ServerId + ':' + f.SafetyNumber] === true;
-                                h += '<div class="fed-pair-safety">' + safetyNumber + '</div>'
-                                    + '<p class="fieldDescription">Call your friend (or meet in person) and read these numbers to each other. Only continue if they match exactly. If they don\'t, someone may have swapped the codes: remove this friend and make new codes.</p>'
-                                    + '<label class="fed-check-label"><input type="checkbox" class="emby-checkbox fed-check fedPairConfirmChk" data-id="' + id + '" data-safety-number="' + safetyNumber + '"' + (ticked ? ' checked' : '') + ' /> I compared this number with my friend by voice or in person, and it matches</label>'
-                                    + '<button is="emby-button" type="button" class="raised emby-button fedPairConfirmBtn" data-fed-action="pairing-confirm" data-id="' + id + '" data-safety-number="' + safetyNumber + '"' + (ticked ? '' : ' disabled') + '>Confirm</button>';
-                            } else if (!f.FriendConfirmed) {
-                                h += '<p class="fieldDescription">Waiting for your friend to confirm the numbers on their side.</p>';
-                            } else if (f.Ready) {
-                                h += '<p class="fieldDescription">Ready. Choose what to share with this friend on the Friends tab.</p>';
+                            var labels = { connecting: 'Connecting', reconnecting: 'Reconnecting', connected: 'Connected', refused: 'Refused', stopped: 'Stopped' };
+                            var state = Object.prototype.hasOwnProperty.call(labels, f.State) ? labels[f.State] : 'Waiting for status';
+                            var h = '<div class="fed-subcard"><strong>' + escapeHtml(f.Name) + '</strong> '
+                                + '<span class="fed-muted">calls itself ' + escapeHtml(f.CallsItself) + ' (unverified)</span>'
+                                + '<div class="fed-hint">' + state + '</div>';
+                            if (f.Confirmed !== true) {
+                                if (!f.ServerId || typeof f.SafetyNumber !== 'string' || !/^\d{5}( \d{5}){5}$/.test(f.SafetyNumber)) {
+                                    return h + '<p>Waiting for a complete safety number.</p></div>';
+                                }
+                                var ticked = checked.some(function (box) {
+                                    return box.dataset.id === f.ServerId && box.dataset.safetyNumber === f.SafetyNumber;
+                                });
+                                h += '<div class="fed-pair-safety" dir="ltr">' + safetyNumber + '</div>'
+                                    + '<p>Compare the full number by phone or in person. If any digit differs, stop and remove this friend before starting over.</p>'
+                                    + '<label class="fed-check-label"><input type="checkbox" class="emby-checkbox fed-check fedPairConfirmChk" data-id="' + id + '" data-safety-number="' + safetyNumber + '"' + (ticked ? ' checked' : '') + ' /> We compared the full number by phone or in person and it matches.</label>'
+                                    + '<button type="button" class="raised emby-button fedPairConfirmBtn" data-fed-action="pairing-confirm" data-id="' + id + '" data-safety-number="' + safetyNumber + '"' + (ticked ? '' : ' disabled') + '>Confirm</button>';
+                            } else if (f.FriendConfirmed !== true) {
+                                h += '<p>Waiting for your friend to confirm the number on their server.</p>';
+                            } else if (f.Ready === true) {
+                                h += '<p>Ready. Choose what to share on the Friends tab.</p><button type="button" class="emby-button" data-fed-action="pairing-manage">Open Friends</button>';
                             }
-
                             return h + '</div>';
-                        }).join('');
+                        }).join('') || 'Nobody paired yet.';
+                        if (list._lastPairHtml !== html || !list.textContent) {
+                            list.innerHTML = html;
+                            list._lastPairHtml = html;
+                        }
+                        pairingControls();
                     }
 
                     function loadPairingStatus() {
-                        fedFetch('/Plugins/Federation/Pairing/Status')
-                        .then(function (r) { return readJson(r); })
-                        .then(function (res) { if (res) { renderPairingStatus(res); } })
-                        .catch(function () { /* older server; stay quiet */ });
+                        if (!pairingOwner || pairingRead || pairingWrite || !dashboardActive()) { return; }
+                        var read = pairingRead = new AbortController();
+                        var timeout = setTimeout(function () { read.abort(); }, 10000);
+                        fedFetch('/Plugins/Federation/Pairing/Status', { signal: read.signal })
+                            .then(readJson).then(function (res) {
+                                if (pairingRead === read && dashboardActive()) { renderPairingStatus(read.signal.aborted ? null : res); }
+                            }).catch(function () {
+                                if (pairingRead === read && dashboardActive()) { renderPairingStatus(null); }
+                            }).finally(function () {
+                                clearTimeout(timeout);
+                                if (pairingRead === read) { pairingRead = null; }
+                            });
                     }
 
                     function startPairingPoll() {
+                        if (pairingOwner || !activePage || !dashboardActive()) { return; }
+                        pairingOwner = serverEditor();
                         loadPairingStatus();
-                        if (!pairingTimer) { pairingTimer = setInterval(loadPairingStatus, 5000); }
+                        pairingTimer = setInterval(loadPairingStatus, 5000);
                     }
 
                     function stopPairingPoll() {
-                        if (pairingTimer) { clearInterval(pairingTimer); pairingTimer = null; }
+                        if (!pairingOwner) { return; }
+                        clearInterval(pairingTimer);
+                        clearTimeout(autosaveTimers.pairing);
+                        delete autosaveTimers.pairing;
+                        if (pairingRead) { pairingRead.abort(); }
+                        if (pairingWrite) { pairingWrite.abort(); }
+                        pairingRead = pairingWrite = pairingOwner = null;
+                        pairingEnabled = pairingAvailable = false;
+                        clearPairingDraft();
+                        q('#fedPairingCard').querySelectorAll('.fed-srvstatus').forEach(function (el) {
+                            el.textContent = ''; el.style.display = 'none';
+                        });
+                        q('#fedChkEnablePairing').checked = false;
+                        q('#fedPairingSummary').textContent = 'Checking availability…';
+                        pairingControls();
                     }
 
                     function syncPairingPoll() {
@@ -2634,67 +2730,110 @@
                     }
 
                     function pairingCall(path, method, body, statusId, done) {
+                        if (!pairingOwner || !dashboardActive() || pairingWrite || !pairingAvailable) { return; }
+                        var settings = path === '/Plugins/Federation/Settings/Pairing';
+                        if (!settings && !pairingEnabled) { return; }
+                        if (pairingRead) { pairingRead.abort(); pairingRead = null; }
+                        var write = pairingWrite = new AbortController();
+                        pairingControls();
                         showRemoteTranscodeStatus(statusId, 'Working…', 'info');
-                        var opts = { method: method };
+                        var opts = { method: method, signal: write.signal };
                         if (body) { opts.body = JSON.stringify(body); }
-                        fedFetch(path, opts)
-                        .then(function (r) { return readJson(r); })
-                        .then(function (res) {
-                            if (res && res.success === false) {
-                                showRemoteTranscodeStatus(statusId, res.message || 'That did not work.', 'err');
-                            } else {
-                                showRemoteTranscodeStatus(statusId, (res && res.message) || 'Done.', 'ok');
-                                if (done) { done(res || {}); }
+                        var timeout = setTimeout(function () { write.abort(); }, 30000);
+                        fedFetch(path, opts).then(readJson).then(function (res) {
+                            if (pairingWrite !== write || !dashboardActive()) { return; }
+                            if (write.signal.aborted || pairField(res, 'Success') !== true) { throw new Error(); }
+                            showRemoteTranscodeStatus(statusId, 'Done.', 'ok');
+                            if (done) { done(res); }
+                        }).catch(function () {
+                            if (pairingWrite !== write || !dashboardActive()) { return; }
+                            showRemoteTranscodeStatus(statusId, settings ? 'Could not save. Check the port range and server support.'
+                                : 'Could not complete this step. Check that the code is current and both servers can use UDP.', 'err');
+                        }).finally(function () {
+                            clearTimeout(timeout);
+                            if (pairingWrite === write) {
+                                pairingWrite = null;
+                                pairingEnabled = pairingAvailable = false;
+                                pairingControls();
+                                loadPairingStatus();
                             }
-
-                            loadPairingStatus();
-                        })
-                        .catch(function (e) { showRemoteTranscodeStatus(statusId, e.message, 'err'); });
+                        });
                     }
 
                     function savePairingSettings() {
+                        var first = Number(q('#fedPairPortFirst').value), last = Number(q('#fedPairPortLast').value);
+                        if (!Number.isInteger(first) || !Number.isInteger(last) || first < 1024 || last > 65535 || first > last || last - first > 1000) {
+                            showRemoteTranscodeStatus('#fedPairingSaveStatus', 'Choose a valid UDP range from 1024 to 65535, up to 1000 ports apart.', 'err');
+                            return;
+                        }
                         pairingCall('/Plugins/Federation/Settings/Pairing', 'POST', {
-                            EnablePairing: q('#fedChkEnablePairing').checked,
-                            PortFirst: parseInt(q('#fedPairPortFirst').value, 10) || 0,
-                            PortLast: parseInt(q('#fedPairPortLast').value, 10) || 0
-                        }, '#fedPairingSaveStatus', function () { pairingFormLoaded = false; });
+                            HybridVersion: 2, EnablePairing: q('#fedChkEnablePairing').checked, PortFirst: first, PortLast: last
+                        }, '#fedPairingSaveStatus');
+                    }
+
+                    function validPairCode(code) {
+                        return typeof code === 'string' && code.length <= 2000 && /^JFP2\.[A-Za-z0-9_-]+$/.test(code);
+                    }
+
+                    function displayPairCode(kind, res) {
+                        var code = pairField(res, 'Code');
+                        if (!validPairCode(code)) { throw new Error(); }
+                        clearPairingCode(kind);
+                        var expires = Date.parse(pairField(res, 'Expires')) || Date.now() + 900000;
+                        if (expires <= Date.now()) { throw new Error(); }
+                        q('#fedPairing' + kind + 'Code').value = code;
+                        q('#fedPairing' + kind + 'Box').style.display = 'block';
+                        pairingExpiry[kind] = setTimeout(function () { clearPairingCode(kind); }, Math.max(0, Math.min(900000, expires - Date.now())));
+                        if (kind === 'Offer') { q('#fedPairingOfferExpires').textContent = 'Expires ' + new Date(expires).toLocaleTimeString(); }
                     }
 
                     function makePairingCode() {
                         pairingCall('/Plugins/Federation/Pairing/Offer', 'POST', {}, '#fedPairingMakeStatus', function (res) {
-                            q('#fedPairingOfferCode').value = res.code || '';
-                            q('#fedPairingOfferExpires').textContent = res.expires ? 'Expires ' + new Date(res.expires).toLocaleString() + '.' : '';
-                            q('#fedPairingOfferBox').style.display = 'block';
+                            displayPairCode('Offer', res);
                         });
                     }
 
-                    function answerPairingCode() {
-                        pairingCall('/Plugins/Federation/Pairing/Answer', 'POST', { Code: q('#fedPairingAnswerInput').value.trim() }, '#fedPairingAnswerStatus', function (res) {
-                            q('#fedPairingAnswerCode').value = res.code || '';
-                            q('#fedPairingAnswerBox').style.display = 'block';
+                    function submitPairCode(step, path) {
+                        var input = q('#fedPairing' + step + 'Input');
+                        var status = '#fedPairing' + step + 'Status';
+                        var code = input.value.trim();
+                        if (!validPairCode(code)) {
+                            showRemoteTranscodeStatus(status, 'Paste the full version 2 code beginning with JFP2. Maximum length is 2,000 characters.', 'err');
+                            return;
+                        }
+                        pairingCall(path, 'POST', { Code: code }, status, function (res) {
+                            input.value = '';
+                            if (step === 'Answer') { displayPairCode('Answer', res); }
+                            else { clearPairingCode('Offer'); }
                         });
                     }
 
-                    function completePairing() {
-                        pairingCall('/Plugins/Federation/Pairing/Complete', 'POST', { Code: q('#fedPairingCompleteInput').value.trim() }, '#fedPairingCompleteStatus', function () {
-                            q('#fedPairingCompleteInput').value = '';
-                        });
-                    }
+                    function answerPairingCode() { submitPairCode('Answer', '/Plugins/Federation/Pairing/Answer'); }
+                    function completePairing() { submitPairCode('Complete', '/Plugins/Federation/Pairing/Complete'); }
 
                     function confirmPairing(id, safetyNumber) {
+                        var checked = Array.from(q('#fedPairingFriends').querySelectorAll('.fedPairConfirmChk:checked')).find(function (box) {
+                            return box.dataset.id === id && box.dataset.safetyNumber === safetyNumber;
+                        });
+                        if (!checked || checked.disabled) { return; }
+                        checked.checked = false;
                         pairingCall('/Plugins/Federation/Pairing/' + encodeURIComponent(id) + '/Confirm', 'POST', { SafetyNumber: safetyNumber }, '#fedPairingFriendStatus');
                     }
 
                     function cancelPairingOffer(id) {
-                        pairingCall('/Plugins/Federation/Pairing/Offer/' + encodeURIComponent(id), 'DELETE', null, '#fedPairingFriendStatus');
+                        pairingCall('/Plugins/Federation/Pairing/Offer/' + encodeURIComponent(id), 'DELETE', null, '#fedPairingFriendStatus', function () {
+                            clearPairingCode('Offer');
+                        });
                     }
 
                     function copyPairingCode(targetId) {
+                        if (!pairingEnabled || !dashboardActive() || !['fedPairingOfferCode','fedPairingAnswerCode'].includes(targetId)) { return; }
                         var el = document.getElementById(targetId);
-                        if (!el) { return; }
+                        if (!el || !validPairCode(el.value)) { return; }
                         el.select();
                         try {
-                            if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(el.value); } else { document.execCommand('copy'); }
+                            if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(el.value).catch(function () {}); }
+                            else { document.execCommand('copy'); }
                         } catch (e) { /* the text is selected; the admin can copy by hand */ }
                     }
 
@@ -4482,6 +4621,91 @@
                         edit.next = { body: body, setEnabled: setEnabled || !!(edit.next && edit.next.setEnabled) };
                         setServerStatus(i, 'Saving…', 'info');
                         drainServerWrite(edit);
+                    }
+
+                    var syncChecks = new Map();
+                    function clearSyncChecks() {
+                        syncChecks.forEach(function (cancel) { cancel(); });
+                        syncChecks.clear();
+                    }
+
+                    function inspectSyncFriend(button, manage) {
+                        var owner = serverEditor();
+                        if (!owner.token || !currentServerEditor(owner) || activeTab !== 'libraries') { return; }
+                        var id = button.getAttribute('data-server-id');
+                        var row = button.closest('.fed-syncrow');
+                        var notice = row.querySelector('.fed-sync-advice');
+                        var saved = currentConfig.RemoteServers[serverIndex(id)];
+                        if (!saved || saved.Kind === 2) {
+                            notice.textContent = 'No matching connection. Review the library choices above.';
+                            return;
+                        }
+                        if (manage) {
+                            switchTab('friends');
+                            expandedFriends[id] = true;
+                            showFriendSection(id, 'connection');
+                            var card = q('#fedSrvStatus' + serverIndex(id)).closest('.fed-server');
+                            var target = card.querySelector('[data-section="connection"]') || card.querySelector('[data-fed-action="manage-friend"]');
+                            target.focus();
+                            if (target.scrollIntoView) { target.scrollIntoView({ block: 'center' }); }
+                            return;
+                        }
+
+                        if (saved.Enabled === false || saved.ViaLinkedServerId) {
+                            notice.textContent = saved.Enabled === false ? 'This connection is paused. Review Connection settings before retrying.'
+                                : 'This library comes through a linked server. Check its connection on that server.';
+                            return;
+                        }
+                        if (serverWrites.has(id)) { notice.textContent = 'Wait for the connection settings to finish saving, then check again.'; return; }
+                        if (syncChecks.has(id)) { return; }
+                        var controller = new AbortController();
+                        var initial = notice.textContent;
+                        function cancel() {
+                            controller.abort();
+                            clearTimeout(timer);
+                            button.disabled = false;
+                            notice.textContent = initial;
+                        }
+                        function current() {
+                            return syncChecks.get(id) === cancel && button.isConnected && currentServerEditor(owner)
+                                && currentConfig.RemoteServers[serverIndex(id)] === saved && !serverWrites.has(id);
+                        }
+                        syncChecks.set(id, cancel);
+                        button.disabled = true;
+                        notice.textContent = 'Checking this connection…';
+                        var timer = setTimeout(function () {
+                            if (current()) {
+                                cancel();
+                                notice.textContent = 'The check timed out. Ask whether the server is online, then try again.';
+                                syncChecks.delete(id);
+                            }
+                        }, 15000);
+                        // Flex checks by ID alone. Other providers require the existing
+                        // saved endpoint. Never send a draft, account ID or remote key.
+                        var body = saved.Kind === 3 ? { Id: id } : { Id: id, Url: saved.Url };
+                        fedFetch('/Plugins/Federation/TestServer', { method: 'POST', body: JSON.stringify(body), signal: controller.signal })
+                            .then(readJson).then(function (result) {
+                                if (!current()) { return; }
+                                if (result.success === true) {
+                                    notice.textContent = 'Connection works. Retry the sync. If it still fails, confirm this library is shared with you.';
+                                } else if (saved.Kind === 3) {
+                                    notice.textContent = 'Flex did not connect. Confirm that the server is online and your login still works.';
+                                } else if (isUnsupportedPlexProvider(result)) {
+                                    notice.textContent = 'The Plex add-in is missing. Check Settings → Advanced → Add-ons.';
+                                } else if (/invalid, missing, or was revoked|too old to support|predates the federation/i.test(result.message)) {
+                                    notice.textContent = syncAdvice(result.message);
+                                } else {
+                                    notice.textContent = 'Could not confirm the connection. Ask whether the server is online and review Connection settings.';
+                                }
+                            }).catch(function () {
+                                if (current()) { notice.textContent = 'Check failed. Review the saved connection and try again.'; }
+                            }).finally(function () {
+                                clearTimeout(timer);
+                                if (syncChecks.get(id) !== cancel) { return; }
+                                if (!current()) { notice.textContent = initial; }
+                                syncChecks.delete(id);
+                                button.disabled = false;
+                            });
                     }
 
                     function testServer(i) {
@@ -8388,6 +8612,21 @@
                         return { label: label, tone: tone, progress: progress, facts: facts, note: note, held: held, error: lib.state === 'failed' ? (lib.error || 'The sync failed. The Log tab has details.') : '' };
                     }
 
+                    // Advice is fixed text. A peer's response must never become
+                    // instructions, markup or a connection address.
+                    function syncAdvice(reason) {
+                        if (/turned off/i.test(reason)) { return 'Open Connection settings to review whether this server should be enabled.'; }
+                        if (/no longer accepts|invalid, missing, or was revoked|unauthorized|forbidden|access denied/i.test(reason)) {
+                            return 'Ask the other admin to confirm sharing. If either server was reinstalled, use Reconnect in Connection settings.';
+                        }
+                        if (/older Federation|predates the federation|too old to support|isn.t installed/i.test(reason)) {
+                            return 'Ask the other admin to check their Federation plugin version before retrying.';
+                        }
+                        if (/HTTP 429|rate limited/i.test(reason)) { return 'The server is busy. Wait a few minutes before retrying.'; }
+                        if (/couldn.t save|couldn.t be stored/i.test(reason)) { return 'Check the local library folder and the Log tab before retrying.'; }
+                        return 'Check whether the server is reachable. Retry checks only this friend’s libraries and keeps saved progress.';
+                    }
+
                     function renderSyncStatusHtml(data, now) {
                         var libs = (data && data.libraries) || [];
                         if (!libs.length) {
@@ -8429,9 +8668,13 @@
                             if (d.error) { html += '<div class="fed-syncrow-error">' + escapeHtml(d.error) + '</div>'; }
                             if (d.error && lib.serverId && !retryOffered[lib.serverId]) {
                                 retryOffered[lib.serverId] = true;
-                                html += '<button is="emby-button" type="button" class="emby-button fed-btn-sm" data-fed-action="retry-friend" data-server-id="' + escapeHtml(lib.serverId) + '"'
+                                var serverAttr = ' data-server-id="' + escapeHtml(lib.serverId) + '"';
+                                html += '<div class="fed-sync-tools">'
+                                    + '<button is="emby-button" type="button" class="emby-button fed-btn-sm" data-fed-action="retry-friend"' + serverAttr
                                     + (data.running ? ' disabled' : '') + '>Retry ' + escapeHtml(lib.serverName || 'this friend') + '</button>'
-                                    + '<span class="fed-muted"> Checks only this friend’s libraries. Saved progress is kept.</span>';
+                                    + '<button type="button" class="emby-button button-flat" data-fed-action="sync-check"' + serverAttr + '>Check connection</button>'
+                                    + '<button type="button" class="emby-button button-flat" data-fed-action="sync-manage"' + serverAttr + '>Connection settings</button></div>'
+                                    + '<p role="status" class="fed-sync-advice">' + syncAdvice(d.error) + '</p>';
                             }
                             if (d.note) { html += '<div class="fed-syncrow-note">' + escapeHtml(d.note) + '</div>'; }
                             if (d.held) {
@@ -8745,6 +8988,7 @@
                             if (list) {
                                 var rows = renderSyncStatusHtml(data, Date.now());
                                 if (list.fedLastRows !== rows) {
+                                    clearSyncChecks();
                                     list.innerHTML = rows;
                                     list.fedLastRows = rows;
                                 }
@@ -9074,7 +9318,7 @@
                             var newlyConnectedIds = seenServerIds === null
                                 ? []
                                 : currentConfig.RemoteServers.filter(function (s) {
-                                    return (s.Kind === 0 || s.Kind === 3) && seenServerIds.indexOf(s.Id) === -1;
+                                    return !s.Paired && (s.Kind === 0 || s.Kind === 3) && seenServerIds.indexOf(s.Id) === -1;
                                 }).map(function (s) { return s.Id; });
                             seenServerIds = currentIds;
 
@@ -9476,6 +9720,7 @@
                             tab = TAB_NAMES[0];
                         }
 
+                        if (tab !== 'libraries' && typeof clearSyncChecks === 'function') { clearSyncChecks(); }
                         activeTab = tab;
                         var picker = q('#fedSectionPicker');
                         if (picker) { picker.value = tab; }
@@ -9761,6 +10006,14 @@
                                 case 'discovery-add-friend':
                                     addDiscoveredFriend(t.getAttribute('data-url'));
                                     break;
+                                case 'pairing-open':
+                                    q('#fedPairingCard').open = true;
+                                    revealAdvanced(q('details#fedPairingCard > summary'));
+                                    break;
+                                case 'pairing-manage':
+                                    switchTab('friends');
+                                    loadConfiguration(true);
+                                    break;
                                 case 'pairing-make':
                                     makePairingCode();
                                     break;
@@ -10035,7 +10288,12 @@
                                 case 'next-step':
                                     followNextStep();
                                     break;
+                                case 'sync-check':
+                                case 'sync-manage':
+                                    inspectSyncFriend(t, t.getAttribute('data-fed-action') === 'sync-manage');
+                                    break;
                                 case 'retry-friend':
+                                    clearSyncChecks();
                                     clearError();
                                     t.disabled = true;
                                     setSaveMsg('Starting retry…');
@@ -10149,6 +10407,12 @@
                             }
 
                             if (t.id === 'fedChkFriendsOfFriends') { privacyIntroductions(t); return; }
+                            if (t.id === 'fedChkEnablePairing') {
+                                clearTimeout(autosaveTimers.pairing);
+                                delete autosaveTimers.pairing;
+                                savePairingSettings();
+                                return;
+                            }
                             var saveKind = autosaveKind(t);
                             if (saveKind) {
                                 privacyRemember(t, saveKind);
@@ -10171,9 +10435,8 @@
                             }
 
                             if (t.classList.contains('fedPairConfirmChk')) {
-                                pairingTicked[t.getAttribute('data-id')] = t.checked;
                                 var cb = t.parentNode && t.parentNode.parentNode ? t.parentNode.parentNode.querySelector('.fedPairConfirmBtn') : null;
-                                if (cb) { cb.disabled = !t.checked; }
+                                if (cb) { cb.disabled = !t.checked || !pairingEnabled || !!pairingWrite; }
                                 return;
                             }
 
@@ -10591,6 +10854,8 @@
                     var activePage = null;
 
                     function stopPagePolling() {
+                        if (typeof stopPairingPoll === 'function') { stopPairingPoll(); }
+                        if (typeof clearSyncChecks === 'function') { clearSyncChecks(); }
                         if (typeof serverWrites !== 'undefined') {
                             configRead = waitingConfigOwner = null;
                             serverWrites.clear();
@@ -10685,10 +10950,14 @@
                     }
                     document.addEventListener('pageshow', onPageShow);
                     document.addEventListener('pagehide', onPageHide);
+                    window.addEventListener('pagehide', stopPairingPoll);
+                    window.addEventListener('pageshow', syncPairingPoll);
                     window.__federationDisposePage = function () {
                         stopPagePolling();
                         document.removeEventListener('pageshow', onPageShow);
                         document.removeEventListener('pagehide', onPageHide);
+                        window.removeEventListener('pagehide', stopPairingPoll);
+                        window.removeEventListener('pageshow', syncPairingPoll);
                     };
 
                     var initial = document.getElementById('federationConfigPage');

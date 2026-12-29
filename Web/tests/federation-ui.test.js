@@ -2911,7 +2911,7 @@ test('Integrations tab is routable, discovery-only, and escapes catalog metadata
 
 test('beta features sit beside their settings, and pairing stays off and closed', () => {
   assert.doesNotMatch(configPage, /data-tab="beta"/);
-  assert.match(configPage, /<input type="checkbox" id="fedChkEnablePairing" class="emby-checkbox fed-check" disabled title="Pairing codes are disabled in this build while the feature is under review\." \/>/);
+  assert.match(configPage, /<input type="checkbox" id="fedChkEnablePairing" class="emby-checkbox fed-check" disabled \/>/);
   const dom = new JSDOM(configPage);
   const d = dom.window.document;
   assert.equal(d.getElementById('fedChkEnablePairing').checked, false);
@@ -2955,36 +2955,38 @@ test('pairing status renders untrusted text safely and gates the confirm button'
   const dom = new JSDOM(configPage);
   const doc = dom.window.document;
   const helpers = {
-    q: (sel) => doc.querySelector(sel),
+    q: (sel) => doc.querySelector(sel), autosaveTimers: {},
     escapeHtml: (v) => (v === null || v === undefined ? '' : String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'))
   };
   const api = new Function(...Object.keys(helpers), block[1] + '\nreturn { renderPairingStatus };')(...Object.values(helpers));
   const friend = (extra) => Object.assign({ ServerId: 'abc', Name: 'Pal', CallsItself: '<img src=x onerror=alert(1)>', State: 'connecting', Detail: '<b>d</b>', SafetyNumber: '12345 <i>6</i>', Confirmed: false, FriendConfirmed: false, Ready: false }, extra);
-  api.renderPairingStatus({ Enabled: true, Available: true, PortFirst: 40000, PortLast: 40010, PendingCodes: [{ Id: 'p1', Expires: '2030-01-01T00:00:00Z', Port: 40001 }], Friends: [friend()] });
+  api.renderPairingStatus({ HybridVersion: 2, Enabled: true, Available: true, PortFirst: 40000, PortLast: 40010, PendingCodes: [{ Id: 'p1', Expires: '2030-01-01T00:00:00Z', Port: 40001 }], Friends: [friend()] });
   const list = doc.getElementById('fedPairingFriends');
   assert.equal(list.querySelector('img'), null);
   assert.equal(list.querySelector('b'), null);
   assert.equal(list.querySelector('i'), null);
   assert.match(list.textContent, /calls itself <img src=x onerror=alert\(1\)>/);
-  assert.match(list.textContent, /12345 <i>6<\/i>/);
+  assert.equal(list.querySelector('.fedPairConfirmChk'), null, 'an incomplete or malformed number cannot be confirmed');
+  api.renderPairingStatus({ HybridVersion: 2, Enabled: true, Available: true, PendingCodes: [{ Id:'p1', Expires:'2030-01-01T00:00:00Z' }],
+    Friends: [friend({ SafetyNumber: '12345 12345 12345 12345 12345 12345' })] });
   assert.ok(doc.querySelector('[data-fed-action="pairing-cancel"][data-id="p1"]'));
   assert.equal(doc.getElementById('fedChkEnablePairing').checked, true);
   const btn = list.querySelector('[data-fed-action="pairing-confirm"]');
   assert.equal(btn.disabled, true, 'confirm is disabled until the box is ticked');
   assert.equal(btn.getAttribute('data-id'), 'abc');
-  assert.equal(btn.getAttribute('data-safety-number'), '12345 <i>6</i>');
+  assert.equal(btn.getAttribute('data-safety-number'), '12345 12345 12345 12345 12345 12345');
   list.querySelector('.fedPairConfirmChk').checked = true;
-  api.renderPairingStatus({ Available: true, Friends: [friend({ SafetyNumber: '98765 43210' })] });
+  api.renderPairingStatus({ HybridVersion: 2, Enabled: true, Available: true, Friends: [friend({ SafetyNumber: '98765 43210 12345 12345 12345 12345' })] });
   const refreshed = list.querySelector('[data-fed-action="pairing-confirm"]');
-  assert.equal(refreshed.getAttribute('data-safety-number'), '98765 43210');
+  assert.equal(refreshed.getAttribute('data-safety-number'), '98765 43210 12345 12345 12345 12345');
   assert.equal(refreshed.disabled, true, 'approval does not carry over to a changed safety number');
   assert.equal(list.querySelector('.fedPairConfirmChk').checked, false);
-  api.renderPairingStatus({ Available: true, Friends: [friend({ Confirmed: true })] });
+  api.renderPairingStatus({ HybridVersion: 2, Enabled: true, Available: true, Friends: [friend({ Confirmed: true })] });
   assert.match(list.textContent, /Waiting for your friend to confirm/);
-  api.renderPairingStatus({ Available: true, Friends: [friend({ Confirmed: true, FriendConfirmed: true, Ready: true })] });
+  api.renderPairingStatus({ HybridVersion: 2, Enabled: true, Available: true, Friends: [friend({ Confirmed: true, FriendConfirmed: true, Ready: true })] });
   assert.match(list.textContent, /Ready\. Choose what to share/);
-  api.renderPairingStatus({ Available: false, Reason: 'no UDP', Friends: [] });
-  assert.match(doc.getElementById('fedPairingSummary').textContent, /Pairing isn't available on this server: no UDP/);
+  api.renderPairingStatus({ HybridVersion: 2, Available: false, Reason: 'no UDP', Friends: [] });
+  assert.match(doc.getElementById('fedPairingSummary').textContent, /Pairing is unavailable on this server/);
 });
 
 test('dynamic CSS selectors safely match hostile quote and backslash IDs', () => {

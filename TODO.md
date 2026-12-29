@@ -2,6 +2,14 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 1.8.0 · Pairing and playback
+
+- [x] Require a new opt-in on both Linux servers. Verify version-two code exchange, separate confirmation and default-empty sharing. Legacy records stay inactive.
+- [x] Exercise two-way playback and nonzero ranges on two isolated Jellyfin servers, including reconnect after UDP interruption. Check the direct route separately for ordinary friendships.
+- [x] Compare source selection against 1.7.0 with a delayed duplicate. Cover explicit picks, resumes, bandwidth limits and incomplete catalog updates.
+- [ ] Verify pairing across real home routers and long-running high-bitrate playback on physical devices. Test a public IP change, distinguish it from a brief outage and document when another invitation is required.
+- [ ] Obtain independent review of hybrid setup before promoting it beyond beta. Keep Windows pairing unavailable until private-key file permissions and native provider support are verified.
+
 ## 0.0.240 Moonfin client identity
 
 - [x] Recognize Moonfin native compatibility user agent during playback negotiation.

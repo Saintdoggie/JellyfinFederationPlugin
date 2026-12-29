@@ -1,4 +1,48 @@
-# Paired friends: friends without a reachable address (design spec)
+# Pair without a domain
+
+Two friends can connect their Jellyfin servers by exchanging two private codes. Each person chooses what to share. The **1.8.0 beta** needs Linux, Jellyfin 12, a working QUIC provider and [.NET support for ML-KEM](https://learn.microsoft.com/en-us/dotnet/standard/security/cross-platform-cryptography#ml-kem) on **both** servers. On Linux this requires OpenSSL 3.5 or newer. Check availability in the plugin before changing anything.
+
+## Who should use this
+
+If your friends already have working addresses, leave them alone. Address-based Direct playback can send the movie straight from its owner to the player. Choose pairing when neither server has an address the other can reach.
+
+| How you connected | How an ordinary player gets the movie |
+|---|---|
+| Existing Direct friend with a reachable, compatible file | Owner → player |
+| Friend added by code | Owner → encrypted server link → viewer’s Jellyfin server → player |
+
+Either home can own the movie. Each viewer signs in to their usual server. The paired route uses bandwidth on both servers. Stock Jellyfin players cannot join the server link. Paired friends use the existing Proxy path and cannot do a remote conversion handoff. A device that needs conversion depends on its own server’s settings.
+
+## Connect the two homes
+
+1. On each server, open **Dashboard → Plugins → Federation → Settings → Pair without a domain (beta)**. Enable **Allow pairing codes**. Leave the UDP port range alone unless it conflicts with another local service.
+2. One admin selects **Make a pairing code** and sends the full code privately. It begins with `JFP2.` and expires in 15 minutes. Keep the page open.
+3. The other admin pastes it in **Answer an invitation**, makes an answer, and sends that answer back. The first admin pastes the answer and chooses **Finish exchange**.
+4. Once connected, compare all six groups of digits by voice or in person. If any digit differs, stop and remove the pending friend. If they match, both admins confirm. A displayed name alone proves nothing about the other server.
+5. In **Friends**, each admin chooses which libraries to share. In **Libraries**, select what to import from the other side and save. Sharing starts empty. Try one movie each way.
+
+The plugin defaults to off. A saved opt-in or code from the older experiment cannot activate this version. Disabling pairing stops the links and cancels unused invitations. A future re-enable can reconnect previously confirmed version-two friends. Remove a friendship to end it permanently.
+
+## If setup stalls
+
+- **Unavailable** means the server lacks the required platform, ML-KEM or QUIC support. Upgrade the affected host or use a normal address-based friendship. There is no automatic switch to an older exchange.
+- **Connecting** means both ways through the routers have yet to work. The servers use public STUN services to learn their UDP addresses, then contact each other directly. No third party receives the movie or brokers the codes. STUN providers see the public address. A code can include both public and private IP addresses. Never post codes, confirmations or screenshots of them in an issue.
+- A firewall that blocks outbound UDP or two routers with incompatible mappings can prevent a link. A brief outage can recover by itself. If both addresses change, a new exchange may be necessary. A successful link on one network does not predict another.
+- **Connected but no movies** usually means the two confirmations, sharing choices or imports are incomplete. Check all three before recreating a friendship.
+
+## What the new exchange protects
+
+The outer envelope contains the format version, message kind, ML-KEM-768 public key or ciphertext, the original bounded endpoint record, and a copy-error checksum. An answer identifies the complete invitation. There is no private key in either message. Each server combines the platform [ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final) shared secret with the existing ephemeral P-256 pairing result using HKDF-SHA-256. Both full messages are bound to the key derivation and the safety number. The administrators authenticate the exchange by comparing that number separately.
+
+This is an experimental integration without an independent cryptography audit. The hybrid key protects pairing and feeds the existing link proofs. Media still travels over [QUIC](https://www.rfc-editor.org/rfc/rfc9000.html) with the existing pinned certificates. This release makes no post-quantum guarantee for the transport or the player’s connection. Protect the plugin data directory and its backups, including pairing certificates.
+
+---
+
+## Historical design notes
+
+The remainder describes the previous design, including proposals and older platform tests. Use the instructions above for the shipped beta. Legacy pairing stays disabled. The historical Windows experiment, public relay proposals and alternative discovery services are outside the current beta.
+
+### Paired friends without a reachable address
 
 Status: design v2, 2026-10-22. Experimental, off by default. Builds on `docs/DIRECT-LINK.md`.
 v2 folds in the first security review (see "Review changes" at the end).

@@ -38,7 +38,7 @@ namespace Jellyfin.Plugin.Federation.Configuration
         public IActionResult GetSettings()
         {
             var config = Plugin.Instance!.Configuration;
-            return Ok(new PairingSettingsBody { EnablePairing = PairingService.IsEnabled(config), PortFirst = config.PairingPortFirst, PortLast = config.PairingPortLast });
+            return Ok(new PairingSettingsBody { HybridVersion = HybridPairing.Version, EnablePairing = PairingService.IsEnabled(config), PortFirst = config.PairingPortFirst, PortLast = config.PairingPortLast });
         }
 
         /// <summary>Admin: saves the pairing settings.</summary>
@@ -53,13 +53,18 @@ namespace Jellyfin.Plugin.Federation.Configuration
                 return BadRequest(new { success = false, message = "Use a port range between 1024 and 65535, at most 1000 ports wide." });
             }
 
-            if (body.EnablePairing && PairingService.ReviewLocked)
+            if (body.EnablePairing && body.HybridVersion != HybridPairing.Version)
             {
                 return BadRequest(new { success = false, message = PairingService.ReviewLockedMessage });
             }
 
+            if (body.EnablePairing && PairingService.Unavailable is { } reason)
+            {
+                return BadRequest(new { success = false, message = reason });
+            }
+
             var config = Plugin.Instance!.Configuration;
-            config.PairingOptIn = body.EnablePairing;
+            config.HybridPairingOptIn = body.EnablePairing;
             config.PairingPortFirst = body.PortFirst;
             config.PairingPortLast = body.PortLast;
             Plugin.Instance.SaveConfiguration();
@@ -90,6 +95,7 @@ namespace Jellyfin.Plugin.Federation.Configuration
         /// <param name="cancellationToken">Cancellation token.</param>
         /// <returns>The answer code and the new friend's id.</returns>
         [HttpPost("Pairing/Answer")]
+        [RequestSizeLimit(8192)]
         [Authorize(Policy = "RequiresElevation")]
         public async Task<IActionResult> Answer([FromBody] PairingCodeBody? body, CancellationToken cancellationToken)
         {
@@ -101,6 +107,7 @@ namespace Jellyfin.Plugin.Federation.Configuration
         /// <param name="body">The answer code.</param>
         /// <returns>The new friend's id.</returns>
         [HttpPost("Pairing/Complete")]
+        [RequestSizeLimit(8192)]
         [Authorize(Policy = "RequiresElevation")]
         public IActionResult Complete([FromBody] PairingCodeBody? body)
         {
@@ -174,7 +181,7 @@ namespace Jellyfin.Plugin.Federation.Configuration
         private string? LinkFriend()
         {
             var id = PairedLinkContext.FriendId(Request);
-            return id != null && Plugin.Instance?.Configuration?.RemoteServers?.Any(s => s.Id == id && s.Paired && s.Enabled) == true ? id : null;
+            return id != null && PairingService.ActiveFriend(id) != null ? id : null;
         }
     }
 
@@ -197,6 +204,9 @@ namespace Jellyfin.Plugin.Federation.Configuration
     {
         /// <summary>Gets or sets a value indicating whether pairing is on.</summary>
         public bool EnablePairing { get; set; }
+
+        /// <summary>Gets or sets the pairing version explicitly requested by the administrator.</summary>
+        public int HybridVersion { get; set; }
 
         /// <summary>Gets or sets the first port.</summary>
         public int PortFirst { get; set; } = 47950;

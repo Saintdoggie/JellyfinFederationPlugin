@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "1.8.0.0",
+        "changelog": "Pair two supported Linux servers without a domain or port forwarding. Exchange private setup codes, compare the safety number, then choose libraries on each side. Paired video travels over an encrypted server link. Regular friends keep their existing playback routes. Native playback can stop waiting for a stalled second copy, seeks reuse the chosen server and changed files refresh their tracks. Incomplete catalog replies keep saved titles. Failed syncs now point to the affected connection.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-29T07:20:00Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/1.8.0/Jellyfin.Federation.zip",
+        "checksum": "3567eb85d3268e424b8839cd914cda52"
+      },
+      {
         "version": "1.7.0.0",
         "changelog": "Independent library syncs, safer per-friend saves and session changes, clearer retry progress and targeted source filtering. Keeps existing choices and playback routes.",
         "targetAbi": "12.0.0.0",
@@ -769,6 +777,14 @@
     "owner": "Angablade",
     "category": "General",
     "versions": [
+      {
+        "version": "1.8.0.0",
+        "changelog": "Optional Plex integration for Federation 1.8.0.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-29T07:20:00Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/1.8.0/Jellyfin.FederationPlex.zip",
+        "checksum": "dd6773cb83bd97cd4730989a16438e7e"
+      },
       {
         "version": "1.7.0.0",
         "changelog": "Optional Plex integration for Federation 1.7.0.",

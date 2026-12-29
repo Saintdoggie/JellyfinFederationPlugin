@@ -2511,6 +2511,12 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
                 return kept;
             }
+            // Only a complete index establishes which files changed or vanished.
+            // Drop stale stream descriptions even if a later detail batch fails.
+            // Access grants have their own lifetime and are checked on every play.
+            if (plan.Changed.Count != 0)
+                RemoteServerClient.InvalidatePlaybackInfo(server.Id, plan.Changed);
+
             foreach (var (id, season) in plan.Keep)
             {
                 seen.Add(id);
