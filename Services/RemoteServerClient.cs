@@ -357,11 +357,20 @@ namespace Jellyfin.Plugin.Federation.Services
                 {
                     try
                     {
-                        items.Add(ParseItem(itemElement));
+                        var item = ParseItem(itemElement);
+                        if (item.Id == Guid.Empty)
+                        {
+                            throw new FormatException("Remote catalog item has no usable Id.");
+                        }
+
+                        items.Add(item);
                     }
                     catch (Exception ex)
                     {
                         _logger.LogWarning(ex, "[Federation] Error parsing item from {ServerName}", _server.Name);
+                        // A legacy sync prunes from the rows on this page. Never
+                        // turn an unreadable row into a missing title at EOF.
+                        if (!slim) return null;
                     }
                 }
 
@@ -902,24 +911,36 @@ namespace Jellyfin.Plugin.Federation.Services
                         return null;
                     return new PeerCatalogIndexPage(true, known, root.GetProperty("HasMore").GetBoolean(), next);
                 }
-                if (!root.TryGetProperty("Items", out var itemsElement) || itemsElement.ValueKind != JsonValueKind.Array
-                    || !root.TryGetProperty("HasMore", out var hasMoreProp) || hasMoreProp.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+                if (!root.TryGetProperty("Items", out var itemsElement) || itemsElement.ValueKind != JsonValueKind.Array)
+                    return null;
+
+                // Older friends ignore index=true and send full objects, or an
+                // empty list without paging fields. Once index rows arrive,
+                // inconsistent replies must fail the sync, not erase its index.
+                var count = itemsElement.GetArrayLength();
+                if (count > 0 && itemsElement[0].ValueKind == JsonValueKind.Object)
+                    return !cursor.HasValue && itemsElement.EnumerateArray().All(row => row.ValueKind == JsonValueKind.Object)
+                        ? PeerCatalogIndexPage.Unsupported : null;
+
+                if (!root.TryGetProperty("HasMore", out var hasMoreProp) || hasMoreProp.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
                     || !root.TryGetProperty("NextCursor", out var cursorProp) || !cursorProp.TryGetInt32(out var nextCursor))
+                    return count == 0 && !cursor.HasValue ? PeerCatalogIndexPage.Unsupported : null;
+
+                // The count echoes visible rows. The raw cursor may also skip
+                // hidden rows, but cannot advance less than the visible count.
+                var advance = (long)nextCursor - (cursor ?? 0);
+                if (advance < count || (advance == 0 && hasMoreProp.GetBoolean())
+                    || (root.TryGetProperty("TotalRecordCount", out var total) && (!total.TryGetInt32(out var advertised) || advertised != count)))
                 {
-                    return PeerCatalogIndexPage.Unsupported;
+                    _logger.LogWarning("[Federation] Inconsistent catalog index page from {ServerName}", _server.Name);
+                    return null;
                 }
 
-                var entries = new List<(Guid Id, string Hash)>();
+                var entries = new List<(Guid Id, string Hash)>(count);
                 foreach (var entry in itemsElement.EnumerateArray())
                 {
-                    if (entry.ValueKind != JsonValueKind.Array)
-                    {
-                        // An older friend ignored index=true and sent full items.
-                        return PeerCatalogIndexPage.Unsupported;
-                    }
-
-                    if (entry.GetArrayLength() != 2
-                        || !Guid.TryParse(entry[0].GetString(), out var id)
+                    if (entry.ValueKind != JsonValueKind.Array || entry.GetArrayLength() != 2
+                        || !Guid.TryParse(entry[0].GetString(), out var id) || id == Guid.Empty
                         || entry[1].GetString() is not { Length: > 0 } hash)
                     {
                         _logger.LogWarning("[Federation] Malformed catalog index entry from {ServerName}", _server.Name);
@@ -2534,12 +2555,12 @@ namespace Jellyfin.Plugin.Federation.Services
                 item.DateCreated = dateCreated;
             }
 
-            if (itemElement.TryGetProperty("ProductionYear", out var yearProp) && yearProp.TryGetInt32(out var year))
+            if (itemElement.TryGetProperty("ProductionYear", out var yearProp) && yearProp.ValueKind != JsonValueKind.Null && yearProp.TryGetInt32(out var year))
             {
                 item.ProductionYear = year;
             }
 
-            if (itemElement.TryGetProperty("RunTimeTicks", out var runtimeProp) && runtimeProp.TryGetInt64(out var runtime))
+            if (itemElement.TryGetProperty("RunTimeTicks", out var runtimeProp) && runtimeProp.ValueKind != JsonValueKind.Null && runtimeProp.TryGetInt64(out var runtime))
             {
                 item.RunTimeTicks = runtime;
             }
@@ -2660,7 +2681,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 item.SeasonName = seasonNameProp.GetString();
             }
 
-            if (itemElement.TryGetProperty("ParentIndexNumber", out var parentIndexProp) && parentIndexProp.TryGetInt32(out var parentIndex))
+            if (itemElement.TryGetProperty("ParentIndexNumber", out var parentIndexProp) && parentIndexProp.ValueKind != JsonValueKind.Null && parentIndexProp.TryGetInt32(out var parentIndex))
             {
                 item.ParentIndexNumber = parentIndex;
             }
@@ -2668,7 +2689,7 @@ namespace Jellyfin.Plugin.Federation.Services
             if (itemElement.TryGetProperty("IndexNumberEnd", out var end) && end.ValueKind == JsonValueKind.Number
                 && end.TryGetInt32(out var endIndex)) item.IndexNumberEnd = endIndex;
 
-            if (itemElement.TryGetProperty("IndexNumber", out var indexProp) && indexProp.TryGetInt32(out var indexNum))
+            if (itemElement.TryGetProperty("IndexNumber", out var indexProp) && indexProp.ValueKind != JsonValueKind.Null && indexProp.TryGetInt32(out var indexNum))
             {
                 item.IndexNumber = indexNum;
             }
