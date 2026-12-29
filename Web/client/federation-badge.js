@@ -1987,6 +1987,13 @@
     }
 
     var old = info.querySelector('.federation-source-tag');
+    var versions = scope.querySelector('.selectSource');
+    // The catalog owner may differ from the viewer's selected copy.
+    // The Video dropdown already identifies the file on a merged title.
+    if (versions && autoVersionOffset(versions.options)) {
+      if (old) old.remove();
+      return;
+    }
     // MutationObserver calls scan() after our own DOM changes. Rebuilding the
     // same tag on every scan created a self-sustaining remove/add loop that
     // kept a browser busy even while the page was idle.
@@ -2889,6 +2896,12 @@
   // refreshes audio and subtitles, and play uses its value as mediaSourceId.
   // Let the native select own all choices. On narrow screens only, show its
   // selected label below the control so the source at the end stays readable.
+  // Federated titles can have one automatic selector ahead of the real
+  // files. Keep both controls in sync without counting it as another file.
+  function autoVersionOffset(options) {
+    return options.length > 2 && options[0].textContent === 'Auto' ? 1 : 0;
+  }
+
   function syncCopySummary(form, source) {
     var container = form.querySelector('.selectVideoContainer');
     var summary = form.querySelector('.federation-copy-summary');
@@ -2905,7 +2918,10 @@
       summary.appendChild(document.createElement('span'));
       container.parentNode.insertBefore(summary, container.nextSibling);
     }
-    var count = 'Selected version · ' + (source.selectedIndex + 1) + ' of ' + source.options.length;
+    var offset = autoVersionOffset(source.options);
+    var files = source.options.length - offset;
+    var count = offset && source.selectedIndex === 0 ? files + ' versions available'
+      : 'Selected version · ' + (source.selectedIndex + 1 - offset) + ' of ' + files;
     if (summary.firstChild.textContent !== count) { summary.firstChild.textContent = count; }
     if (summary.lastChild.textContent !== selected.textContent) { summary.lastChild.textContent = selected.textContent; }
   }
@@ -2959,7 +2975,7 @@
         }
         if (form.__fedVersionCount && form.__fedVersionCount !== count) { form.__fedVersionCount.remove(); }
         form.__fedVersionCount = count;
-        var label = options.length + ' versions';
+        var label = (options.length - autoVersionOffset(options)) + ' versions';
         if (count.textContent !== label) { count.textContent = label; }
       }
       var values = options.map(function (option) { return option.value + '|' + option.textContent; });
@@ -4673,7 +4689,7 @@
         try {
           await play.manager.play({ items: [entry], serverId: play.api.serverId(), startPositionTicks: play.ticks,
             enableRemotePlayers: false, audioStreamIndex: audio, subtitleStreamIndex: sub });
-        } finally { delete entry.PresetMediaSource; }
+        } finally { clearVersionPreset(play.manager, entry); }
         return;
       }
       play.launch = Object.assign({}, answer, { MediaSources: [next] });
@@ -4755,7 +4771,58 @@
   });
   // End Federation playback recovery.
 
+  // Jellyfin can copy the queue row before starting it. Release the
+  // one-play preset on both objects, but never clear a newer selection.
+  function clearVersionPreset(manager, entry) {
+    var picked = entry.PresetMediaSource;
+    delete entry.PresetMediaSource;
+    try {
+      var player = manager.getCurrentPlayer();
+      var current = player && player.isLocalPlayer && manager.currentItem(player);
+      var preset = current && current.PresetMediaSource;
+      if (preset && picked && current.Id === entry.Id && current.ServerId === entry.ServerId
+          && preset.Id === picked.Id && (preset === picked
+            || (preset.Path && preset.Path === picked.Path && preset.TranscodingUrl === picked.TranscodingUrl)))
+        delete current.PresetMediaSource;
+    } catch (_) { /* The player closed during startup. */ }
+  }
+
+  function hookVersionPlayback() {
+    var manager = window.__federationRecoveryManager;
+    if (!manager || !manager.play || !manager.getPlaybackInfo || manager.__federationVersionPlay || window.NativeShell) return;
+    var play = manager.play, generation = 0;
+    manager.__federationVersionPlay = true;
+    manager.play = function (options) {
+      var turn = ++generation;
+      var row = options && options.items && options.items.length === 1 && options.items[0];
+      var id = row && normalizeId(row.Id), choice = options && options.mediaSourceId;
+      var api = window.ApiClient;
+      if (!row || row.PresetMediaSource || !id || !choice || normalizeId(choice) === id || !federatedIds.has(id)
+          || !api || row.ServerId !== api.serverId() || !Array.isArray(row.MediaSources)
+          || (manager.getCurrentPlayer && manager.getCurrentPlayer() && manager.getCurrentPlayer().isLocalPlayer === false)
+          || !row.MediaSources.some(function (s) { return s.Id === choice && !s.Path && s.Type === 'Grouping'; }))
+        return play.apply(this, arguments);
+      // Web 12 looks up a non-item mediaSourceId as a separate library
+      // item. Resolve the chosen file on the original item and give the
+      // player a one-use preset, keeping its queue and track preferences.
+      var viewer = currentUserId(), epoch = sessionEpoch, self = this;
+      return manager.getPlaybackInfo(row, options).then(async function (result) {
+        if (turn !== generation) return;
+        var source = result && result.mediaSource;
+        if (!source || !result.playSessionId || source.Id !== choice || !viewer || viewer !== currentUserId()
+            || epoch !== sessionEpoch || api !== window.ApiClient || row.ServerId !== api.serverId())
+          throw new Error('Selected version is no longer available.');
+        var entry = Object.assign({}, row, { PresetMediaSource: source });
+        var next = Object.assign({}, options, { items: [entry] });
+        delete next.mediaSourceId;
+        try { return await play.call(self, next); }
+        finally { clearVersionPreset(manager, entry); }
+      });
+    };
+  }
+
   function hookPlaybackOverlay() {
+    hookVersionPlayback();
     hookServerLabel();
     if (!document.__federationLoadingBound) {
       document.__federationLoadingBound = true;

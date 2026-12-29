@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Data;
+using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Plugin.Federation.Services;
 using MediaBrowser.Controller.Entities;
@@ -168,9 +170,42 @@ public class FederationDirectStreamRedirectFilterTests
         Assert.True((await harness.RunAsync()).NextCalled);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task DeniedPlaybackStopsBeforeStaticSourceLookup(bool play, bool disabled)
+    {
+        var harness = new Harness { CanPlay = play, Disabled = disabled };
+        var (result, next) = await harness.RunAsync();
+        Assert.False(next);
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>(result).StatusCode);
+        Assert.Equal("private, no-store", harness.Response.Headers.CacheControl.ToString());
+        harness.MediaSources.Verify(m => m.GetPlaybackMediaSources(It.IsAny<BaseItem>(), It.IsAny<User>(),
+            It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task RevokedWhileResolvingStaticSourceDoesNotRedirectOrRelay()
+    {
+        var pending = new TaskCompletionSource<IReadOnlyList<MediaSourceInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var harness = new Harness { Pending = pending };
+        var action = harness.RunAsync();
+        Assert.False(action.IsCompleted);
+        harness.Viewer.SetPermission(PermissionKind.EnableMediaPlayback, false);
+        pending.SetResult(harness.Sources);
+        var (result, next) = await action;
+        Assert.False(next);
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>(result).StatusCode);
+        Assert.Empty(harness.Response.Headers.Location.ToString());
+    }
+
     private sealed class Harness
     {
         public bool Authenticated { get; set; } = true;
+        public bool CanPlay { get; set; } = true;
+        public bool Disabled { get; set; }
+        public User Viewer { get; } = new("alice", "auth", "reset") { Id = Guid.NewGuid() };
+        public TaskCompletionSource<IReadOnlyList<MediaSourceInfo>>? Pending { get; set; }
 
         public bool UserCanSeeItem { get; set; } = true;
 
@@ -201,7 +236,10 @@ public class FederationDirectStreamRedirectFilterTests
                 item.ProviderIds = new Dictionary<string, string> { ["FederationKey"] = "Movies/imdb/tt1" };
             }
 
-            var user = new User("alice", "auth", "reset");
+            var user = Viewer;
+            user.AddDefaultPermissions();
+            user.SetPermission(PermissionKind.EnableMediaPlayback, CanPlay);
+            user.SetPermission(PermissionKind.IsDisabled, Disabled);
             var library = new Mock<ILibraryManager>();
             library.Setup(l => l.GetItemById(item.Id)).Returns(item);
             library.Setup(l => l.GetItemById<BaseItem>(item.Id, It.IsAny<User>())).Returns(UserCanSeeItem ? item : null);
@@ -214,7 +252,8 @@ public class FederationDirectStreamRedirectFilterTests
             }
 
             authorization.Setup(a => a.GetAuthorizationInfo(It.IsAny<HttpContext>())).ReturnsAsync(info);
-            MediaSources.Setup(m => m.GetPlaybackMediaSources(item, user, false, false, It.IsAny<CancellationToken>())).ReturnsAsync(Sources);
+            MediaSources.Setup(m => m.GetPlaybackMediaSources(item, user, false, false, It.IsAny<CancellationToken>()))
+                .Returns(Pending?.Task ?? Task.FromResult<IReadOnlyList<MediaSourceInfo>>(Sources));
 
             var filter = new FederationDirectStreamRedirectFilter(
                 authorization.Object,

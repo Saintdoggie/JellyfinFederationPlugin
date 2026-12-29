@@ -914,7 +914,7 @@
                         <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="new-friend-cancel">Cancel</button>
                     </div>
                 </div>
-                <div id="fedFriendStatus" class="fed-srvstatus" style="display:none;"></div>
+                <div id="fedFriendStatus" role="status" aria-live="polite" class="fed-srvstatus" style="display:none;"></div>
 
                 <div id="fedFriendIncoming"></div>
                 <div id="fedPoolInvitesIncoming"></div>
@@ -4016,7 +4016,7 @@
                                 }
 
                                 html += '<div class="fed-friend-danger">';
-                                html += '<button is="emby-button" type="button" class="emby-button button-flat fed-danger" data-fed-action="remove-friend" data-i="' + i + '">Remove friend</button>';
+                                html += '<button is="emby-button" type="button" class="emby-button button-flat fed-danger" data-fed-action="remove-friend" data-id="' + escapeHtml(server.Id) + '" data-i="' + i + '">Remove friend</button>';
                                 html += '</div>';
                                 html += '</div>';
                             }
@@ -4986,28 +4986,62 @@
                         });
                     }
 
-                    function removeFriend(i) {
-                        var s = currentConfig.RemoteServers[i];
-                        if (!s) {
-                            return;
-                        }
+                    var friendWork = new Set();
+                    var inboxRead = 0;
+                    var inboxPending = false;
+                    var inboxBusy = false;
+                    var lastInboxCheck = 0;
+                    var lastInboxView = '';
 
-                        if (!window.confirm('Remove "' + (s.Name || s.Url) + '"? Its libraries will stop being shared.')) {
-                            return;
+                    function friendAction(key, selector, text) {
+                        if (friendWork.has(key)) { return null; }
+                        friendWork.add(key);
+                        var owner = serverEditor();
+                        var button = q(selector);
+                        var original = button && button.textContent;
+                        if (button) {
+                            button.disabled = true;
+                            button.setAttribute('aria-busy', 'true');
+                            button.textContent = text;
                         }
+                        return {
+                            active: function () { return currentServerEditor(owner); },
+                            done: function () {
+                                friendWork.delete(key);
+                                if (button && button.isConnected && currentServerEditor(owner)) {
+                                    button.disabled = false;
+                                    button.removeAttribute('aria-busy');
+                                    button.textContent = original;
+                                }
+                            }
+                        };
+                    }
 
+                    function removeFriend(id) {
+                        var s = currentConfig.RemoteServers[serverIndex(id)];
+                        if (!s || friendWork.has('remove-' + id)) { return; }
+                        if (!window.confirm('Remove "' + (s.Name || s.Url) + '"? Sharing will stop in both directions.')) { return; }
+                        var work = friendAction('remove-' + id, '[data-fed-action="remove-friend"][data-id="' + cssEscape(id) + '"]', 'Removing…');
                         clearError();
-                        fedFetch('/Plugins/Federation/Servers/' + encodeURIComponent(s.Id), { method: 'DELETE' })
-                        .then(function (r) {
-                            return readJson(r);
+                        setFriendStatus('Removing ' + (s.Name || 'friend') + '…', 'info');
+                        return fedFetch('/Plugins/Federation/Servers/' + encodeURIComponent(id), { method: 'DELETE' })
+                        .then(readJson)
+                        .then(function (result) {
+                            if (!work.active()) { return; }
+                            var message = result.refreshNeeded ? 'Friend removed. Refresh the affected libraries to finish cleanup.'
+                                : result.cleanupPending ? 'Friend removed. Libraries will update after the current work finishes.' : 'Friend removed.';
+                            setFriendStatus(message, result.refreshNeeded ? 'err' : 'ok');
+                            loadFriendRequests();
+                            return loadConfiguration(true).then(function () {
+                                if (work.active()) { setSaveMsg(message, !!result.refreshNeeded); }
+                            });
                         })
-                        .then(function () {
+                        .catch(function (e) {
+                            if (!work.active()) { return; }
+                            setFriendStatus('Could not confirm removal. Checking the current friend list.', 'err');
+                            showError('Remove failed: ' + e.message);
                             return loadConfiguration(true);
-                        })
-                        .then(function () {
-                            setSaveMsg('Friend removed.');
-                        })
-                        .catch(function (e) { showError('Remove failed: ' + e.message); });
+                        }).finally(work.done);
                     }
 
                     function showFriendSection(serverId, section) {
@@ -5191,11 +5225,34 @@
                         }
                     }
 
-                    function loadFriendRequests() {
-                        fedFetch('/Plugins/Federation/Friends')
-                        .then(function (r) { return readJson(r); })
-                        .then(renderFriendRequests)
-                        .catch(function () { /* best-effort */ });
+                    function loadFriendRequests(poll) {
+                        poll = poll === true;
+                        if (poll && (inboxBusy || friendWork.size || !inboxPending || activeTab !== 'friends'
+                            || !pageIsVisible() || Date.now() - lastInboxCheck < 10000)) { return; }
+                        var read = ++inboxRead, owner = serverEditor();
+                        inboxBusy = true;
+                        lastInboxCheck = Date.now();
+                        return fedFetch('/Plugins/Federation/Friends')
+                        .then(readJson)
+                        .then(function (data) {
+                            if (read !== inboxRead || !currentServerEditor(owner)) { return; }
+                            var previous = inboxPending;
+                            inboxPending = !!(data && data.outgoing && data.outgoing.length);
+                            var view = JSON.stringify(data);
+                            if (!poll || view !== lastInboxView) { renderFriendRequests(data); }
+                            lastInboxView = view;
+                            if (poll && previous && Array.isArray(data.connectedIds) && seenServerIds
+                                && data.connectedIds.some(function (id) { return seenServerIds.indexOf(id) < 0; })) {
+                                setFriendStatus('Invitation accepted. Updating your friends and libraries…', 'ok');
+                                return loadConfiguration(true);
+                            }
+                        })
+                        .catch(function () {
+                            if (!poll && read === inboxRead && currentServerEditor(owner)) {
+                                setFriendStatus('Invitations could not be refreshed. Try Refresh again.', 'err');
+                            }
+                        })
+                        .finally(function () { if (read === inboxRead) { inboxBusy = false; } });
                     }
 
                     function addAccountServer() {
@@ -5229,16 +5286,19 @@
                             return;
                         }
 
+                        var work = friendAction('send', '[data-fed-action="send-friend-request"]', 'Sending…');
+                        if (!work) { return; }
                         var sharing = readShareChooser('new');
                         setFriendStatus('Sending…', 'info');
-                        fedFetch('/Plugins/Federation/Friends/Send', {
+                        return fedFetch('/Plugins/Federation/Friends/Send', {
                             method: 'POST',
                             body: JSON.stringify({ Url: url, ShareAll: sharing.ShareAll, FolderIds: sharing.FolderIds })
                         })
                         .then(function (r) { return readJson(r); })
                         .then(function (res) {
+                            if (!work.active()) { return; }
                             setFriendStatus(res.message, res.success ? 'ok' : 'err');
-                            if (res.success) {
+                            if (res.success && urlEl && urlEl.value.trim() === url) {
                                 if (urlEl) {
                                     urlEl.value = '';
                                 }
@@ -5248,19 +5308,22 @@
 
                             loadFriendRequests();
                         })
-                        .catch(function (e) { setFriendStatus('Failed: ' + e.message, 'err'); });
+                        .catch(function (e) { if (work.active()) { setFriendStatus('Failed: ' + e.message, 'err'); } }).finally(work.done);
                     }
 
                     function acceptFriendRequest(id) {
+                        var work = friendAction('request-' + id, '[data-fed-action="accept-friend"][data-id="' + cssEscape(id) + '"]', 'Connecting…');
+                        if (!work) { return; }
                         setFriendStatus('Confirming with your friend\'s server…', 'info');
                         var chooser = q('.fedChooseLibs[data-group="accept-' + cssEscape(id) + '"]');
                         var sharing = chooser ? readShareChooser('accept-' + id) : null;
-                        fedFetch('/Plugins/Federation/Friends/' + encodeURIComponent(id) + '/Accept', {
+                        return fedFetch('/Plugins/Federation/Friends/' + encodeURIComponent(id) + '/Accept', {
                             method: 'POST',
                             body: JSON.stringify(sharing ? { ShareAll: sharing.ShareAll, FolderIds: sharing.FolderIds } : {})
                         })
                         .then(function (r) { return readJson(r); })
                         .then(function (res) {
+                            if (!work.active()) { return; }
                             loadFriendRequests();
                             if (res.success && /^Reconnected/.test(res.message || '')) {
                                 setFriendStatus(res.message, 'ok');
@@ -5273,15 +5336,15 @@
                                 // this new server and pulls in all of its libraries
                                 // automatically - no separate trip to the Libraries
                                 // tab needed for the common case of wanting everything.
-                                setFriendStatus('Connected - pulling in their library now…', 'info');
+                                setFriendStatus('Connected. Updating libraries…', 'info');
                                 return loadConfiguration(true).then(function () {
-                                    setFriendStatus('Connected! Their content will appear shortly.', 'ok');
+                                    if (work.active()) { setFriendStatus('Connected. You can review what to import in Libraries.', 'ok'); }
                                 });
                             }
 
                             setFriendStatus(res.message, 'err');
                         })
-                        .catch(function (e) { setFriendStatus('Failed: ' + e.message, 'err'); });
+                        .catch(function (e) { if (work.active()) { setFriendStatus('Failed: ' + e.message, 'err'); } }).finally(work.done);
                     }
 
                     function rejectFriendRequest(id) {
@@ -5289,13 +5352,16 @@
                             return;
                         }
 
-                        fedFetch('/Plugins/Federation/Friends/' + encodeURIComponent(id) + '/Reject', { method: 'POST' })
+                        var work = friendAction('request-' + id, '[data-fed-action="reject-friend"][data-id="' + cssEscape(id) + '"]', 'Declining…');
+                        if (!work) { return; }
+                        return fedFetch('/Plugins/Federation/Friends/' + encodeURIComponent(id) + '/Reject', { method: 'POST' })
                         .then(function (r) { return readJson(r); })
                         .then(function (res) {
+                            if (!work.active()) { return; }
                             setFriendStatus(res.message, res.success ? 'ok' : 'err');
                             loadFriendRequests();
                         })
-                        .catch(function (e) { setFriendStatus('Failed: ' + e.message, 'err'); });
+                        .catch(function (e) { if (work.active()) { setFriendStatus('Failed: ' + e.message, 'err'); } }).finally(work.done);
                     }
 
                     function cancelFriendRequest(id) {
@@ -5303,13 +5369,16 @@
                             return;
                         }
 
-                        fedFetch('/Plugins/Federation/Friends/Outgoing/' + encodeURIComponent(id), { method: 'DELETE' })
+                        var work = friendAction('request-' + id, '[data-fed-action="cancel-friend"][data-id="' + cssEscape(id) + '"]', 'Cancelling…');
+                        if (!work) { return; }
+                        return fedFetch('/Plugins/Federation/Friends/Outgoing/' + encodeURIComponent(id), { method: 'DELETE' })
                         .then(function (r) { return readJson(r); })
                         .then(function (res) {
+                            if (!work.active()) { return; }
                             setFriendStatus(res.message, res.success ? 'ok' : 'err');
                             loadFriendRequests();
                         })
-                        .catch(function (e) { setFriendStatus('Failed: ' + e.message, 'err'); });
+                        .catch(function (e) { if (work.active()) { setFriendStatus('Failed: ' + e.message, 'err'); } }).finally(work.done);
                     }
 
                     /* ---------------- Pools ---------------- */
@@ -10395,7 +10464,7 @@
                                     showFriendSection(t.getAttribute('data-id'), t.getAttribute('data-section'));
                                     break;
                                 case 'remove-friend':
-                                    removeFriend(i);
+                                    removeFriend(friendId);
                                     break;
                                 case 'test-server':
                                     testServer(i);
@@ -11271,7 +11340,7 @@
                         loadSyncStatus();
                         // Every 2 s while a sync runs (it may also be the scheduled one), every 30 s otherwise.
                         syncStatusPollInterval = setInterval(function () {
-                            if (activeTab === 'friends') { fedHealth.current(); }
+                            if (activeTab === 'friends') { fedHealth.current(); loadFriendRequests(true); }
                             if (!dashboardActive()) { return; }
                             if (pageIsVisible() && (syncStatusRunning || ++syncStatusTick % 15 === 0)) { loadSyncStatus(true); }
                         }, 2000);

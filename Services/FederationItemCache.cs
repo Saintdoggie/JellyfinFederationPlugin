@@ -46,7 +46,7 @@ namespace Jellyfin.Plugin.Federation.Services
         private bool _replaceBase;
         private sealed record SyncCommit(long Revision, long Splits, long CheckedAt, FileStamp Base, FileStamp? Delta);
         private readonly record struct FileStamp(long Length, DateTime ModifiedUtc);
-        private void CatalogChanged() => Interlocked.Increment(ref _catalogRevision);
+        private void CatalogMetadataChanged() => Interlocked.Increment(ref _catalogRevision);
 
         private static FileStamp? Stamp(string path)
         {
@@ -99,6 +99,7 @@ namespace Jellyfin.Plugin.Federation.Services
             _replaceBase = false;
             _savedFingerprint = _baseFingerprint = null;
             _hasProgress = _hasDelta = _invalidDelta = _closing = false;
+            ResetSpans();
             LoadFromDisk();
         }
 
@@ -340,7 +341,7 @@ namespace Jellyfin.Plugin.Federation.Services
             entry.ParentKey = parentKey;
             _remoteIndex[(serverId, remoteItemId)] = key;
             _lastRefreshUtc = DateTime.UtcNow;
-            CatalogChanged();
+            EntryChanged(key);
             return entry;
         }
 
@@ -381,6 +382,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     {
                         known.MergeExactSources([copy], true);
                         _entries.TryRemove(existingKey, out _);
+                        EntryChanged(existingKey);
                         return known.Key;
                     }
                     if (existingKey != desiredKey && !IsRawKey(desiredKey) && !_entries.ContainsKey(desiredKey))
@@ -396,6 +398,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     MarkProgressSplit(existing, serverId, remoteItemId);
                 existing.RemoveSources(serverId, new[] { remoteItemId });
                 if (existing.SourceCount == 0) _entries.TryRemove(existingKey, out _);
+                EntryChanged(existingKey);
             }
 
             _entries.TryGetValue(desiredKey, out var exact);
@@ -452,7 +455,7 @@ namespace Jellyfin.Plugin.Federation.Services
             entry.ParentKey = parentKey;
             _remoteIndex[(serverId, remoteItemId)] = key;
             _lastRefreshUtc = DateTime.UtcNow;
-            CatalogChanged();
+            EntryChanged(key);
             return entry;
         }
 
@@ -488,11 +491,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 // a re-scrape. Prune exact sources, never an entire shared row.
                 // Even a seen copy is stale if a different key now owns it.
                 currentKey = entry.Key;
-                if (entry.PruneSources(serverId, stale) != 0) CatalogChanged();
+                if (entry.PruneSources(serverId, stale) != 0) EntryChanged(kvp.Key);
                 if (entry.SourceCount == 0 && _entries.TryRemove(kvp.Key, out _))
                 {
                     removed++;
-                    CatalogChanged();
+                    EntryChanged(kvp.Key);
                 }
             }
 
@@ -669,12 +672,12 @@ namespace Jellyfin.Plugin.Federation.Services
         public void SetSyncIndex(string key, SyncIndexSnapshot snapshot)
         {
             _syncIndexes[key] = snapshot;
-            CatalogChanged();
+            CatalogMetadataChanged();
         }
 
         public void RemoveSyncIndex(string key)
         {
-            if (_syncIndexes.TryRemove(key, out _)) CatalogChanged();
+            if (_syncIndexes.TryRemove(key, out _)) CatalogMetadataChanged();
         }
 
         /// <summary>
@@ -751,12 +754,12 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             if (pending == null || (pending.Missing.Count == 0 && !pending.Approved))
             {
-                if (_pendingRemovals.TryRemove(key, out _)) CatalogChanged();
+                if (_pendingRemovals.TryRemove(key, out _)) CatalogMetadataChanged();
             }
             else
             {
                 _pendingRemovals[key] = pending;
-                CatalogChanged();
+                CatalogMetadataChanged();
             }
         }
 
@@ -769,7 +772,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             pending.Approved = true;
-            CatalogChanged();
+            CatalogMetadataChanged();
             return true;
         }
 
@@ -830,13 +833,16 @@ namespace Jellyfin.Plugin.Federation.Services
                     return Task.FromResult(true);
 
                 _syncCommit = null;
-                if (!WriteSnapshot(recovered)) return Task.FromResult(false);
+                bool sparse = prior != null && !recovered && !_recoveryPending && !_hasProgress && !_closing
+                    && !_replaceBase && prior.Splits == splits && SaveClock.GetElapsedTime(prior.CheckedAt) < TimeSpan.FromDays(1)
+                    && TrySaveEditedEntries();
+                if (!sparse && !WriteSnapshot(recovered, coordinated: true)) return Task.FromResult(false);
                 if (!_hasProgress && !_recoveryPending
                     && !_closing && Stamp(_cacheFilePath) is { } file)
                 {
                     var delta = Stamp(ProgressPath);
                     if (_hasDelta == delta.HasValue)
-                        _syncCommit = new(revision, splits, SaveClock.GetTimestamp(), file, delta);
+                        _syncCommit = new(revision, splits, sparse ? prior!.CheckedAt : SaveClock.GetTimestamp(), file, delta);
                 }
             }
             return Task.FromResult(true);
@@ -882,8 +888,24 @@ namespace Jellyfin.Plugin.Federation.Services
             return output;
         }
 
-        private bool WriteSnapshot(bool recovered, bool checkpoint = false)
+        private CachePayload SnapshotMetadata(List<FederatedCacheEntry> snapshots, bool recovered)
+            => new()
+            {
+                RecoveryPending = _recoveryPending && !recovered,
+                LastRefreshUtc = _lastRefreshUtc,
+                Entries = snapshots,
+                // A prune or mapping rebuild can outpace the journal checkpoint.
+                ProgressSplits = _progressSplits.IsEmpty ? null : _progressSplits.OrderBy(p => p.Key, StringComparer.Ordinal).ToDictionary(),
+                SyncIndexes = _syncIndexes.Count == 0 ? null : _syncIndexes.OrderBy(pair => pair.Key, StringComparer.Ordinal).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase),
+                Aliases = _aliases.Count == 0 ? null : _aliases.Where(pair => _entries.ContainsKey(pair.Value)).OrderBy(pair => pair.Key, StringComparer.Ordinal).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase),
+                PendingRemovals = _pendingRemovals.Count == 0 ? null : _pendingRemovals.OrderBy(pair => pair.Key, StringComparer.Ordinal).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase)
+            };
+
+        private bool WriteSnapshot(bool recovered, bool checkpoint = false, bool coordinated = false)
         {
+            ResetSpans();
+            long startingRevision = Volatile.Read(ref _catalogRevision);
+            long startingSplits = SplitRevision;
             if (string.IsNullOrEmpty(_cacheFilePath))
             {
                 return false;
@@ -901,31 +923,32 @@ namespace Jellyfin.Plugin.Federation.Services
                 // Sorted so the same content always serializes to the same bytes.
                 var snapshots = _entries.Values.Select(e => e.Snapshot()).ToList();
                 snapshots.Sort(static (a, b) => string.CompareOrdinal(a.Key, b.Key));
-                var payload = new CachePayload
-                {
-                    RecoveryPending = _recoveryPending && !recovered,
-                    LastRefreshUtc = _lastRefreshUtc,
-                    Entries = snapshots,
-                    // A prune or mapping rebuild can outpace the journal checkpoint.
-                    ProgressSplits = _progressSplits.IsEmpty ? null : _progressSplits.OrderBy(p => p.Key, StringComparer.Ordinal).ToDictionary(),
-                    SyncIndexes = _syncIndexes.Count == 0 ? null : _syncIndexes.OrderBy(pair => pair.Key, StringComparer.Ordinal).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase),
-                    Aliases = _aliases.Count == 0 ? null : _aliases.Where(pair => _entries.ContainsKey(pair.Value)).OrderBy(pair => pair.Key, StringComparer.Ordinal).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase),
-                    PendingRemovals = _pendingRemovals.Count == 0 ? null : _pendingRemovals.OrderBy(pair => pair.Key, StringComparer.Ordinal).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase)
-                };
+                var payload = SnapshotMetadata(snapshots, recovered);
+                // Smaller catalogs use ordinary full saves. Build the span map
+                // only when the existing file is large enough for deltas or
+                // the first import is large enough to justify indexing.
+                var spans = coordinated && !checkpoint && (Stamp(_cacheFilePath)?.Length >= MinimumDeltaBase
+                    || (_baseFingerprint == null && snapshots.Count >= 256)) ? new EntrySpan[snapshots.Count] : null;
+                byte[] SerializeBase(Stream output) => spans == null
+                    ? SerializeSnapshot(payload, output) : WriteEntries(payload, output, spans);
 
                 // An upsert changes the persisted timestamp, so a new checkpoint
                 // can stream straight to disk. If the clock is unchanged, compare
                 // the entire snapshot first: removals and index-only changes do
                 // not advance the timestamp. Never allocate one huge JSON buffer.
                 if (!_replaceBase && !_hasProgress && (!_hasDelta || File.Exists(ProgressPath)) && _savedFingerprint != null && payload.LastRefreshUtc == _savedRefreshUtc && File.Exists(_cacheFilePath)
-                    && SerializeSnapshot(payload, Stream.Null).AsSpan().SequenceEqual(_savedFingerprint))
+                    && SerializeBase(Stream.Null).AsSpan().SequenceEqual(_savedFingerprint))
                 {
+                    if (!_hasDelta) RememberBase(spans, startingRevision, startingSplits);
                     _logger.LogDebug("[Federation] Cache unchanged; not rewriting {Path}", _cacheFilePath);
                     return true;
                 }
 
                 var compact = checkpoint && !_closing && _baseFingerprint != null && File.Exists(_cacheFilePath);
-                var delta = !_replaceBase && !checkpoint && !recovered ? TrySaveDelta(payload) : null;
+                // A wide edit, remap or an expired incremental generation
+                // starts a new indexed base. Keep the original rolling delta
+                // writer for explicit saves of mutable DTOs.
+                var delta = spans == null && !_replaceBase && !checkpoint && !recovered ? TrySaveDelta(payload) : null;
                 var destination = compact || delta != null ? ProgressPath : _cacheFilePath;
                 byte[] fingerprint;
                 if (delta != null)
@@ -939,7 +962,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     {
                         using (var file = CreateCacheTemp(destination, FileAccess.ReadWrite, 131072, out tempPath))
                         {
-                            fingerprint = compact ? CompressSnapshot(payload, file) : SerializeSnapshot(payload, file);
+                            fingerprint = compact ? CompressSnapshot(payload, file) : SerializeBase(file);
                             file.Flush(flushToDisk: true);
                         }
                         File.Move(tempPath, destination, true);
@@ -962,6 +985,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 {
                     _replaceBase = false;
                     _baseFingerprint = fingerprint;
+                    RememberBase(spans, startingRevision, startingSplits);
                     try { File.Delete(ProgressPath); }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {

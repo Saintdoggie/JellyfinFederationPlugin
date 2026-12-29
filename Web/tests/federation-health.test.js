@@ -1372,3 +1372,69 @@ test('discovery waits for explicit review and never sends an invitation on selec
     assert.equal(q('#fedFriendUrl').value, 'https://new.invalid');
     assert.equal(calls.filter(x => x.route === 'Friends/Send').length, 0);
 });
+
+test('sending twice creates one invite, ignores an old inbox response and keeps the next address', async t => {
+    const first = deferredReply(), send = deferredReply();
+    let loads = 0;
+    const ui = await page(t, () => snapshot, {
+        Friends: () => ++loads === 1 ? first.response : { incoming: [], outgoing: [{ Id:'one', RemoteServerName:'Alex', RemoteServerUrl:'https://alex.invalid' }] },
+        'Friends/Send': () => send.response
+    });
+    ui.q('[data-fed-action="new-friend-open"]').click();
+    const url = ui.q('#fedFriendUrl'), button = ui.q('[data-fed-action="send-friend-request"]');
+    url.value = 'https://alex.invalid';
+    button.click();
+    button.click();
+    assert.ok(button.disabled);
+    assert.equal(ui.calls.filter(c => c.route === 'Friends/Send').length, 1);
+    url.value = 'https://next.invalid';
+    send.finish({success:true, message:'Invitation sent'});
+    await settle();
+    first.finish({incoming:[], outgoing:[]});
+    await settle();
+    assert.match(ui.q('#fedFriendOutgoing').textContent,/Alex/);
+    assert.equal(url.value,'https://next.invalid');
+    assert.equal(button.disabled,false);
+});
+
+test('pending invites poll only the active page and a new friend appears after remote acceptance', async t => {
+    let accepted = false;
+    const ui = await page(t, () => snapshot, {
+        Configuration: () => ({RemoteServers:accepted ? [friendRow('alex','Alex')] : []}),
+        Friends: () => accepted ? { connectedIds:['alex'], incoming:[], outgoing:[] }
+            : { connectedIds:[], incoming:[], outgoing:[{ Id:'a', RemoteServerName:'Alex', RemoteServerUrl:'https://alex.invalid' }] }
+    });
+    const timer = ui.intervals.find(i => i.fn.toString().includes('loadFriendRequests(true)'));
+    let now = Date.now() + 20000;
+    ui.w.Date.now = () => now;
+    accepted = true;
+    timer.fn();
+    await settle(); await settle();
+    assert.equal(ui.q('#fedFriendOutgoing').textContent, '');
+    assert.match(ui.q('.fed-server-head strong').textContent,/Alex/);
+    const before = ui.calls.filter(c => c.route === 'Friends').length;
+    now += 20000;
+    timer.fn();
+    await settle();
+    assert.equal(ui.calls.filter(c => c.route === 'Friends').length,before);
+});
+
+test('removal disables repeated clicks and distinguishes delayed library cleanup', async t => {
+    const pending = deferredReply();
+    let removed = false;
+    const ui = await page(t, () => snapshot, {
+        Configuration: () => ({RemoteServers: removed ? [] : [friendRow('alex','Alex')]}),
+        'Servers/alex': () => pending.response
+    });
+    ui.w.confirm = () => true;
+    ui.q('[data-fed-action="manage-friend"]').click();
+    const button = ui.q('[data-fed-action="remove-friend"]');
+    button.click(); button.click();
+    assert.ok(button.disabled);
+    assert.equal(ui.calls.filter(c => c.options.method === 'DELETE').length, 1);
+    removed = true;
+    pending.finish({success:true, cleanupPending:true});
+    await settle(); await settle();
+    assert.match(ui.q('#fedFriendStatus').textContent,/Libraries will update/);
+    assert.equal(ui.q('[data-fed-action="manage-friend"]'),null);
+});

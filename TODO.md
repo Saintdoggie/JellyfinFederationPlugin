@@ -2,6 +2,14 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 2.2.0 · Library browsing and friendship lifecycle
+
+- [x] Include the primary owner in the built-in version list alongside Auto. Check both manual selections and named seek ranges.
+- [x] Share batched local lookups across version and download filters. Keep request-specific visibility decisions.
+- [x] Cancel pending invitations on both upgraded servers and serialize removal cleanup behind active syncs.
+- [x] Save small catalog edits without copying and serializing every title. Keep the existing delta format.
+- [ ] Verify version picker behavior on physical TV and phone apps and compare high-latency storage for large libraries.
+
 ## 2.1.2 · Seek reliability
 
 - [x] Refuse a known file mismatch on a bound app range. Test a fresh device retry with two different encodings and a failing owner.

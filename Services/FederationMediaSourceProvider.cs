@@ -144,6 +144,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 var selectedStaticSource = _federationManager.GetPlaybackSource(entry);
                 var primaryIndex = Array.IndexOf(entrySources, selectedStaticSource);
                 var authorization = await ResolveAuthorizationInfo().ConfigureAwait(false);
+                var playbackViewer = new LocalPlaybackViewer(authorization);
+                if (!playbackViewer.Allowed()) return [];
                 var localUserId = authorization != null && authorization.UserId != Guid.Empty ? authorization.UserId : (Guid?)null;
                 var nativeIdentity = NativeClientCapabilities.Identify(_httpContextAccessor.HttpContext?.Request, authorization);
 
@@ -227,9 +229,15 @@ namespace Jellyfin.Plugin.Federation.Services
                     && NativeClientCapabilities.SupportsRawHttpDirectPlay(_httpContextAccessor.HttpContext?.Request, nativeIdentity.Client, nativeIdentity.Device);
                 var requestedId = RequestedMediaSourceId(item.Id);
                 var automatic = string.IsNullOrEmpty(requestedId) || (Guid.TryParse(requestedId, out var requestedItem) && requestedItem == item.Id);
-                // A verified catalogue selector identifies a single encoding. Its
-                // new play and later seeks must not wait on the host it left.
-                var named = automatic ? null : entrySources.FirstOrDefault(s => s.RecoveryIdentity != null
+                // A manual server choice identifies the owner even on older
+                // catalogs without recovery metadata. Authorize and resolve
+                // just that source. Recovery evidence is still required to
+                // switch between owners on Auto.
+                // On a legacy server that cannot convert, leave the existing
+                // device-compatible default available alongside the selection.
+                var canConvert = TranscodePolicy.MayConvertForOwnViewers(selectionConfig);
+                var named = automatic ? null : entrySources.FirstOrDefault(s =>
+                    (s.RecoveryIdentity != null || canConvert)
                     && string.Equals(BuildSourceId(s), requestedId, StringComparison.OrdinalIgnoreCase));
                 var anchor = entry.ItemType is "Movie" or "Episode" ? entry.GetPrimarySource() : null;
                 var pin = automatic ? ViewerCopyBinding.Guard(context, item.Id) : null;
@@ -290,7 +298,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     var needsProxySource = server.Kind == ServerKind.Jellyfin && !server.IsThroughLink
                         && ((webOriginalWanted && IsMp4(src.Container ?? entry.Metadata.Container))
                             || (proxyVariant && FederationCueExtractor.Available && FederatedKeyframes.IsMatroska(src.Container ?? entry.Metadata.Container)));
-                    if (pin == null && !refreshBinding && named == null && staticSourceCoversPrimary && i == primaryIndex && !adaptive && !deviceAwareWanted
+                    if (pin == null && !refreshBinding && automatic && staticSourceCoversPrimary && i == primaryIndex && !adaptive && !deviceAwareWanted
                         && !nativeOriginalWanted && !needsProxySource && !IsPeerDirect(server))
                     {
                         // The item's own Path already IS this source (stamped once
@@ -361,11 +369,13 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 var fetchTasks = new Task<IReadOnlyList<MediaSourceInfo>>[candidates.Count];
                 var pathTasks = new Task<string?>[candidates.Count];
+                bool waitedForPeer = false;
                 void Start(int c)
                 {
                     var (_, src, server, _) = candidates[c];
                     fetchTasks[c] = FetchRemoteSourceAsync(server, src, localUserId, playPathCts.Token, cues);
                     pathTasks[c] = BuildPlaybackPathAsync(server, src, entry.ItemType, localUserId, playPathCts.Token, snapshots[c].Issuer);
+                    waitedForPeer |= !fetchTasks[c].IsCompleted || !pathTasks[c].IsCompleted;
                 }
 
                 // An exact lookup by Jellyfin's source manager only consumes one id.
@@ -488,7 +498,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 // snapshot. A late sibling may never re-enter this negotiation.
                 if (skipped == null) await batch.ConfigureAwait(false);
                 else _ = ObserveCanceledAlternatesAsync(batch);
-                if (cancellationToken.IsCancellationRequested) return [];
+                if (cancellationToken.IsCancellationRequested || !playbackViewer.Allowed(waitedForPeer ? context : null)) return [];
                 var remoteResults = skipped == null ? fetchWhenAll.Result
                     : fetchTasks.Select((fetch, i) => skipped[i] ? Array.Empty<MediaSourceInfo>() : fetch.Result).ToArray();
                 var paths = skipped == null ? pathWhenAll.Result
@@ -899,7 +909,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         // expects a plain 32-char hex string; the old
                         // "{serverId}:{remoteItemId}" composite did not survive that.
                         Id = sourceId,
-                        Name = position == 0 && candidate.Automatic ? $"{sourceName} (Auto)" : sourceName,
+                        Name = automatic && position == 0 && candidate.Automatic ? $"{sourceName} (Auto)" : sourceName,
                         Path = candidate.Path,
                         Protocol = MediaProtocol.Http,
 
@@ -1095,6 +1105,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     return Enumerable.Empty<MediaSourceInfo>();
                 }
 
+                var playbackViewer = new LocalPlaybackViewer(authorization);
+                if (!playbackViewer.Allowed()) return [];
                 var userId = authorization.UserId;
                 var deviceId = authorization.DeviceId;
                 var language = authorization.User?.AudioLanguagePreference;
@@ -1199,7 +1211,10 @@ namespace Jellyfin.Plugin.Federation.Services
                 var identities = candidates.Select(c => VersionIdentity(c.Server, c.Src)).ToArray();
                 var fetches = candidates.Select(c => FetchRemoteSourceAsync(c.Server, c.Src, userId, timeout.Token)).ToArray();
                 var paths = candidates.Select(c => BuildPlaybackPathAsync(c.Server, c.Src, entry.ItemType, userId, timeout.Token)).ToArray();
-                await Task.WhenAll(Task.WhenAll(fetches), Task.WhenAll(paths)).ConfigureAwait(false);
+                var pending = Task.WhenAll(Task.WhenAll(fetches), Task.WhenAll(paths));
+                var waitedForPeer = !pending.IsCompleted;
+                await pending.ConfigureAwait(false);
+                if (!playbackViewer.Allowed(waitedForPeer ? context : null)) return [];
 
                 var currentConfig = Plugin.Instance?.Configuration;
                 var current = OwnedTitleFriendCopies.Listed(currentConfig)

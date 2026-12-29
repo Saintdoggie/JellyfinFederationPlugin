@@ -66,6 +66,11 @@ async function fixture(t, opts = {}) {
     };
     manager.play = async options => {
       const chosen = options.items[0].PresetMediaSource;
+      if (opts.copyQueue) {
+        const copy = { ...options.items[0] };
+        if (opts.switched) copy.PresetMediaSource = { ...chosen, Id: item };
+        manager.currentItem = () => copy;
+      }
       starts.push({ id: chosen.Id, ticks: options.startPositionTicks });
     };
   }
@@ -351,4 +356,42 @@ test('slow seeks show only the latest target and disappear on resume or abandonm
   await h.advance(1000);
   assert.equal(label(), null);
   assert.equal(h.plans.length, 0);
+});
+
+test('manual Web picker uses the exact selector once and preserves audio, subtitles and resume', async t => {
+  const h = await fixture(t, { sdk: true });
+  const manager = h.w.__federationRecoveryManager;
+  const row = { Id: item, ServerId: 'home', MediaSources: [{ Id: alternate, Type: 'Grouping' }] };
+  const options = { items: [row], mediaSourceId: alternate, audioStreamIndex: 7, subtitleStreamIndex: 8, startPositionTicks: 234000000 };
+  await manager.play(options);
+  assert.deepEqual(h.starts, [{ id: alternate, ticks: 234000000 }]);
+  assert.equal(h.infos.length, 1);
+  assert.equal(h.infos[0].audioStreamIndex, 7);
+  assert.equal(h.infos[0].subtitleStreamIndex, 8);
+  assert.equal(row.PresetMediaSource, undefined);
+  assert.equal(options.mediaSourceId, alternate);
+  assert.equal(h.plans.length, 0);
+});
+
+test('manual Web picker refuses a different source or a user change while opening', async t => {
+  const choice = { items: [{ Id: item, ServerId: 'home', MediaSources: [{ Id: alternate, Type: 'Grouping' }] }], mediaSourceId: alternate };
+  for (const wrongSource of [true, false]) {
+    const h = await fixture(t, { sdk: true, wrongSource });
+    const opening = h.w.__federationRecoveryManager.play(choice);
+    if (!wrongSource) h.switchUser();
+    await assert.rejects(opening, /no longer available/);
+    assert.equal(h.starts.length, 0);
+  }
+});
+
+
+test('a copied queue row releases its one-play preset without changing a later selection', async t => {
+  for (const switched of [false, true]) {
+    const h = await fixture(t, { sdk: true, copyQueue: true, switched });
+    const manager = h.w.__federationRecoveryManager;
+    const row = { Id: item, ServerId: 'home', MediaSources: [{ Id: alternate, Type: 'Grouping' }] };
+    await manager.play({ items: [row], mediaSourceId: alternate });
+    const active = manager.currentItem(manager.getCurrentPlayer());
+    assert.equal(active.PresetMediaSource?.Id, switched ? item : undefined);
+  }
 });

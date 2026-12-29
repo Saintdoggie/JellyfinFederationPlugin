@@ -7,6 +7,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Data;
 using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Database.Implementations.Enums;
+using Microsoft.Extensions.DependencyInjection;
 using Jellyfin.Plugin.Federation.Configuration;
 using Jellyfin.Plugin.Federation.Services;
 using MediaBrowser.Controller.Entities;
@@ -73,6 +75,68 @@ public sealed class PeerPlaybackGrantsTests : IDisposable
             _requests.Add(request.RequestUri!);
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("#EXTM3U\n") });
         };
+    }
+
+    [Theory]
+    [InlineData("conversion", false)]
+    [InlineData("copy", true)]
+    [InlineData("subtitle", false)]
+    public async Task LocalDenialStopsCachedHandoffAndNewSourceGrants(string route, bool disabled)
+    {
+        _peer.Converts = route == "conversion";
+        var offered = Assert.Single(await _provider.GetMediaSources(_movie, default));
+        if (disabled) _user.SetPermission(PermissionKind.IsDisabled, true);
+        else _user.SetPermission(PermissionKind.EnableMediaPlayback, false);
+        Assert.Empty(await _provider.GetMediaSources(_movie, default));
+        var action = await Play(route, offered.Id);
+        Assert.Empty(_requests);
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>(action.Result).StatusCode);
+        Assert.Equal("private, no-store", _http.Response.Headers.CacheControl.ToString());
+    }
+
+    [Theory]
+    [InlineData("conversion")]
+    [InlineData("copy")]
+    [InlineData("subtitle")]
+    public async Task PendingHandoffStopsIfLocalPermissionIsWithdrawn(string route)
+    {
+        _peer.Converts = route == "conversion";
+        var offered = Assert.Single(await _provider.GetMediaSources(_movie, default));
+        var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _filter.Send = (_, _) => pending.Task;
+        var action = Play(route, offered.Id);
+        Assert.False(action.IsCompleted);
+        _user.SetPermission(PermissionKind.EnableMediaPlayback, false);
+        pending.SetResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("#EXTM3U\n") });
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>((await action).Result).StatusCode);
+    }
+
+    [Theory]
+    [InlineData("removed")]
+    [InlineData("disabled")]
+    [InlineData("allowed")]
+    public async Task LateProviderChecksTheCurrentLocalAccountBeforePublishing(string scenario)
+    {
+        var users = new Mock<IUserManager>();
+        using var services = new ServiceCollection().AddSingleton(users.Object).BuildServiceProvider();
+        _http.RequestServices = services;
+        _peer.Pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var negotiation = _provider.GetMediaSources(_movie, default);
+        await _peer.Requested.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var fresh = new User("viewer", "auth", "reset") { Id = _user.Id };
+        fresh.AddDefaultPermissions();
+        fresh.SetPermission(PermissionKind.IsDisabled, scenario == "disabled");
+        users.Setup(m => m.GetUserById(_user.Id)).Returns(scenario == "removed" ? null : fresh);
+        _peer.Pending.SetResult();
+        var sources = await negotiation;
+        users.Verify(m => m.GetUserById(_user.Id), Times.Once);
+        if (scenario == "allowed") Assert.Single(sources);
+        else
+        {
+            Assert.Empty(sources);
+            Assert.Null(PeerPlaybackGrants.Find(_user.Id, _movie.Id, null));
+            Assert.Null(PeerPlaybackGrants.FindDirect(_user.Id, _movie.Id, null));
+        }
     }
 
     [Theory]

@@ -180,6 +180,32 @@ test('federated copies use one Video dropdown and keep native audio, subtitles a
   dom.window.close();
 });
 
+test('Auto is selectable but does not inflate the file count or shift manual version numbers', async () => {
+  const { dom } = makeWindow(false);
+  const doc = dom.window.document;
+  const form = doc.createElement('form');
+  form.className = 'trackSelections';
+  form.innerHTML = '<div class="selectSourceContainer"><select class="selectSource">'
+    + '<option value="automatic">Auto</option>'
+    + '<option value="one">720p · H264 · A</option><option value="two">480p · H264 · B</option>'
+    + '</select></div><div class="selectVideoContainer"><select class="selectVideo" disabled></select></div>';
+  doc.body.appendChild(form);
+  await settle();
+  await settle();
+  const video = form.querySelector('.selectVideo');
+  const text = () => form.querySelector('.federation-copy-summary small').textContent;
+  assert.equal(form.querySelector('.federation-version-count').textContent, '2 versions');
+  assert.equal(video.value, 'automatic');
+  assert.equal(text(), '2 versions available');
+  for (const [id, n] of [['one', 1], ['two', 2]]) {
+    video.value = id;
+    video.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    assert.equal(form.querySelector('.selectSource').value, id);
+    assert.equal(text(), 'Selected version · ' + n + ' of 2');
+  }
+  dom.window.close();
+});
+
 test('ordinary local native version pickers stay unchanged', async () => {
   const { dom } = makeWindow(false);
   await settle();

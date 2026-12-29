@@ -11,12 +11,13 @@ public partial class FederationItemCache
     // One atomic replacement, always relative to the plain JSON snapshot.
     // No chain of patches, separate index transaction or unbounded history.
     private static ReadOnlySpan<byte> DeltaMagic => "JFCD1"u8;
+    private const int MinimumDeltaBase = 8 * 1024 * 1024;
     private const int DeltaLimit = 4 * 1024 * 1024;
     private bool _hasDelta;
     private bool _closing;
     private bool _invalidDelta;
 
-    private byte[]? TrySaveDelta(CachePayload payload)
+    private byte[]? TrySaveDelta(CachePayload payload, EntrySpan[]? spans = null, string[]? edits = null)
     {
         if (_closing || _recoveryPending || _hasProgress || _baseFingerprint == null
             || !File.Exists(_cacheFilePath)) return null;
@@ -24,10 +25,10 @@ public partial class FederationItemCache
         try
         {
             using var original = File.OpenRead(_cacheFilePath);
-            if (original.Length < 8 * 1024 * 1024) return null;
+            if (original.Length < MinimumDeltaBase) return null;
             using var patch = new MemoryStream();
             using var writer = new DeltaWriter(original, patch, (int)Math.Min(DeltaLimit, original.Length / 8));
-            var digest = SerializeSnapshot(payload, writer);
+            var digest = spans == null ? SerializeSnapshot(payload, writer) : WriteEntries(payload, writer, spans, edits);
             writer.Complete(_baseFingerprint);
             string? temp = null;
             try
@@ -158,6 +159,53 @@ public partial class FederationItemCache
             }
         }
 
+        // Advance through the same window Complete hashes. Flush literals
+        // without searching ahead: a coincidental match could otherwise
+        // consume the first bytes of the next indexed record.
+        internal void CopyOriginal(Stream destination, long start, long length)
+        {
+            if (start < _offset || length <= 0 || start > original.Length - length)
+                throw new InvalidDataException("Invalid catalog span");
+            if (_used != 0)
+            {
+                FlushRun();
+                Literal(_block.AsSpan(0, _used));
+                _used = 0;
+            }
+            if (_offset != start) FlushRun();
+            while (_offset < start || length > 0)
+            {
+                if (_start == _end) Fill();
+                if (_start == _end) throw new EndOfStreamException();
+                if (_offset < start)
+                {
+                    int skip = (int)Math.Min(start - _offset, _end - _start);
+                    _start += skip;
+                    _offset += skip;
+                    continue;
+                }
+
+                // The digest stream writes straight back to this writer.
+                // Each block is already in the comparison window, so Emit
+                // folds it into the current copy command with no search.
+                int n = (int)Math.Min(length, _end - _start);
+                var before = _offset;
+                destination.Write(_window.AsSpan(_start, n));
+                if (_used != 0) Emit();
+                if (_offset - before != n) throw new InvalidDataException("Catalog span did not match");
+                length -= n;
+            }
+        }
+
+        private void Literal(ReadOnlySpan<byte> bytes)
+        {
+            if (patch.Length + 4 + bytes.Length > limit) throw new DeltaTooLargeException();
+            Span<byte> size = stackalloc byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(size, bytes.Length);
+            patch.Write(size);
+            patch.Write(bytes);
+        }
+
         private void Emit()
         {
             var bytes = _block.AsSpan(0, _used);
@@ -171,10 +219,7 @@ public partial class FederationItemCache
             if (skip != 0 || _run > int.MaxValue - _used) FlushRun();
             if (skip < 0)
             {
-                Span<byte> size = stackalloc byte[4];
-                BinaryPrimitives.WriteInt32LittleEndian(size, _used);
-                patch.Write(size);
-                patch.Write(bytes);
+                Literal(bytes);
             }
             else
             {

@@ -5,9 +5,9 @@
   "overview": "The Jellyfin Federation Plugin allows you to create a unified media library by aggregating content from multiple remote Jellyfin servers. Stream content from any server without file synchronization.",
   "owner": "Angablade",
   "category": "General",
-  "version": "2.1.2.0",
-  "changelog": "Fix backward skips on eligible shared MKV movies in Proxy mode. Keep app seeks on the selected owner during metadata refresh, retry a silent original range sooner and avoid waiting on slow extra copies for single-track Web starts. Keep existing settings and access checks.",
+  "version": "2.2.0.0",
+  "changelog": "Choose Auto or a specific friend’s copy in Jellyfin’s version list. Faster large catalog saves and app library browsing, reliable invitation cancellation and friend removal, and playback permission checks before and after waiting on an owner. Existing settings and library choices stay in place.",
   "targetAbi": "12.0.0.0",
-  "timestamp": "2026-12-29T21:28:51Z",
+  "timestamp": "2026-12-29T22:08:07Z",
   "imageUrl": "https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/logo.png"
 }

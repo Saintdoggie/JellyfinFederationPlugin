@@ -1217,14 +1217,14 @@ public class FederationPoolTests : IDisposable
             new PoolNoticePayload { FromFederationId = "bob-fed-id", PoolId = "pool-1", Roster = roster },
             CancellationToken.None);
 
-        // Returns while the first introduction is still stuck in flight.
+        // A roster of strangers must not trigger an outbound request. The
+        // empty background pass can complete before this thread resumes.
         Assert.True(notice.IsCompleted || await Task.WhenAny(notice, Task.Delay(2000)) == notice);
-        Assert.False(_service.PendingFanOut.IsCompleted);
         Assert.True(_plugin.Configuration.Pools[0].Members.Count <= FederationFriendService.MaxPoolRosterEntries + 3);
 
         gate.Set();
         await _service.PendingFanOut;
-        Assert.True(posts <= FederationFriendService.MaxPoolRosterEntries);
+        Assert.Equal(0, posts);
     }
 
     [Fact]

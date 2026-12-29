@@ -14,7 +14,11 @@ internal sealed class DashboardResponsePolicy : IApplicationModelConvention, IAl
     {
         foreach (var controller in application.Controllers)
         {
-            if (controller.ControllerType.Assembly != typeof(DashboardResponsePolicy).Assembly) continue;
+            // The optional Plex endpoints live in their own assembly even
+            // when the add-in is installed via the standalone plugin.
+            var assembly = controller.ControllerType.Assembly;
+            if (assembly != typeof(DashboardResponsePolicy).Assembly
+                && assembly.GetName().Name != "Jellyfin.Plugin.Federation.Plex") continue;
             foreach (var action in controller.Actions)
             {
                 if (controller.Attributes.Concat(action.Attributes).OfType<IAuthorizeData>()

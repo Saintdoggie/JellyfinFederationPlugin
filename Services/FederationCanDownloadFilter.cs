@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Jellyfin.Data;
+using Jellyfin.Database.Implementations.Enums;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Net;
 using MediaBrowser.Model.Dto;
@@ -99,15 +101,15 @@ namespace Jellyfin.Plugin.Federation.Services
         private async Task ApplyAsync(ResultExecutingContext context, List<BaseItemDto> candidates)
         {
             var info = await _authorization.GetAuthorizationInfo(context.HttpContext).ConfigureAwait(false);
-            var user = info?.User ?? (info != null && info.UserId != Guid.Empty ? _users.GetUserById(info.UserId) : null);
-            if (user == null)
+            if (info is not { IsAuthenticated: true }) return;
+            var user = info.User ?? (info.UserId != Guid.Empty ? _users.GetUserById(info.UserId) : null);
+            if (user == null || !user.HasPermission(PermissionKind.EnableContentDownloading))
             {
                 return;
             }
 
-            foreach (var dto in candidates)
+            foreach (var (dto, item) in FederationBrowseItems.Resolve(context, _library, candidates))
             {
-                var item = _library.GetItemById(dto.Id);
                 if (item != null
                     && FederationLibraryManager.GetFederationKey(item) != null
                     && _downloads.CanOffer(user, item))

@@ -115,6 +115,13 @@ namespace Jellyfin.Plugin.Federation.Services
         // friend requests would otherwise grow IncomingFriendRequests without bound.
         internal const int MaxPendingIncomingFriendRequests = 25;
 
+        // Controllers resolve this service per request. The sender, the
+        // verification callback and a second click run in different scopes.
+        // Keep only in-flight keys, and retire them on every exit.
+        private static readonly ConcurrentDictionary<string, byte> Sending = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, byte> Verifying = new(StringComparer.Ordinal);
+        private static readonly ConcurrentDictionary<string, byte> Accepting = new(StringComparer.Ordinal);
+
         private static readonly TimeSpan IncomingFriendRequestMaxAge = TimeSpan.FromDays(1);
         private static readonly ConcurrentDictionary<string, Queue<DateTime>> FriendRequestAttempts = new(StringComparer.Ordinal);
 
@@ -316,16 +323,29 @@ namespace Jellyfin.Plugin.Federation.Services
                 return (false, "Enter a valid http(s) server address.");
             }
 
-            var config = Plugin.Instance!.Configuration;
-            if (AlreadyKnown(config, remoteUrl))
-            {
-                return (false, "Already friends (or a pending request already exists) with this server. If the connection broke, use Reconnect on that friend instead.");
-            }
-
             return await SendFriendRequestCoreAsync(remoteUrl, pool, null, cancellationToken, sharing).ConfigureAwait(false);
         }
 
         private async Task<(bool Success, string Message)> SendFriendRequestCoreAsync(string remoteUrl, FederationPool? pool, RemoteServer? replaces, CancellationToken cancellationToken, FriendSharing? sharing = null)
+        {
+            remoteUrl = remoteUrl.TrimEnd('/');
+            if (!Sending.TryAdd(remoteUrl, 0))
+                return (false, "This invitation is already being sent.");
+            try
+            {
+                var plugin = Plugin.Instance!;
+                lock (plugin.SharingLock)
+                {
+                    if (replaces == null && AlreadyKnown(plugin.Configuration, remoteUrl))
+                        return (false, "Already friends (or a pending request already exists) with this server. If the connection broke, use Reconnect on that friend instead.");
+                }
+                return await SendOnceAsync(remoteUrl, pool, replaces, cancellationToken, sharing).ConfigureAwait(false);
+            }
+            finally { Sending.TryRemove(remoteUrl, out _); }
+        }
+
+        private async Task<(bool Success, string Message)> SendOnceAsync(string remoteUrl, FederationPool? pool,
+            RemoteServer? replaces, CancellationToken cancellationToken, FriendSharing? sharing)
         {
             var plugin = Plugin.Instance!;
             var config = plugin.Configuration;
@@ -363,6 +383,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 payload.PoolRoster = pool.Members.ToList();
             }
 
+            // The other server verifies the nonce while its POST is still
+            // outstanding. Only expose existence here, never an active grant.
+            Verifying[requestId] = 0;
             try
             {
                 using var content = JsonContent(payload);
@@ -396,6 +419,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 {
                     config = plugin.Configuration;
                     if (replaces != null && ResolveReconnect(config, pending) == null) return (false, ReconnectChanged);
+                    if (config.OutgoingFriendRequests.Any(r => string.Equals(r.RemoteServerUrl.TrimEnd('/'), remoteUrl, StringComparison.OrdinalIgnoreCase)))
+                        return (false, "An invitation is already waiting for their approval.");
                     config.OutgoingFriendRequests.Add(pending);
                     plugin.SaveConfiguration();
                 }
@@ -407,6 +432,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 _logger.LogError(ex, "[Federation] Failed to send friend request to {Url}", remoteUrl);
                 return (false, $"Could not reach {remoteUrl}: {ex.Message}");
             }
+            finally { Verifying.TryRemove(requestId, out _); }
         }
 
         /// <summary>
@@ -674,8 +700,9 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public bool HasOutgoingRequest(string requestId)
         {
-            var config = Plugin.Instance!.Configuration;
-            return config.OutgoingFriendRequests.Any(r => r.Id == requestId);
+            var plugin = Plugin.Instance!;
+            lock (plugin.SharingLock)
+                return Verifying.ContainsKey(requestId) || plugin.Configuration.OutgoingFriendRequests.Any(r => r.Id == requestId);
         }
 
         private const string ReconnectChanged = "The friend or request changed. Refresh and start a new reconnect request.";
@@ -711,6 +738,14 @@ namespace Jellyfin.Plugin.Federation.Services
         /// a friend entry with a key that's already been revoked on their end.
         /// </summary>
         public async Task<(bool Success, string Message)> AcceptFriendRequestAsync(string requestId, CancellationToken cancellationToken, FriendSharing? sharing = null)
+        {
+            if (!Accepting.TryAdd(requestId, 0))
+                return (false, "This invitation is already being confirmed.");
+            try { return await AcceptOnceAsync(requestId, cancellationToken, sharing).ConfigureAwait(false); }
+            finally { Accepting.TryRemove(requestId, out _); }
+        }
+
+        private async Task<(bool Success, string Message)> AcceptOnceAsync(string requestId, CancellationToken cancellationToken, FriendSharing? sharing)
         {
             var plugin = Plugin.Instance!;
             FriendRequest? entry;
@@ -1736,21 +1771,55 @@ namespace Jellyfin.Plugin.Federation.Services
         /// other side responded. The token minted for it needs no separate
         /// revocation - see <see cref="Configuration.RemoteServer.IssuedApiKey"/>.
         /// </summary>
-        public Task<(bool Success, string Message)> CancelOutgoingFriendRequestAsync(string requestId, CancellationToken cancellationToken)
+        public async Task<(bool Success, string Message)> CancelOutgoingFriendRequestAsync(string requestId, CancellationToken cancellationToken)
         {
-            lock (Plugin.Instance!.SharingLock)
+            var plugin = Plugin.Instance!;
+            FriendRequest? entry;
+            lock (plugin.SharingLock)
             {
-                var config = Plugin.Instance!.Configuration;
-                var entry = config.OutgoingFriendRequests.FirstOrDefault(r => r.Id == requestId);
-                if (entry == null)
-                {
-                    return Task.FromResult((false, "Friend request not found."));
-                }
-
+                var config = plugin.Configuration;
+                entry = config.OutgoingFriendRequests.FirstOrDefault(r => r.Id == requestId);
+                if (entry == null) return (false, "Friend request not found.");
                 config.OutgoingFriendRequests.Remove(entry);
-                Plugin.Instance.SaveConfiguration();
+                plugin.SaveConfiguration();
+            }
 
-                return Task.FromResult((true, "Friend request cancelled."));
+            // A cancelled invitation used to keep blocking the address in
+            // the other inbox. Only the original pending credential can
+            // withdraw it. The local cancellation is final even if offline.
+            if (Guid.TryParse(requestId, out _) && !string.IsNullOrEmpty(entry.ApiKey)
+                && ConfigValidator.IsValidServerUrl(entry.RemoteServerUrl))
+            {
+                try
+                {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(3));
+                    using var reply = await PostAuthenticatedAsync(
+                        $"{entry.RemoteServerUrl.TrimEnd('/')}/Plugins/Federation/Friends/Withdraw",
+                        new FriendRejectPayload { RequestId = requestId }, entry.ApiKey, timeout.Token).ConfigureAwait(false);
+                    if (reply.IsSuccessStatusCode) return (true, "Invitation cancelled on both servers.");
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug("[Federation] Could not withdraw the remote invitation ({Reason})", ex.GetType().Name);
+                }
+            }
+            return (true, "Cancelled here. If your friend still sees the invitation, ask them to decline it before you send another.");
+        }
+
+        internal bool WithdrawIncoming(string? id, string? credential)
+        {
+            if (string.IsNullOrWhiteSpace(id) || string.IsNullOrEmpty(credential)) return false;
+            var plugin = Plugin.Instance!;
+            lock (plugin.SharingLock)
+            {
+                var config = plugin.Configuration;
+                var entry = config.IncomingFriendRequests.FirstOrDefault(r => r.Id == id);
+                if (entry == null || string.IsNullOrEmpty(entry.ApiKey)
+                    || !FederationTokenAuth.FixedTimeEquals(entry.ApiKey, credential)) return false;
+                config.IncomingFriendRequests.Remove(entry);
+                plugin.SaveConfiguration();
+                return true;
             }
         }
 

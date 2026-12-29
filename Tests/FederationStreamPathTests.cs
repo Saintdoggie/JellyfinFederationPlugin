@@ -1195,11 +1195,9 @@ public class FederationStreamPathTests : IDisposable
         var httpContextAccessor = new Mock<IHttpContextAccessor>();
         httpContextAccessor.SetupGet(a => a.HttpContext).Returns(new DefaultHttpContext());
         var authorization = new Mock<IAuthorizationContext>();
-        var authInfo = new AuthorizationInfo { Client = client, Device = "Test device" };
-        var userType = typeof(AuthorizationInfo).GetProperty("User")!.PropertyType;
-        var user = Activator.CreateInstance(userType, "alice", "auth", "reset")!;
-        userType.GetProperty("Id")!.SetValue(user, localUserId);
-        typeof(AuthorizationInfo).GetProperty("User")!.SetValue(authInfo, user);
+        var authInfo = new AuthorizationInfo { IsAuthenticated = true, Client = client, Device = "Test device" };
+        authInfo.User = new Jellyfin.Database.Implementations.Entities.User("alice", "auth", "reset") { Id = localUserId };
+        Jellyfin.Data.UserEntityExtensions.AddDefaultPermissions(authInfo.User);
         authorization.Setup(a => a.GetAuthorizationInfo(It.IsAny<HttpContext>())).ReturnsAsync(authInfo);
 
         var provider = new FederationMediaSourceProvider(
@@ -1863,11 +1861,9 @@ public class FederationStreamPathTests : IDisposable
         var authorization = new Mock<IAuthorizationContext>();
         authorization.Setup(a => a.GetAuthorizationInfo(It.IsAny<HttpContext>())).ReturnsAsync(() =>
         {
-            var info = new AuthorizationInfo { Client = "Jellyfin Web", Device = "Firefox", DeviceId = deviceId };
-            var userType = typeof(AuthorizationInfo).GetProperty("User")!.PropertyType;
-            var user = Activator.CreateInstance(userType, "alice", "auth", "reset")!;
-            userType.GetProperty("Id")!.SetValue(user, userId);
-            typeof(AuthorizationInfo).GetProperty("User")!.SetValue(info, user);
+            var info = new AuthorizationInfo { IsAuthenticated = true, Client = "Jellyfin Web", Device = "Firefox", DeviceId = deviceId };
+            info.User = new Jellyfin.Database.Implementations.Entities.User("alice", "auth", "reset") { Id = userId };
+            Jellyfin.Data.UserEntityExtensions.AddDefaultPermissions(info.User);
             return info;
         });
         var provider = new FederationMediaSourceProvider(NullLogger<FederationMediaSourceProvider>.Instance, manager, accessor.Object, authorization.Object, new RemoteAccessControlService(NullLogger<RemoteAccessControlService>.Instance));
@@ -1957,11 +1953,9 @@ public class FederationStreamPathTests : IDisposable
         var authorization = new Mock<IAuthorizationContext>();
         authorization.Setup(a => a.GetAuthorizationInfo(It.IsAny<HttpContext>())).ReturnsAsync(() =>
         {
-            var info = new AuthorizationInfo { Client = "Jellyfin Web", Device = "Firefox", DeviceId = deviceId };
-            var userType = typeof(AuthorizationInfo).GetProperty("User")!.PropertyType;
-            var user = Activator.CreateInstance(userType, "alice", "auth", "reset")!;
-            userType.GetProperty("Id")!.SetValue(user, userId);
-            typeof(AuthorizationInfo).GetProperty("User")!.SetValue(info, user);
+            var info = new AuthorizationInfo { IsAuthenticated = true, Client = "Jellyfin Web", Device = "Firefox", DeviceId = deviceId };
+            info.User = new Jellyfin.Database.Implementations.Entities.User("alice", "auth", "reset") { Id = userId };
+            Jellyfin.Data.UserEntityExtensions.AddDefaultPermissions(info.User);
             return info;
         });
         var ownStreams = new List<MediaStream>

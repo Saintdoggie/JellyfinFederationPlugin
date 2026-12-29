@@ -287,6 +287,27 @@ public sealed class PlaybackRecoveryControllerTests : IDisposable
         else Assert.Contains(named ? "serverId=alternate" : "serverId=origin", Assert.Single(sources).Path);
     }
 
+    [Theory]
+    [InlineData(0, StreamingMode.Direct)]
+    [InlineData(1, StreamingMode.Direct)]
+    [InlineData(0, StreamingMode.Proxy)]
+    [InlineData(1, StreamingMode.Proxy)]
+    public async Task ManualPickerOnLegacyCardsContactsOnlyTheChosenOwner(int index, StreamingMode mode)
+    {
+        NativePlayback("play");
+        foreach (var server in _plugin.Configuration.RemoteServers) server.StreamingMode = mode;
+        var copy = _entry.GetSourcesSnapshot()[index];
+        copy.RecoveryIdentity = null;
+        var selector = FederationMediaSourceProvider.BuildSourceId(copy);
+        _controller.Request.QueryString = new QueryString("?MediaSourceId=" + selector);
+        var result = Assert.Single(await _provider.GetMediaSources(_movie, default));
+        Assert.Equal(selector, result.Id);
+        Assert.DoesNotContain("(Auto)", result.Name);
+        var other = _peers[index == 0 ? "alternate" : "origin"];
+        Assert.Equal(0, other.Calls);
+        Assert.False(other.GrantViewer.Task.IsCompleted);
+    }
+
     [Fact]
     public async Task DevicePlayBindsOnlySurvivingCopyInsteadOfTrustingAPreviousPlay()
     {

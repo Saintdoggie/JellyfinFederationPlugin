@@ -10,7 +10,7 @@ their titles in your own libraries without copying the files. A reachable Direct
 This is NOT true federation: it does not connect you to unknown public Jellyfin servers. You only
 connect with servers whose admins you send a friend request to (or accept one from).
 
-Current release: **2.1.2** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
+Current release: **2.2.0** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
 
 ## Get started
 
@@ -33,6 +33,16 @@ Both peers on 1.3.0 or newer can confirm unchanged pages after sharing checks. O
 Starting with 1.4.0, the daily check compares the local import timestamp with the stored index for each unchanged title. It re-fetches entries that are uncertain, merged, skipped or missing. Linked sources, libraries with incoming content filters and recovery runs keep daily full checks. Eligible libraries still fetch every detail at the first scheduled sync after seven days. A change invisible to the remote hash and local timestamp can therefore take up to a week to correct. Flex uses its own schedule.
 
 Upgrading from 1.3.0 can reuse compatible index entries. The first daily review of an older cache will fetch details once to establish local timestamps. No action is required.
+
+### Picking the server that plays a movie
+
+On a shared movie or episode with more than one available copy, open **Video** in Jellyfin Web or the version list in an app that shows Jellyfin media sources. Choose **Auto** for the usual selection or choose a specific entry by server, resolution and bitrate. A manual choice stays on that copy when you seek. Switch back to Auto to let Jellyfin select again. A title with just one available copy stays simple. Some clients hide the version list.
+
+### Adding or removing friends
+
+Send the invitation once and choose what to share. Keep **Friends** open to see pending invitations update. An invitation alone never grants access. With both servers on 2.2.0 or newer, **Cancel** asks the other inbox to clear the pending invitation too. If the other server was offline or too old, its admin may need to decline the old request before you resend.
+
+Removing a friend disconnects the local relationship and tells the other server when reachable. A running sync can finish before library cleanup, so posters may remain briefly. Other friends and their copies stay in place. Re-adding the same address requires a new invitation and approval.
 
 ### Skipping forward and back
 
@@ -88,6 +98,8 @@ Jellyfin stream records are read in batches of up to 256 items. If a batch read 
 
 ### Saving changes and backups
 
+On large catalogs, the first coordinated save or validation can build an in-memory index of where each title lives in the JSON. Subsequent small syncs reuse unchanged records. The plugin still reads and verifies the base file and writes the same atomic progress format. Explicit saves, daily checks, wide changes and repairs can still inspect every title. No migration or new database is needed.
+
 For catalogs of at least 8 MiB, small changes can be stored in a single matching `.progress` file beside the JSON. This file can contain committed changes. Keep it with the JSON, including when using a custom cache location. Before a backup or downgrade, stop Jellyfin cleanly so the plugin can consolidate the latest changes into the JSON. If a stop was interrupted or consolidation failed, start and stop the current plugin normally before installing an older build. For a live backup, use a consistent filesystem snapshot of both files. Copying only the JSON can lose recent catalog changes.
 
 The plugin compares the serialized catalog with its base in bounded windows. It still reads the full base on an incremental save. Larger changes, failed comparisons and broad rebuilds use a full JSON replacement. A damaged change file is ignored and the previous JSON is retained for recovery.
@@ -96,9 +108,9 @@ With both peers on 1.5.0 or newer, a warmed index page can send only the changed
 
 The built-in compressor works automatically. [Optional Rust and Blood compression and build instructions](native/blood/README.md) are available for Linux x64.
 
-### Upgrading to 2.1
+### Upgrading to 2.2
 
-Federation 2.1 keeps the existing Jellyfin 12 catalog and plugin ID. Keep your existing friends and library mappings. You do not need to pair again. You can upgrade one server at a time. Upgrade both ends to get the new reconnect behavior and file checks. If you use Plex, update your existing Plex integration to the matching 2.1.2 package.
+Federation 2.2 keeps the existing Jellyfin 12 catalog and plugin ID. Keep your existing friends and library mappings. You do not need to pair again. You can upgrade one server at a time. Upgrade both ends to get the new reconnect behavior and file checks. If you use Plex, update your existing Plex integration to the matching 2.2.0 package.
 
 Back up the Jellyfin configuration, database and Federation plugin data before upgrading. Install the new version, restart Jellyfin and check the last successful sync for each library. For rollback, stop Jellyfin and restore the previous plugin and matching backup together.
 
@@ -157,7 +169,7 @@ Open **Settings → Advanced** to search all settings.
 
 ## Requirements
 
-- Jellyfin 12.x for the current release (2.1.2, built for .NET 10).
+- Jellyfin 12.x for the current release (2.2.0, built for .NET 10).
 - Jellyfin 10.11.x: use 0.0.135 (the last 10.11 build). The 12.x plugin cannot load on 10.11.
 - Use a server address your friends can reach, or [pair by code](docs/PAIRING.md) on supported Linux servers. Pairing requires outbound UDP, QUIC and ML-KEM support on both sides. Some routers prevent a direct server link.
 
@@ -167,7 +179,7 @@ Open **Settings → Advanced** to search all settings.
    `https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/manifest.json`
 2. Install the **Jellyfin Federation** plugin from the catalog.
 3. Restart Jellyfin, then open Dashboard → Plugins → Federation.
-4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-2.1.2.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
+4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-2.2.0.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
 
 Existing friend connections and settings are kept when you update. Plex settings and cached titles
 are also retained while the add-in is absent, but those sources cannot refresh or play until it is installed.

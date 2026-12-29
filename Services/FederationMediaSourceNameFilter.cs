@@ -5,10 +5,12 @@ using System.Linq;
 using System.Threading.Tasks;
 using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.Federation.Configuration;
+using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Net;
 using MediaBrowser.Model.Dto;
-using MediaBrowser.Model.MediaInfo;
+using JellyfinPlaybackInfo = MediaBrowser.Model.MediaInfo.PlaybackInfoResponse;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
 
@@ -21,7 +23,7 @@ namespace Jellyfin.Plugin.Federation.Services
     /// which. This renames the item's own source after the server it plays from, in every item and
     /// playback-info response, so every client (web, Android, TV) shows one label per server.
     /// </summary>
-    public class FederationMediaSourceNameFilter : IAsyncResultFilter
+    public class FederationMediaSourceNameFilter : IAsyncResultFilter, IAsyncActionFilter
     {
         private readonly ILibraryManager _libraryManager;
         private readonly FederationLibraryManager _federation;
@@ -38,6 +40,58 @@ namespace Jellyfin.Plugin.Federation.Services
             _accessControl = accessControl;
         }
 
+        // Web 12 refreshes track details by asking for the version as a
+        // library item. Only an issued selector can refer back to its visible
+        // parent. Jellyfin still runs its normal item action and user checks.
+        public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
+        {
+            var route = context.ActionDescriptor.RouteValues;
+            if (!HttpMethods.IsGet(context.HttpContext.Request.Method)
+                || !route.TryGetValue("controller", out var controller) || controller != "UserLibrary"
+                || !route.TryGetValue("action", out var action) || action is not ("GetItem" or "GetItemLegacy")
+                || !context.ActionArguments.TryGetValue("itemId", out var raw) || raw is not Guid selector
+                || ParentOf(selector) is not { } parent || _libraryManager.GetItemById(selector) != null)
+            {
+                await next().ConfigureAwait(false);
+                return;
+            }
+
+            context.HttpContext.Response.Headers.CacheControl = "private, no-store";
+            var info = await _authorization.GetAuthorizationInfo(context.HttpContext).ConfigureAwait(false);
+            if (info is not { IsAuthenticated: true, User: { } user } || user.Id == Guid.Empty
+                || (context.ActionArguments.TryGetValue("userId", out var target) && target != null && !user.Id.Equals(target))
+                || _libraryManager.GetItemById<BaseItem>(parent, user) is not { } item
+                || FederationLibraryManager.GetFederationKey(item) is not { } key
+                || !_libraryManager.GetItemList(new InternalItemsQuery(user)
+                    { ItemIds = [parent], Recursive = true, Limit = 1 }).Any(i => i.Id == parent)
+                || !VisibleSelector(key, selector, user.Id))
+            {
+                context.Result = new NotFoundResult();
+                return;
+            }
+
+            context.ActionArguments["itemId"] = parent;
+            var executed = await next().ConfigureAwait(false);
+            if (executed.Result is ObjectResult { Value: BaseItemDto dto })
+            {
+                if (dto.Id != parent || !VisibleSelector(key, selector, user.Id))
+                {
+                    executed.Result = new NotFoundResult();
+                    return;
+                }
+
+                // The selector is for display only. No playable paths, stream
+                // grants or headers are needed to refresh the track controls.
+                dto.Path = null;
+                dto.MediaStreams = [];
+                dto.MediaSources = [new MediaSourceInfo { Id = parent.ToString("N"), Name = "Auto" }];
+            }
+        }
+
+        private bool VisibleSelector(string key, Guid selector, Guid viewer)
+            => _federation.Cache.GetEntryByKey(key) is { } entry
+                && AvailableCopies(entry, viewer).Any(c => FederationMediaSourceProvider.BuildSourceId(c.Source) == selector.ToString("N"));
+
         /// <inheritdoc />
         public async Task OnResultExecutionAsync(ResultExecutingContext context, ResultExecutionDelegate next)
         {
@@ -45,15 +99,22 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 if (context.Result is ObjectResult { Value: { } value }
                     && value is not string
-                    && (value is BaseItemDto or PlaybackInfoResponse or IEnumerable || value.GetType().GetProperty("Items") != null))
+                    && (value is BaseItemDto or JellyfinPlaybackInfo or IEnumerable || value.GetType().GetProperty("Items") != null))
                 {
                     var info = await _authorization.GetAuthorizationInfo(context.HttpContext).ConfigureAwait(false);
-                    var viewer = info?.UserId ?? Guid.Empty;
-                    Visit(value, viewer);
-                    if (viewer != Guid.Empty && value is MediaBrowser.Model.Querying.QueryResult<BaseItemDto> page)
-                        CountVideoVersions(page.Items, viewer);
-                    else if (viewer != Guid.Empty && value is IEnumerable<BaseItemDto> row)
-                        CountVideoVersions(row, viewer);
+                    var viewer = info is { IsAuthenticated: true } ? info.UserId : Guid.Empty;
+                    if (value is JellyfinPlaybackInfo playback)
+                    {
+                        LabelPlayback(context, playback, viewer, info?.DeviceId);
+                    }
+                    else if (value is BaseItemDto dto)
+                    {
+                        if (HasOwnSource(dto)) Visit(dto, _libraryManager.GetItemById(dto.Id), viewer);
+                    }
+                    else if (Page(value) is { } items)
+                    {
+                        VisitPage(context, items, viewer);
+                    }
                 }
             }
             catch (Exception)
@@ -64,24 +125,35 @@ namespace Jellyfin.Plugin.Federation.Services
             await next().ConfigureAwait(false);
         }
 
-        // Only count copies for the videos on this authorized page. One bounded
-        // local lookup for lightweight grid DTOs. Never ask peers or expose URLs.
-        private void CountVideoVersions(IEnumerable<BaseItemDto> items, Guid viewer)
+        private static IEnumerable<BaseItemDto>? Page(object value)
+        {
+            if (value is IEnumerable<BaseItemDto> row) return row;
+            if (value is MediaBrowser.Model.Querying.QueryResult<BaseItemDto> page) return page.Items;
+            var collection = value as IEnumerable ?? value.GetType().GetProperty("Items")?.GetValue(value) as IEnumerable;
+            return collection?.OfType<BaseItemDto>();
+        }
+
+        private static bool HasOwnSource(BaseItemDto dto)
+            => dto.Id != Guid.Empty && dto.MediaSources?.Any(s => Guid.TryParse(s.Id, out var id) && id == dto.Id) == true;
+
+        private void VisitPage(ResultExecutingContext context, IEnumerable<BaseItemDto> items, Guid viewer)
         {
             var config = Plugin.Instance?.Configuration;
-            if (!OwnedTitleFriendCopies.Listed(config) || _federation.Cache.Count == 0) return;
-            var cards = items.Where(i => i.Type is (BaseItemKind.Movie or BaseItemKind.Episode)
-                && i.MediaSources is not { Length: > 0 } && i.Id != Guid.Empty).Take(501).ToArray();
-            if (cards.Length == 0 || cards.Length > 500) return;
-            var videos = _libraryManager.GetItemList(new MediaBrowser.Controller.Entities.InternalItemsQuery
+            // Do not add a full-library query when a client requests a lightweight
+            // export. Source-bearing rows can still be labelled in bounded batches.
+            var countVersions = viewer != Guid.Empty && OwnedTitleFriendCopies.Listed(config) && _federation.Cache.Count != 0
+                && items.TryGetNonEnumeratedCount(out var size) && size <= FederationBrowseItems.BatchSize;
+            var cards = items.Where(dto => dto != null && dto.Id != Guid.Empty && (HasOwnSource(dto)
+                || (countVersions && dto.Type is BaseItemKind.Movie or BaseItemKind.Episode && dto.MediaSources is not { Length: > 0 })));
+            foreach (var (dto, item) in FederationBrowseItems.Resolve(context, _libraryManager, cards))
             {
-                ItemIds = cards.Select(i => i.Id).Distinct().ToArray(),
-                IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode],
-                Recursive = true
-            }).ToLookup(movie => movie.Id);
-            foreach (var dto in cards)
-            {
-                if (videos[dto.Id].FirstOrDefault() is not { } item) continue;
+                if (dto.MediaSources is { Length: > 0 })
+                {
+                    Visit(dto, item, viewer);
+                    continue;
+                }
+
+                if (item == null) continue;
                 var key = FederationLibraryManager.GetFederationKey(item);
                 var entry = key == null ? OwnedTitleFriendCopies.FindEntry(_federation.Cache, config!, item)
                     : _federation.Cache.GetEntryByKey(key);
@@ -89,78 +161,45 @@ namespace Jellyfin.Plugin.Federation.Services
                 var count = AvailableCopies(entry, viewer)
                     .Where(c => key != null || c.Server.Kind == ServerKind.Jellyfin)
                     .Select(c => (c.Source.ServerId, c.Source.RemoteItemId)).Distinct().Count();
-                if (count == 0) continue;
-                if (key == null) count += Math.Max(1, dto.MediaSourceCount ?? 1);
-                if (count > 1) dto.MediaSourceCount = count;
+                if (key != null) dto.MediaSourceCount = count;
+                else if (count != 0) dto.MediaSourceCount = count + Math.Max(1, dto.MediaSourceCount ?? 1);
             }
         }
 
-        private void Visit(object value, Guid viewer)
+        private void Visit(BaseItemDto dto, BaseItem? item, Guid viewer)
         {
-            switch (value)
+            if (CatalogueVersions(dto.Id, dto.MediaSources, viewer, item, out var hasAuto) is { } versions)
             {
-                case BaseItemDto dto:
-                    if (Rename(dto.Id, dto.MediaSources, viewer, addAlternates: true) is { } withAlternates)
-                    {
-                        dto.MediaSources = withAlternates.ToArray();
-                        dto.MediaSourceCount = withAlternates.Count;
-                    }
-
-                    break;
-                case PlaybackInfoResponse playback:
-                    // The response does not carry the item id; the item's own source's Id *is* the item id.
-                    foreach (var source in playback.MediaSources ?? new List<MediaSourceInfo>())
-                    {
-                        if (Guid.TryParse(source.Id, out var id))
-                        {
-                            if (Rename(id, playback.MediaSources, viewer, addAlternates: false) is { } filtered)
-                            {
-                                playback.MediaSources = filtered;
-                            }
-
-                            break;
-                        }
-                    }
-
-                    break;
-                case string:
-                    break;
-                case IEnumerable sequence:
-                    foreach (var element in sequence)
-                    {
-                        if (element is BaseItemDto)
-                        {
-                            Visit(element, viewer);
-                        }
-                    }
-
-                    break;
-                default:
-                    // QueryResult<BaseItemDto> and similar: look for an Items collection.
-                    var items = value.GetType().GetProperty("Items")?.GetValue(value);
-                    if (items is IEnumerable list && items is not string)
-                    {
-                        foreach (var element in list)
-                        {
-                            if (element is BaseItemDto)
-                            {
-                                Visit(element, viewer);
-                            }
-                        }
-                    }
-
-                    break;
+                dto.MediaSources = versions.ToArray();
+                // The automatic option is a choice, not another file.
+                dto.MediaSourceCount = versions.Count - (hasAuto ? 1 : 0);
             }
         }
 
-        /// <summary>
-        /// Names the item's own source after its server. With <paramref name="addAlternates"/>, also returns the
-        /// source list extended with one entry per other server that has the title: the details page builds its
-        /// version dropdown from the item's own sources, and the plugin's extra sources otherwise only appear once
-        /// playback starts, so the dropdown never showed the other copies.
-        /// </summary>
-        private List<MediaSourceInfo>? Rename(Guid itemId, IEnumerable<MediaSourceInfo>? sources, Guid viewer, bool addAlternates)
+        private void LabelPlayback(ResultExecutingContext context, JellyfinPlaybackInfo playback, Guid viewer, string? device)
         {
+            if (viewer == Guid.Empty || string.IsNullOrWhiteSpace(device) || playback.MediaSources is not { Count: > 0 } sources) return;
+            // The first source can be a named version with its own GUID.
+            // Prefer the route's actual item ID. Never add selectors to a
+            // negotiated response or replace the provider's playable URLs.
+            if (!Guid.TryParse(context.RouteData.Values["itemId"]?.ToString(), out var id)
+                && !Guid.TryParse(sources[0].Id, out id)) return;
+            if (id == Guid.Empty || ViewerCopyBinding.Shared.Find(viewer, device, id) is not { } bound) return;
+            var auto = sources.FirstOrDefault(s => Guid.TryParse(s.Id, out var source) && source == id);
+            if (auto == null || FederationLibraryManager.GetFederationKey(_libraryManager.GetItemById(id)) is not { } key
+                || _federation.Cache.GetEntryByKey(key) is not { } entry) return;
+            var match = AvailableCopies(entry, viewer).FirstOrDefault(c => SourceCandidateFactory.Key(c.Source) == bound.CopyKey);
+            if (match.Server != null)
+                auto.Name = "Auto · " + EditionIdentity.Describe(CopyLabel(auto.MediaStreams, auto.Bitrate, match.Server.Name), match.Source.TimelineName);
+        }
+
+        // Details use stable selectors rather than live playback grants. Auto
+        // retains the item ID and every authorized owner gets its own choice,
+        // including the owner that happened to be primary during the sync.
+        private List<MediaSourceInfo>? CatalogueVersions(Guid itemId, IEnumerable<MediaSourceInfo>? sources,
+            Guid viewer, BaseItem? item, out bool hasAuto)
+        {
+            hasAuto = false;
             var list = sources?.ToList();
             if (list == null || list.Count == 0)
             {
@@ -175,14 +214,13 @@ namespace Jellyfin.Plugin.Federation.Services
 
             // A previous response may still contain selectors for peers (or even
             // titles) that no longer exist in the current catalogue.
-            var cleaned = addAlternates && list.Count > 1 && list.RemoveAll(s =>
+            var cleaned = list.Count > 1 && list.RemoveAll(s =>
                 !ReferenceEquals(s, own) && (s is CatalogueCopy { Type: MediaSourceType.Grouping }
                     || WasCatalogueSelector(s.Id))) > 0 ? list : null;
-            var item = _libraryManager.GetItemById(itemId);
             var key = FederationLibraryManager.GetFederationKey(item);
             if (key == null)
             {
-                var owned = addAlternates && item != null ? WithOtherServersCopies(item, own, list, viewer) : null;
+                var owned = item != null ? WithOtherServersCopies(item, own, list, viewer) : null;
                 return owned ?? cleaned;
             }
 
@@ -192,50 +230,39 @@ namespace Jellyfin.Plugin.Federation.Services
                 return cleaned;
             }
 
-            if (addAlternates)
-            {
-                RemoveCatalogueCopies(list, entry);
-            }
-
-            var available = AvailableCopies(entry, viewer).ToList();
-            if (available.Count == 0)
-            {
-                return new List<MediaSourceInfo>();
-            }
+            RemoveCatalogueCopies(list, entry);
+            var available = AvailableCopies(entry, viewer).DistinctBy(c => (c.Source.ServerId, c.Source.RemoteItemId)).ToList();
+            if (available.Count == 0) return [];
 
             var primary = _federation.GetPlaybackSource(entry);
             var server = available.FirstOrDefault(c => ReferenceEquals(c.Source, primary)).Server;
-            if (server != null)
+            if (server == null)
             {
-                own.Name = EditionIdentity.Describe(CopyLabel(own.MediaStreams, own.Bitrate, server.Name), primary?.TimelineName);
-            }
-            else if (addAlternates)
-            {
-                // The stored file belongs to a server this viewer cannot use.
-                // Describe the available fallback, never the stored path or tracks.
+                // Never describe an excluded primary with its stored path or tracks.
                 (primary, server) = available[0];
                 var fallback = DescribeCopy(primary, server, entry.Metadata.RunTimeTicks);
                 fallback.Id = own.Id;
                 fallback.Type = MediaSourceType.Default;
-                list[list.IndexOf(own)] = fallback;
+                list[list.IndexOf(own)] = own = fallback;
             }
 
-            if (!addAlternates)
+            hasAuto = available.Count > 1;
+            own.Name = hasAuto ? "Auto"
+                : EditionIdentity.Describe(CopyLabel(own.MediaStreams, own.Bitrate, server.Name), primary?.TimelineName);
+            if (hasAuto)
             {
-                // PlaybackInfo already has the provider's live, ranked fallback.
-                return null;
-            }
-
-            foreach (var (source, other) in available)
-            {
-                if (ReferenceEquals(source, primary))
+                var labels = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { own.Name };
+                foreach (var (source, other) in available)
                 {
-                    continue;
-                }
-
-                var alternate = DescribeCopy(source, other, entry.Metadata.RunTimeTicks);
-                if (list.All(existing => existing.Id != alternate.Id))
-                {
+                    var alternate = DescribeCopy(source, other, entry.Metadata.RunTimeTicks);
+                    lock (IssuedSelectors)
+                    {
+                        var selector = Guid.ParseExact(alternate.Id, "N");
+                        if (IssuedSelectors.ContainsKey(selector)) IssuedSelectors[selector] = itemId;
+                    }
+                    var label = alternate.Name;
+                    for (var number = 2; !labels.Add(alternate.Name); number++)
+                        alternate.Name = label + " · " + number;
                     list.Add(alternate);
                 }
             }
@@ -251,7 +278,7 @@ namespace Jellyfin.Plugin.Federation.Services
         // only its id. Remember ids actually issued by this process, not a
         // guess based on the shape of native multi-version sources. No URLs,
         // user identities or access decisions are retained here.
-        private static readonly HashSet<Guid> IssuedSelectors = new();
+        private static readonly Dictionary<Guid, Guid> IssuedSelectors = new();
         private static readonly Queue<Guid> SelectorOrder = new();
 
         private static string CatalogueSelector(FederatedSource source)
@@ -260,7 +287,7 @@ namespace Jellyfin.Plugin.Federation.Services
             var id = Guid.ParseExact(value, "N");
             lock (IssuedSelectors)
             {
-                if (IssuedSelectors.Add(id))
+                if (IssuedSelectors.TryAdd(id, Guid.Empty))
                 {
                     SelectorOrder.Enqueue(id);
                     if (SelectorOrder.Count > 131_072) IssuedSelectors.Remove(SelectorOrder.Dequeue());
@@ -269,10 +296,16 @@ namespace Jellyfin.Plugin.Federation.Services
             return value;
         }
 
+        private static Guid? ParentOf(Guid selector)
+        {
+            lock (IssuedSelectors)
+                return IssuedSelectors.TryGetValue(selector, out var parent) && parent != Guid.Empty ? parent : null;
+        }
+
         private static bool WasCatalogueSelector(string? value)
         {
             if (!Guid.TryParse(value, out var id)) return false;
-            lock (IssuedSelectors) return IssuedSelectors.Contains(id);
+            lock (IssuedSelectors) return IssuedSelectors.ContainsKey(id);
         }
 
         // Also match selectors materialized as plain MediaSourceInfo by id.
@@ -304,7 +337,13 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             var cap = _federation.GetEffectiveWanCapMbps(server);
             var fits = source.Bitrate is > 0 && (!cap.HasValue || source.Bitrate.Value <= cap.Value * 1_000_000L);
-            return BuildAlternate(source, server.Name, runtime, fitsBandwidth: fits);
+            var copy = BuildAlternate(source, server.Name, runtime, fitsBandwidth: fits);
+            // Short initials alone can make two home servers indistinguishable.
+            var name = server.Name?.Trim();
+            if (name is { Length: > 0 and <= 40 } && !name.Equals(ServerAbbreviation(name), StringComparison.OrdinalIgnoreCase)
+                && name.All(c => char.IsLetterOrDigit(c) || c is ' ' or '-' or '_'))
+                copy.Name += " (" + name + ")";
+            return copy;
         }
 
         /// <summary>

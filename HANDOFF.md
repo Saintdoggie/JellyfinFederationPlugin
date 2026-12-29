@@ -5,6 +5,27 @@ the rules), then this file (what is going on now), then `TODO.md` (every open it
 newest release first). Keep this file current: update "State right now" whenever a
 release goes out or a piece of work stops half way.
 
+## 2.2.0 · App versions, friends and catalog saves
+
+Keep the title ID for Auto. The explicit selectors include the primary and
+use BuildSourceId. Verify both library item routes, revoked visibility, the
+static redirect and the one-use Web playback preset after any picker edits.
+Run scripts/federation_version_picker_smoke.py and
+scripts/federation_friend_cycle_smoke.py in the sandbox.
+
+Friend invitation state spans controller scopes. Removal revokes the
+configured relationship before cleanup waits for the sync lock. Do not
+prune by address or a replacement ID. Retain per-request authentication
+checks after waiting on owners, including on remote playlist delivery.
+
+Services/CatalogEntrySpans.cs indexes records in a validated base JSON.
+Entry changes must call EntryChanged for every affected key. Changes to the
+serialized tail call CatalogMetadataChanged. An untracked bulk operation
+must call CatalogChanged to disable reuse. Keep the daily deep validation,
+explicit SaveAsync, file stamps, full digests, atomic replacement and
+consolidation. Test byte equality, restart, failed writes and remapping with
+SparseCatalogTests and the original incremental cache suites.
+
 ## 2.1.2 · Skips and playback feedback
 
 For MKV remuxes, run scripts/federation_seek_smoke.py with --mkv --burst in

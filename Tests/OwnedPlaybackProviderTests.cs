@@ -4,6 +4,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Data;
 using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Plugin.Federation.Configuration;
 using Jellyfin.Plugin.Federation.Services;
@@ -49,6 +50,8 @@ public sealed class OwnedPlaybackProviderTests : IDisposable
     public OwnedPlaybackProviderTests(ITestOutputHelper output)
     {
         _output = output;
+        _viewer.IsAuthenticated = true;
+        _viewer.User!.AddDefaultPermissions();
         _plugin.Configuration.LocalTranscodeRestriction = LocalTranscodeRestriction.BlockAll;
         _plugin.Configuration.LibraryMappings.Add(new LibraryMapping { LocalLibraryName = "Movies", Enabled = true });
         _movie.ProviderIds["Imdb"] = "tt7700001";
@@ -225,7 +228,8 @@ public sealed class OwnedPlaybackProviderTests : IDisposable
         {
             var listed = await VersionList();
             Assert.Contains(listed, s => s.Id == FederationMediaSourceProvider.BuildSourceId(visible));
-            Assert.Equal(federated ? 2 : 3, listed.Length);
+            Assert.Equal(3, listed.Length);
+            if (federated) Assert.Equal("Auto", listed[0].Name);
             Assert.DoesNotContain(listed, s => s.Name.Contains("BLOCKED") || s.Name.Contains("HIDDEN") || s.Name.Contains("OFFLINE"));
             _viewer.User!.Id = Guid.NewGuid();
             Assert.Contains(await VersionList(), s => s.Name.Contains("BLOCKED"));

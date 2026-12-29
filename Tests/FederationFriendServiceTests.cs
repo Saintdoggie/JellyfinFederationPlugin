@@ -133,6 +133,110 @@ public class FederationFriendServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task InvitationVerifiesDuringPostAndOnlyOncePerAddress()
+    {
+        string? requestId = null;
+        var calls = 0;
+        var verified = false;
+        // The verification GET and the duplicate POST each use another scoped service.
+        var another = new FederationFriendService(NullLogger<FederationFriendService>.Instance,
+            _authManager.Object, Mock.Of<IServerApplicationHost>(), null!, Mock.Of<IHttpContextAccessor>(), _clientFactory.Object);
+        Task<(bool Success, string Message)>? second = null;
+        UseFakeHttp(request =>
+        {
+            calls++;
+            var json = System.Text.Json.JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            requestId = json.RootElement.GetProperty("RequestId").GetString()!;
+            verified = another.HasOutgoingRequest(requestId);
+            if (calls == 1) second = another.SendFriendRequestAsync("https://friend.example/", default);
+            return Json(HttpStatusCode.OK, new { success = true, serverName = "Friend" });
+        });
+        Assert.True((await _service.SendFriendRequestAsync("https://friend.example", default)).Success);
+        Assert.False((await second!).Success);
+        Assert.True(verified);
+        Assert.Equal(1, calls);
+        Assert.Equal(requestId, Assert.Single(_plugin.Configuration.OutgoingFriendRequests).Id);
+    }
+
+    [Fact]
+    public async Task FailedSendReleasesAddressAndVerification()
+    {
+        var calls = 0;
+        var sent = new List<string>();
+        UseFakeHttp(req =>
+        {
+            using var json = System.Text.Json.JsonDocument.Parse(req.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            sent.Add(json.RootElement.GetProperty("RequestId").GetString()!);
+            return ++calls == 1 ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                : Json(HttpStatusCode.OK, new { success = true, serverName = "Friend" });
+        });
+        Assert.False((await _service.SendFriendRequestAsync("https://friend.example", default)).Success);
+        Assert.False(_service.HasOutgoingRequest(Assert.Single(sent)));
+        Assert.True((await _service.SendFriendRequestAsync("https://friend.example", default)).Success);
+        Assert.Single(_plugin.Configuration.OutgoingFriendRequests);
+    }
+
+    [Fact]
+    public void WithdrawalOnlyClearsItsMatchingPendingRequest()
+    {
+        FillIncomingFriendRequests(2);
+        var friend = new RemoteServer { Id = "active" };
+        _plugin.Configuration.RemoteServers.Add(friend);
+        Assert.False(_service.WithdrawIncoming("req-1", null));
+        Assert.False(_service.WithdrawIncoming("req-1", "key-0"));
+        Assert.Equal(2, _plugin.Configuration.IncomingFriendRequests.Count);
+        Assert.True(_service.WithdrawIncoming("req-1", "key-1"));
+        Assert.False(_service.WithdrawIncoming("req-1", "key-1"));
+        Assert.Equal("req-0", Assert.Single(_plugin.Configuration.IncomingFriendRequests).Id);
+        Assert.Same(friend, Assert.Single(_plugin.Configuration.RemoteServers));
+    }
+
+    [Fact]
+    public async Task RemovedFriendDropsOnlyTheirRowsAndReconnectRequestsEvenAfterRestart()
+    {
+        var config = _plugin.Configuration;
+        config.LibraryMappings = [
+            new() { LocalLibraryName = "Films", RemoteLibrarySources = [new() { ServerId = "leaving" }, new() { ServerId = "other" }] },
+            new() { LocalLibraryName = "TV", RemoteServerIds = ["leaving", "other"] },
+            new() { LocalLibraryName = "Home", RemoteServerIds = ["other"] }
+        ];
+        config.OutgoingFriendRequests.Add(new() { Id = "renew", ReplacesServerId = "leaving" });
+        config.IncomingFriendRequests.Add(new() { Id = "keep", ReplacesServerId = "other" });
+        var affected = FederationSyncService.DetachMappings(config, "leaving");
+        Assert.True(affected.SetEquals(["Films", "TV"]));
+        Assert.Empty(config.OutgoingFriendRequests);
+        Assert.Equal("keep", Assert.Single(config.IncomingFriendRequests).Id);
+        Assert.Equal("other", Assert.Single(config.LibraryMappings[0].RemoteLibrarySources).ServerId);
+        Assert.Equal("other", Assert.Single(config.LibraryMappings[1].RemoteServerIds));
+        var root = System.IO.Directory.CreateTempSubdirectory();
+        try
+        {
+            var path = System.IO.Path.Combine(root.FullName, "catalog.json");
+            var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+            cache.Initialize(path);
+            var film = new MediaBrowser.Model.Dto.BaseItemDto { Id = Guid.NewGuid(), Name = "Film" };
+            var remaining = Guid.NewGuid();
+            cache.UpsertByProviderId("Films","imdb","tt1",film,"leaving",film.Id,0,"Movie");
+            cache.UpsertByProviderId("Films","imdb","tt1",film,"other",remaining,1,"Movie");
+            cache.UpsertRaw("Old","leaving",Guid.NewGuid(),film,0,"Movie");
+            cache.SetSyncIndex("Films|leaving|id|Movie",new());
+            cache.SetSyncIndex("Films|other|id|Movie",new());
+            cache.SetPendingRemoval("Films|leaving",new() { Missing = [film.Id] });
+            Assert.True(await cache.SaveAfterSelectedSyncAsync());
+            cache.PruneRemovedFriend("leaving", affected);
+            Assert.True(await cache.SaveAfterSelectedSyncAsync());
+            Assert.Contains("Old", affected);
+            var loaded = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+            loaded.Initialize(path);
+            Assert.Equal("other",Assert.Single(Assert.Single(loaded.GetAllEntries()).GetSourcesSnapshot()).ServerId);
+            Assert.NotNull(loaded.GetSyncIndex("Films|other|id|Movie"));
+            Assert.Null(loaded.GetSyncIndex("Films|leaving|id|Movie"));
+            Assert.Null(loaded.GetPendingRemoval("Films|leaving"));
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
     public async Task SharingChosenBeforeSending_AppliesWhenTheFriendAccepts()
     {
         UseFakeHttp(_ => Json(HttpStatusCode.OK, new { success = true, serverName = "Anna" }));

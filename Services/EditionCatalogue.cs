@@ -24,13 +24,14 @@ public partial class FederationItemCache
             && first.RemoteItemId != item.Id && existing.RemoveSources(server, [item.Id]) != 0)
         {
             splitFrom = key;
+            EntryChanged(key);
             _remoteIndex.TryRemove(new KeyValuePair<(string, Guid), string>((server, item.Id), key));
         }
         var child = UpsertRaw(mapping, server, item.Id, item, priority, kind, parent);
         if (splitFrom != null && child.Key != splitFrom)
         {
             child.SplitFromKey = splitFrom;
-            CatalogChanged();
+            EntryChanged(child.Key);
         }
         return child;
     }
@@ -71,7 +72,7 @@ public partial class FederationItemCache
         var entry = UpsertByProviderId(mapping, match.Provider, match.Value, item, server, item.Id, priority, kind);
         foreach (var (_, _, key) in keys)
         {
-            if (key != entry.Key && !_entries.ContainsKey(key) && _aliases.TryAdd(key, entry.Key)) CatalogChanged();
+            if (key != entry.Key && !_entries.ContainsKey(key) && _aliases.TryAdd(key, entry.Key)) CatalogMetadataChanged();
         }
         return entry;
     }

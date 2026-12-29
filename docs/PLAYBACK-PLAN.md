@@ -46,7 +46,7 @@ Checked items are locally verified within the stated test scope. Open boxes incl
 
 ### Index integrity and backend load
 
-- [ ] **8. Save catalog changes without rebuilding the entire snapshot.** Track changed entries, aliases, removals and split history. Verify restart, partial writes, downgrade recovery and 100,000-item scans before changing the storage format.
+- [x] **8. Save small catalog changes without rebuilding every title.** Reuse indexed ranges of verified base JSON. Keep aliases and removal state together. Fall back to full validation for splits and bulk changes. Check restart, failed writes, comparison to a full save and 100,000 synthetic titles. The existing storage format stays in use.
 - [x] **9. Match missing cover art within a library.** Require a unique identified movie, year, near-identical runtime and edition. Reject ambiguous names, changed numbers, hidden or restricted sources. Never overwrite custom artwork or alter playback IDs.
 - [x] **10. Keep backup scans bounded.** Limit duplicate lookups to IDs on the requested page and preserve the last eligibility check before committing a file. Measure repeated scans of a large catalog.
 - [x] **11. Keep valid exports during a write failure.** Write through temporary files, preserve previous ownership on a partial run and retry cleanup after success. Test foreign files and directory collisions.

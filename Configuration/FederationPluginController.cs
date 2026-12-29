@@ -1302,9 +1302,12 @@ namespace Jellyfin.Plugin.Federation.Api
             // for why this exists: previously unfriending was entirely one-sided,
             // and the other side kept pulling this server's content until an
             // admin noticed and separately removed it themselves).
-            await _friends.NotifyAndRevokeOnUnfriendAsync(server, cancellationToken).ConfigureAwait(false);
+            var binding = BorrowedViewer.Link(server);
+            using var notice = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            notice.CancelAfter(TimeSpan.FromSeconds(3));
+            await _friends.NotifyAndRevokeOnUnfriendAsync(server, notice.Token).ConfigureAwait(false);
 
-            return await RemoveServerLocallyAsync(server, config!, cancellationToken).ConfigureAwait(false);
+            return await RemoveServerLocallyAsync(server, config!, cancellationToken, binding).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -1342,78 +1345,48 @@ namespace Jellyfin.Plugin.Federation.Api
         /// don't sit around pointing at a server no longer in config until
         /// whatever sync happens to run next.
         /// </summary>
-        internal async Task<IActionResult> RemoveServerLocallyAsync(RemoteServer server, PluginConfiguration config, CancellationToken cancellationToken)
+        internal async Task<IActionResult> RemoveServerLocallyAsync(RemoteServer server, PluginConfiguration config,
+            CancellationToken cancellationToken, string? expectedBinding = null)
         {
             var id = server.Id;
-            lock (Plugin.Instance!.SharingLock)
+            var plugin = Plugin.Instance!;
+            HashSet<string> affected;
+            lock (plugin.SharingLock)
             {
-                // The remote notification may have awaited a response while the
-                // local row was replaced. Never prune the new pairing's libraries.
-                if (!ReferenceEquals(config, Plugin.Instance.Configuration) || !config.RemoteServers!.Remove(server))
+                // Keep the roster, mapping references and reconnect invitations
+                // in one save. A replacement connection must survive an old reply.
+                if (!ReferenceEquals(config, plugin.Configuration) || !config.RemoteServers.Contains(server)
+                    || (expectedBinding != null && BorrowedViewer.Link(server) != expectedBinding))
                     return Conflict();
+
+                config.RemoteServers = config.RemoteServers.Where(s => !ReferenceEquals(s, server)).ToList();
+                affected = FederationSyncService.DetachMappings(config, id);
+                foreach (var pool in config.Pools ?? [])
+                    pool.Members.RemoveAll(m =>
+                        (!string.IsNullOrEmpty(server.FederationId) && string.Equals(m.FederationId, server.FederationId, StringComparison.OrdinalIgnoreCase))
+                        || (!string.IsNullOrEmpty(server.Url) && string.Equals(m.Url, server.Url, StringComparison.OrdinalIgnoreCase)));
+                plugin.SaveConfiguration();
             }
 
-            var seen = new HashSet<Guid>();
-            var affectedMappings = config.LibraryMappings ?? new List<LibraryMapping>();
-            foreach (var mapping in affectedMappings)
-            {
-                mapping.RemoteLibrarySources?.RemoveAll(s => s.ServerId == id);
-                _cache.PruneServerSources(mapping.LocalLibraryName, id, seen);
-            }
-
-            // Pool rosters kept removed friends as dead members until now - drop
-            // them so rosters (and the pool fan-out notices built from them) stop
-            // referencing a server that is no longer configured.
-            foreach (var pool in config.Pools ?? new List<FederationPool>())
-            {
-                var before = pool.Members.Count;
-                pool.Members.RemoveAll(m =>
-                    (!string.IsNullOrEmpty(server.FederationId) && string.Equals(m.FederationId, server.FederationId, StringComparison.OrdinalIgnoreCase))
-                    || (!string.IsNullOrEmpty(server.Url) && string.Equals(m.Url, server.Url, StringComparison.OrdinalIgnoreCase)));
-                if (pool.Members.Count != before)
-                {
-                    _logger.LogInformation("[Federation] Removed {ServerName} from pool {PoolName}", server.Name, pool.Name);
-                }
-            }
-
-            // Static per-server caches in RemoteServerClient (playback info, peer
-            // status, session tokens, capability probes) are keyed by server id -
-            // drop them so this removal (and any later re-friend with a fresh
-            // identity) never reuses stale entries.
             RemoteServerClient.InvalidateServerCaches(id);
-
-            Plugin.Instance?.SaveConfiguration();
             _clientFactory.Invalidate(id);
             _bandwidthMonitor.RemoveServer(id);
-
-            foreach (var mapping in affectedMappings.Where(m => m.Enabled))
+            var services = HttpContext?.RequestServices;
+            var lifetime = services?.GetService(typeof(Microsoft.Extensions.Hosting.IHostApplicationLifetime))
+                as Microsoft.Extensions.Hosting.IHostApplicationLifetime;
+            var stopping = lifetime?.ApplicationStopping ?? CancellationToken.None;
+            var cleanup = _syncService.FinishRemovalAsync(id, affected, stopping);
+            if (services?.GetService(typeof(LinkedServerService)) is LinkedServerService links)
             {
-                try
-                {
-                    await _persistence.ReconcileMappingAsync(mapping, cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "[Federation] Post-removal reconciliation failed for {Name}; it will be retried on the next sync", mapping.LocalLibraryName);
-                }
+                try { await links.OnServerRemovedAsync(server, stopping).ConfigureAwait(false); }
+                catch (Exception ex) { _logger.LogWarning(ex, "[Federation] Could not update linked servers after removing {Name}", server.Name); }
             }
 
-            // A linked server takes the friends used through it along; one of our
-            // own friends leaves every linked server soon after.
-            var links = HttpContext?.RequestServices?.GetService(typeof(LinkedServerService)) as LinkedServerService;
-            if (links != null)
-            {
-                try
-                {
-                    await links.OnServerRemovedAsync(server, cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    _logger.LogWarning(ex, "[Federation] Could not update linked servers after removing {Name}", server.Name);
-                }
-            }
-
-            return Ok(new { success = true });
+            // The relationship has already been revoked. A long scan should
+            // not leave a destructive button looking idle for the whole scan.
+            var complete = await Task.WhenAny(cleanup, Task.Delay(350, cancellationToken)).ConfigureAwait(false) == cleanup;
+            var retry = complete && !await cleanup.ConfigureAwait(false);
+            return Ok(new { success = true, cleanupPending = !complete, refreshNeeded = retry });
         }
 
         #endregion
@@ -1459,12 +1432,17 @@ namespace Jellyfin.Plugin.Federation.Api
         [Authorize(Policy = "RequiresElevation")]
         public IActionResult GetFriendRequests()
         {
-            var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
-            return Ok(new
+            var plugin = Plugin.Instance!;
+            lock (plugin.SharingLock)
             {
-                incoming = config.IncomingFriendRequests.Select(r => new { r.Id, r.RemoteServerUrl, r.RemoteServerName, r.CreatedUtc, r.Verified, Reconnect = !string.IsNullOrEmpty(r.ReplacesServerId), r.IdentityChanged }),
-                outgoing = config.OutgoingFriendRequests.Select(r => new { r.Id, r.RemoteServerUrl, r.RemoteServerName, r.CreatedUtc, Reconnect = !string.IsNullOrEmpty(r.ReplacesServerId) })
-            });
+                var config = plugin.Configuration;
+                return Ok(new
+                {
+                    connectedIds = config.RemoteServers.Select(s => s.Id).ToArray(),
+                    incoming = config.IncomingFriendRequests.Select(r => new { r.Id, r.RemoteServerUrl, r.RemoteServerName, r.CreatedUtc, r.Verified, Reconnect = !string.IsNullOrEmpty(r.ReplacesServerId), r.IdentityChanged }).ToArray(),
+                    outgoing = config.OutgoingFriendRequests.Select(r => new { r.Id, r.RemoteServerUrl, r.RemoteServerName, r.CreatedUtc, Reconnect = !string.IsNullOrEmpty(r.ReplacesServerId) }).ToArray()
+                });
+            }
         }
 
         /// <summary>
@@ -1503,6 +1481,13 @@ namespace Jellyfin.Plugin.Federation.Api
             var (success, message) = await _friends.CancelOutgoingFriendRequestAsync(id, cancellationToken).ConfigureAwait(false);
             return Ok(new { success, message });
         }
+
+        /// <summary>Withdraw only the handshake authenticated by its pending credential.</summary>
+        [HttpPost("Friends/Withdraw")]
+        [AllowAnonymous]
+        public IActionResult WithdrawInvitation([FromBody] FriendRejectPayload? payload)
+            => _friends.WithdrawIncoming(payload?.RequestId, Request.Headers[FederationTokenAuth.Header].ToString())
+                ? Ok() : BadRequest();
 
         /// <summary>
         /// Server-to-server, anonymous: receives a friend request from another

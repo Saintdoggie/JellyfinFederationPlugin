@@ -195,6 +195,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 return (null, null);
             }
 
+            var viewer = new LocalPlaybackViewer(info);
+            if (viewer.Denied(context)) return (null, null);
             var user = info.User ?? (info.UserId != Guid.Empty ? _users.GetUserById(info.UserId) : null);
             if (user == null || _library.GetItemById<BaseItem>(itemId, user) == null)
             {
@@ -207,9 +209,12 @@ namespace Jellyfin.Plugin.Federation.Services
             MediaSourceInfo? source;
             try
             {
-                var sources = auto && _mediaSources is FederationMediaSourceManager manager && !string.IsNullOrEmpty(requestedSource)
-                    ? await manager.GetSelectedSourcesAsync(item, user, requestedSource, false, context.HttpContext.RequestAborted).ConfigureAwait(false)
-                    : await _mediaSources.GetPlaybackMediaSources(item, user, false, false, context.HttpContext.RequestAborted).ConfigureAwait(false);
+                var pending = auto && _mediaSources is FederationMediaSourceManager manager && !string.IsNullOrEmpty(requestedSource)
+                    ? manager.GetSelectedSourcesAsync(item, user, requestedSource, false, context.HttpContext.RequestAborted)
+                    : _mediaSources.GetPlaybackMediaSources(item, user, false, false, context.HttpContext.RequestAborted);
+                var waited = !pending.IsCompleted;
+                var sources = await pending.ConfigureAwait(false);
+                if (viewer.Denied(context, waited)) return (null, null);
                 source = string.IsNullOrEmpty(requestedSource)
                     ? sources.FirstOrDefault()
                     : sources.FirstOrDefault(s => string.Equals(s.Id, requestedSource, StringComparison.OrdinalIgnoreCase));

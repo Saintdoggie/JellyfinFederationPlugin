@@ -178,7 +178,10 @@ namespace Jellyfin.Plugin.Federation.Services
             Handoff? handoff = null;
             try
             {
-                handoff = await ResolveAsync(context, path!).ConfigureAwait(false);
+                var resolving = ResolveAsync(context, path!);
+                var waited = !resolving.IsCompleted;
+                handoff = await resolving.ConfigureAwait(false);
+                if (context.Result != null || (handoff != null && handoff.Viewer.Denied(context, waited))) return;
             }
             catch (FederationBandwidthExceededException)
             {
@@ -216,6 +219,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     path.Kind == RemoteMediaKind.SubtitlePlaylist,
                     HandoffPlaylistLinks.RelayPrefix(context.HttpContext.Request.PathBase.Value),
                     context.HttpContext.RequestAborted).ConfigureAwait(false);
+                if (handoff.Viewer.Denied(context, afterWait: true)) return;
                 if (subtitle != null)
                 {
                     context.HttpContext.Response.Headers.CacheControl = "private, no-store";
@@ -280,6 +284,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     ? HandoffStandby.StartCooldown
                     : null;
             var (fetched, status) = await FetchAsync(handoff, playlist, relayPrefix, context.HttpContext.RequestAborted, startDeadline).ConfigureAwait(false);
+            if (handoff.Viewer.Denied(context, afterWait: true)) return;
             if (status == StatusCodes.Status403Forbidden)
             {
                 // Most often a token the friend no longer knows (it restarted).
@@ -290,10 +295,12 @@ namespace Jellyfin.Plugin.Federation.Services
                 PeerPlaybackGrants.Forget(handoff.UserId, path.ItemId, handoff.SourceId);
                 PeerPlaybackGrants.ForgetDirect(handoff.UserId, path.ItemId, handoff.SourceId);
                 var fresh = await ResolveAsync(context, path).ConfigureAwait(false);
+                if (context.Result != null) return;
                 if (fresh != null)
                 {
                     handoff = fresh;
                     (fetched, status) = await FetchAsync(handoff, playlist, relayPrefix, context.HttpContext.RequestAborted).ConfigureAwait(false);
+                    if (handoff.Viewer.Denied(context, afterWait: true)) return;
                     if (fetched != null)
                     {
                         _logger.LogInformation("[Federation] {Server} refused an old token; a fresh one worked", handoff.ServerName);
@@ -321,6 +328,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 (fetched, handoff) = (moved.Result, moved.Handoff);
             }
 
+            if (context.Result != null) return;
             if (fetched != null)
             {
                 if (path.StartsWork)
@@ -328,7 +336,10 @@ namespace Jellyfin.Plugin.Federation.Services
                     RecordDelivery(handoff);
                 }
 
-                fetched = await WithStandbyAsync(context, path, handoff, fetched, relayPrefix, playSessionId).ConfigureAwait(false);
+                var standby = WithStandbyAsync(context, path, handoff, fetched, relayPrefix, playSessionId);
+                var waited = !standby.IsCompleted;
+                fetched = await standby.ConfigureAwait(false);
+                if (context.Result != null || (waited && handoff.Viewer.Denied(context, afterWait: true))) return;
                 if (!handoff.Current)
                 {
                     context.Result = new StatusCodeResult(StatusCodes.Status409Conflict);
@@ -613,6 +624,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 return null;
             }
 
+            var viewer = new LocalPlaybackViewer(info);
+            if (viewer.Denied(context)) return null;
             var user = info.User ?? (info.UserId != Guid.Empty ? _users.GetUserById(info.UserId) : null);
             if (user == null || _library.GetItemById<BaseItem>(path.ItemId, user) == null)
             {
@@ -799,6 +812,7 @@ namespace Jellyfin.Plugin.Federation.Services
             var url = $"{peerBase}/Plugins/Federation/Peer/Play/{Uri.EscapeDataString(grant.Token)}/{nativePath}{query}";
             return new Handoff(url, issuer.ServerId, server.Name, user.Id, normalizedSourceId, peerBase, path.Kind, playerBase, viaLink, source.Bitrate is > 0 ? source.Bitrate : null)
             {
+                Viewer = viewer,
                 Source = source,
                 Entry = entry,
                 ItemId = item.Id,
@@ -972,6 +986,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     // The failed friend carries nothing: its share goes back first.
                     _bandwidth?.Release(failed.ServerId, playSessionId);
                     var next = await ResolveAsync(context, path, other, reserve: true, audioIndex).ConfigureAwait(false);
+                    if (context.Result != null) return null;
                     if (next == null)
                     {
                         continue;
@@ -984,6 +999,11 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
 
                     var (fetched, status) = await FetchAsync(next, true, relayPrefix, context.HttpContext.RequestAborted, HandoffStandby.StartCooldown).ConfigureAwait(false);
+                    if (next.Viewer.Denied(context, afterWait: true))
+                    {
+                        _bandwidth?.Release(next.ServerId, playSessionId);
+                        return null;
+                    }
                     if (fetched != null && StandbyAllowed(failed, other, next.Pairing))
                     {
                         _logger.LogInformation("[Federation] {Failed} did not start {ItemId} (HTTP {Status}); starting it on {Server} instead", failed.ServerName, path.ItemId, failed.FailedStatus, next.ServerName);
@@ -1270,6 +1290,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
         internal sealed record Handoff(string Url, string ServerId, string ServerName, Guid UserId, string SourceId, string PeerBase, RemoteMediaKind Kind, string PlayerBase, bool ViaLink, long? SourceBitrate = null)
         {
+            internal LocalPlaybackViewer Viewer { get; init; }
             public Guid ItemId { get; init; }
             public string Pairing { get; init; } = string.Empty;
             public PeerPlaybackGrants.Issuer? Origin { get; init; }
