@@ -602,6 +602,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     if (stamp != null && stamp.FullRefreshUtc == default)
                     {
                         stamp.FullRefreshUtc = savedUtc;
+                        _cache.SetSyncIndex(FlexIndexKey(mapping, source.ServerId), stamp);
                     }
 
                     Status.Succeed(key, savedUtc);
@@ -1164,14 +1165,11 @@ namespace Jellyfin.Plugin.Federation.Services
             var configuredServerIds = new HashSet<string>(remoteServers.Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
             var emptySeen = new HashSet<Guid>();
 
+            var heldByMapping = _cache.SourceServersByMapping();
             foreach (var mapping in mappings)
             {
-                var orphanedServerIds = _cache.GetEntriesForMapping(mapping.LocalLibraryName)
-                    .SelectMany(e => e.GetSourcesSnapshot())
-                    .Select(s => s.ServerId)
-                    .Where(id => !string.IsNullOrEmpty(id) && !configuredServerIds.Contains(id))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToList();
+                if (!heldByMapping.TryGetValue(mapping.LocalLibraryName, out var held)) continue;
+                var orphanedServerIds = held.Where(id => !configuredServerIds.Contains(id));
 
                 foreach (var orphanedServerId in orphanedServerIds)
                 {
@@ -1217,6 +1215,7 @@ namespace Jellyfin.Plugin.Federation.Services
             // (LinkCatalog) is swept like an unticked one - a deliberate choice,
             // never a network blip, so nothing is kept for it.
             var hidden = LinkCatalog.HiddenServerIds(config);
+            var heldByMapping = _cache.SourceServersByMapping();
             foreach (var mapping in config.LibraryMappings.Where(m => m.Enabled))
             {
                 var sources = mapping.RemoteLibrarySources ?? new List<RemoteLibrarySource>();
@@ -1226,12 +1225,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 var selectedServerIds = new HashSet<string>(sources.Select(s => s.ServerId).Where(id => !hidden.Contains(id)), StringComparer.OrdinalIgnoreCase);
-                var dropped = _cache.GetEntriesForMapping(mapping.LocalLibraryName)
-                    .SelectMany(e => e.GetSourcesSnapshot())
-                    .Select(s => s.ServerId)
-                    .Where(id => !string.IsNullOrEmpty(id) && !selectedServerIds.Contains(id) && (sources.Count > 0 || hidden.Contains(id)))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToList();
+                if (!heldByMapping.TryGetValue(mapping.LocalLibraryName, out var held)) continue;
+                var dropped = held.Where(id => !selectedServerIds.Contains(id) && (sources.Count > 0 || hidden.Contains(id)));
 
                 foreach (var serverId in dropped)
                 {
@@ -1335,7 +1330,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 await ApplyVisibilityPoliciesAsync(config!, cancellationToken).ConfigureAwait(false);
-                await _cache.SaveAsync(cancellationToken).ConfigureAwait(false);
+                await _cache.SaveAfterSelectedSyncAsync().ConfigureAwait(false);
                 var success = failedSources == 0;
                 var serverMessage = success
                     ? $"Refreshed {total} items from {server.Name}"
@@ -1466,8 +1461,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 var flexContext = server.Kind == ServerKind.JellyfinAccount ? FlexContext(mapping, server, serverSources, config) : null;
                 var anyDenied = false;
                 var anySkipped = false;
-                var anyFetched = false;
-                var seenAcrossServer = new HashSet<Guid>();
+                HashSet<Guid>? seenAcrossServer = null;
                 var anyFailed = false;
                 var pluginMissing = false;
 
@@ -1522,9 +1516,11 @@ namespace Jellyfin.Plugin.Federation.Services
                         continue;
                     }
 
-                    anyFetched = true;
                     total += result.Count;
-                    seenAcrossServer.UnionWith(result.SeenRemoteItemIds);
+                    // Each source hands off its private set. Most mappings have
+                    // one source per friend, so there is no second copy to build.
+                    if (seenAcrossServer == null) seenAcrossServer = result.SeenRemoteItemIds;
+                    else seenAcrossServer.UnionWith(result.SeenRemoteItemIds);
                 }
 
                 if (pluginMissing)
@@ -1555,7 +1551,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 // Never prune or renew a stamp from an incomplete fetch. A known
                 // denial is different: all granted libraries can still be stamped,
                 // but the server-wide seen set cannot authorize any removals.
-                if (anyFailed || anySkipped || !anyFetched)
+                if (anyFailed || anySkipped || seenAcrossServer == null)
                 {
                     continue;
                 }
@@ -1628,24 +1624,25 @@ namespace Jellyfin.Plugin.Federation.Services
                 return revoked;
             }
 
-            var held = _cache.RemoteIdsHeldFor(mapping.LocalLibraryName, server.Id);
-            var missingNow = held.Where(id => !seen.Contains(id)).ToHashSet();
+            var missingNow = _cache.CollectHeldIds(mapping.LocalLibraryName, server.Id, seen);
             var pending = _cache.GetPendingRemoval(key) ?? new PendingRemoval();
             var confirmed = missingNow.Where(pending.Missing.Contains).ToHashSet();
             var firstTime = missingNow.Count - confirmed.Count;
-            var large = confirmed.Count > LargeRemovalMinimum && confirmed.Count > held.Count * LargeRemovalShare;
+            var held = confirmed.Count > LargeRemovalMinimum
+                ? _cache.RemoteIdsHeldFor(mapping.LocalLibraryName, server.Id) : null;
+            var large = held != null && confirmed.Count > held.Count * LargeRemovalShare;
 
             int removed;
             if (large && !pending.Approved)
             {
-                removed = _cache.PruneServerSources(mapping.LocalLibraryName, server.Id, held);
+                removed = _cache.PruneServerSources(mapping.LocalLibraryName, server.Id, held!);
                 if (pending.HeldCount == 0)
                 {
                     _logger.LogWarning(
                         "[Federation] {Server} no longer lists {Count} of {Total} title(s) in {Mapping}; holding the removal until it is confirmed on the Libraries tab",
                         server.Name,
                         confirmed.Count,
-                        held.Count,
+                        held!.Count,
                         mapping.LocalLibraryName);
                 }
 
@@ -1658,10 +1655,15 @@ namespace Jellyfin.Plugin.Federation.Services
             }
             else
             {
-                var keep = new HashSet<Guid>(seen);
-                keep.UnionWith(missingNow.Where(id => !confirmed.Contains(id)));
+                missingNow.ExceptWith(confirmed);
+                var keep = seen;
+                if (missingNow.Count != 0)
+                {
+                    keep = new HashSet<Guid>(seen);
+                    keep.UnionWith(missingNow);
+                }
                 removed = _cache.PruneServerSources(mapping.LocalLibraryName, server.Id, keep);
-                _cache.SetPendingRemoval(key, new PendingRemoval { Missing = missingNow.Where(id => !confirmed.Contains(id)).ToHashSet() });
+                _cache.SetPendingRemoval(key, missingNow.Count == 0 ? null : new PendingRemoval { Missing = missingNow });
                 if (firstTime > 0)
                 {
                     _logger.LogInformation(
@@ -2101,6 +2103,9 @@ namespace Jellyfin.Plugin.Federation.Services
 
             public Dictionary<Guid, string> Index { get; init; } = new();
 
+            public SyncIndexSnapshot? Unchanged { get; init; }
+            public int Count => Unchanged?.Items.Count ?? Index.Count;
+
             public SyncIndexSnapshot Next { get; init; } = new();
 
             public bool Full { get; init; }
@@ -2291,7 +2296,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 s.Mode = plan.ByType.Any(p => p.Full) ? "full" : "changes";
-                s.Total = plan.ByType.Sum(p => p.Index.Count);
+                s.Total = plan.ByType.Sum(p => p.Count);
                 s.ToDownload = plan.ByType.Sum(p => p.ToFetch.Count);
                 s.ToRemove = plan.ByType.Sum(p => p.Removed);
             });
@@ -2353,10 +2358,20 @@ namespace Jellyfin.Plugin.Federation.Services
             var key = $"{mapping.LocalLibraryName}|{server.Id}|{source.RemoteLibraryId}|{mediaType}";
 
             var stored = _cache.GetSyncIndex(key);
-            var index = new Dictionary<Guid, string>(stored?.Items.Count ?? 0);
+            // A matching ordered prefix already lives in the trusted dictionary.
+            // Only allocate another index on divergence or if a repair is due.
+            Dictionary<Guid, string>? index = null;
+            int matched = 0;
             // The remote cursor includes hidden records. Choose the local slice
             // by visible count instead, and keep using the remote cursor on wire.
             var previous = stored?.Items.Select(p => (p.Key, p.Value.H)).ToArray();
+            Dictionary<Guid, string> MaterializePrefix()
+            {
+                var copy = new Dictionary<Guid, string>(previous?.Length ?? 0);
+                for (int i = 0; i < matched; i++) copy.Add(previous![i].Key, previous[i].H);
+                return copy;
+            }
+
             // A large, known index is normally served from the peer's hash
             // cache. Retry a rejected or stalled page at its original cursor.
             bool largePage = IndexPageSize == 2000 && stored?.Items.Count > IndexPageSize && !BusyForImport();
@@ -2381,8 +2396,9 @@ namespace Jellyfin.Plugin.Federation.Services
                         var size = largePage ? 8000 : requestSize;
                         var start = System.Diagnostics.Stopwatch.GetTimestamp();
                         IReadOnlyList<(Guid Id, string Hash)>? known = null;
-                        if (previous != null && index.Count < previous.Length)
-                            known = new ArraySegment<(Guid, string)>(previous, index.Count, Math.Min(size, previous.Length - index.Count));
+                        var offset = index?.Count ?? matched;
+                        if (previous != null && offset < previous.Length)
+                            known = new ArraySegment<(Guid, string)>(previous, offset, Math.Min(size, previous.Length - offset));
                         var result = await client.GetCatalogIndexPageAsync(mediaType, source.RemoteLibraryId, requestCursor, size, cancellationToken, known).ConfigureAwait(false);
                         if (result == null || System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalSeconds > 2) largePage = false;
                         return result;
@@ -2403,6 +2419,13 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 foreach (var (id, hash) in indexPage.Entries)
                 {
+                    if (index == null && previous != null && matched < previous.Length
+                        && id != Guid.Empty && previous[matched] == (id, hash))
+                    {
+                        matched++;
+                        continue;
+                    }
+                    index ??= MaterializePrefix();
                     if (id == Guid.Empty || !index.TryAdd(id, hash))
                     {
                         _logger.LogWarning("[Federation] Inconsistent title list from {Server}; keeping cached items", server.Name);
@@ -2438,6 +2461,28 @@ namespace Jellyfin.Plugin.Federation.Services
                 && now - stored.FullRefreshUtc < (dailyFull ? IndexReviewInterval : IndexFullRefreshInterval)
                 && now >= reviewed && reviewed >= stored.FullRefreshUtc;
             var review = trusted && now - reviewed >= IndexReviewInterval;
+            bool CanKeep(Guid id, SyncIndexItem known) =>
+                !(known.Series is Guid series && changedSeries.Contains(series))
+                && (known.Skip ? !review
+                    : (review ? _cache.MatchesImport(mapping.LocalLibraryName, mediaType, server.Id, id, known.ImportTicks)
+                              : _cache.HoldsRemoteItem(mapping.LocalLibraryName, server.Id, id))
+                        && (known.Season is not Guid season || _cache.HoldsRemoteItem(mapping.LocalLibraryName, server.Id, season))
+                        && (!review || known.Series is not Guid parent || _cache.HoldsRemoteItem(mapping.LocalLibraryName, server.Id, parent)));
+
+            if (trusted && index == null && matched == stored!.Items.Count)
+            {
+                // Even an identical wire page must validate local source
+                // membership, parents, skip decisions and the daily review.
+                bool intact = true;
+                foreach (var (id, item) in stored.Items)
+                {
+                    if (!CanKeep(id, item)) { intact = false; break; }
+                }
+                if (intact)
+                    return new IndexPlanResult(true, new IndexPlan { Key = key, MediaType = mediaType, Unchanged = stored });
+            }
+
+            index ??= MaterializePrefix();
             var plan = new IndexPlan
             {
                 Key = key,
@@ -2469,12 +2514,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 if (trusted
                     && stored!.Items.TryGetValue(id, out var known)
                     && string.Equals(known.H, hash, StringComparison.Ordinal)
-                    && !(known.Series is Guid series && changedSeries.Contains(series))
-                    && (known.Skip ? !review
-                        : (review ? _cache.MatchesImport(mapping.LocalLibraryName, mediaType, server.Id, id, known.ImportTicks)
-                                  : _cache.HoldsRemoteItem(mapping.LocalLibraryName, server.Id, id))
-                            && (known.Season is not Guid season || _cache.HoldsRemoteItem(mapping.LocalLibraryName, server.Id, season))
-                            && (!review || known.Series is not Guid parent || _cache.HoldsRemoteItem(mapping.LocalLibraryName, server.Id, parent))))
+                    && CanKeep(id, known))
                 {
                     plan.Next.Items[id] = known;
                     if (!known.Skip)
@@ -2603,6 +2643,20 @@ namespace Jellyfin.Plugin.Federation.Services
             CancellationToken cancellationToken)
         {
             var statusKey = StatusKey(mapping, source);
+            if (plan.Unchanged != null)
+            {
+                int kept = 0;
+                if (seen.Count == 0) seen.EnsureCapacity(plan.Unchanged.Items.Count);
+                foreach (var (id, item) in plan.Unchanged.Items)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (item.Skip) continue;
+                    seen.Add(id);
+                    if (item.Season is Guid seasonId) seen.Add(seasonId);
+                    kept++;
+                }
+                return kept;
+            }
             foreach (var (id, season) in plan.Keep)
             {
                 seen.Add(id);

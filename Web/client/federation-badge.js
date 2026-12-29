@@ -1052,13 +1052,7 @@
         // Older servers send the inventory without an offline list.
         var offline = new Set((catalog.unavailableIds || []).map(normalizeId));
         lastCatalogAt = Date.now();
-        document.querySelectorAll('.card[data-id], .listItem[data-id]').forEach(function (card) {
-          var id = normalizeId(card.getAttribute('data-id'));
-          if (federatedIds.get(id) !== next.get(id)) {
-            card.removeAttribute('data-federation-badge');
-            card.querySelectorAll('.federation-badge-corner').forEach(function (badge) { badge.remove(); });
-          }
-        });
+        allCardsDirty = true;
         federatedIds = next;
         unavailableIds = offline;
         // Build the name list once per reply, not on every DOM mutation.
@@ -1148,23 +1142,8 @@
 
         clientSettingsLoaded = true;
 
-        // Cards are deliberately marked as processed even when the cloud is
-        // disabled, otherwise every DOM mutation would reconsider the same
-        // cards. If an administrator changes the setting in another tab,
-        // clear only federated card state and let the normal scanner reconcile
-        // it. This makes both enabling and disabling take effect without a
-        // full jellyfin-web reload.
         if (wasLoaded && previousValue !== showFederatedCloudBadges) {
-          document.querySelectorAll('.card[data-id],.listItem[data-id]').forEach(function (card) {
-            if (!federatedIds.has(normalizeId(card.getAttribute('data-id')))) {
-              return;
-            }
-
-            card.removeAttribute('data-federation-badge');
-            card.querySelectorAll('.federation-badge-corner').forEach(function (badge) {
-              badge.remove();
-            });
-          });
+          allCardsDirty = true;
           scheduleScan();
         }
       })
@@ -1194,21 +1173,38 @@
       .then(function (ids) {
         var next = new Set();
         (ids || []).forEach(function (id) { next.add(normalizeId(id)); });
-        if (epoch === sessionEpoch && currentUserIsAdmin) { sharingDisabledIds = next; }
+        if (epoch !== sessionEpoch || !currentUserIsAdmin) { return; }
+        if (next.size === sharingDisabledIds.size && Array.from(next).every(function (id) { return sharingDisabledIds.has(id); })) { return; }
+        sharingDisabledIds = next;
+        allCardsDirty = true;
+        scheduleScan();
       })
       .catch(function () {
         // Leave the previous set in place; try again on the next interval.
       });
   }
 
-  function badgeCard(el) {
-    var id = normalizeId(el.getAttribute('data-id'));
+  // Jellyfin can recycle the element for a different item or replace its
+  // artwork without replacing the outer card. Reconcile only that card.
+  function badgeCard(el, id) {
     var isFederated = !!id && federatedIds.has(id);
     // A federated item can never itself be re-shared onward (see
     // FederationPeerAccessService's remarks on the non-transitive guarantee),
     // so the two badges are mutually exclusive - no need to pick between them
     // on the same card.
     var isSharingDisabled = !isFederated && !!id && sharingDisabledIds.has(id);
+    var kind = isFederated && showFederatedCloudBadges ? 'cloud:' + federatedIds.get(id)
+      : isSharingDisabled ? 'private' : '';
+    var old = el.__fedCard;
+    if (!old || old.id !== id || old.kind !== kind) {
+      if (old || el.hasAttribute('data-federation-badge')) {
+        el.querySelectorAll('.federation-badge-corner,.federation-download-ring').forEach(function (node) { node.remove(); });
+      }
+      el.__fedCard = { id: id, kind: kind };
+    } else if (!kind) {
+      if (isFederated || activeDownloadsByItem.size) { updateDownloadRing(el, id); }
+      return;
+    }
 
     if (isFederated && !showFederatedCloudBadges) {
       el.setAttribute('data-federation-badge', '0');
@@ -1223,11 +1219,13 @@
       return;
     }
 
-    if (!el.querySelector('.federation-badge-corner')) {
+    var anchor = el.querySelector('.cardImageContainer, .listItemImage') || el;
+    var existing = el.querySelector('.federation-badge-corner');
+    if (existing && existing.parentNode !== anchor) { existing.remove(); existing = null; }
+    if (!existing) {
       // Anchor to the artwork, not the outer card. Card footers vary in height
       // across poster, landscape and list layouts; positioning against them is
       // what made the cloud visibly drift away from the image.
-      var anchor = el.querySelector('.cardImageContainer, .listItemImage') || el;
       if (window.getComputedStyle(anchor).position === 'static') {
         anchor.style.position = 'relative';
       }
@@ -1340,13 +1338,13 @@
     }
   }
 
-  // Re-applies ring state to every already-badged card on screen (badgeCard()
-  // itself only runs once per card, on first sight - see CARD_SELECTOR's
-  // :not([data-federation-badge]) - so a percentage that changes after that
-  // needs this separate sweep instead).
+  // Only a changed transfer list needs to revisit existing rings. New and
+  // recycled cards pick up the latest progress when their artwork arrives.
   function refreshDownloadRingsOnCards() {
-    document.querySelectorAll('.card[data-federation-badge="1"],.listItem[data-federation-badge="1"]').forEach(function (el) {
-      updateDownloadRing(el, normalizeId(el.getAttribute('data-id')));
+    if (document.visibilityState === 'hidden') { allCardsDirty = true; return; }
+    document.querySelectorAll(CARD_SELECTOR).forEach(function (el) {
+      var id = normalizeId(el.getAttribute('data-id'));
+      if (federatedIds.has(id) || activeDownloadsByItem.has(id)) { updateDownloadRing(el, id); }
     });
   }
 
@@ -1432,8 +1430,9 @@
         });
 
         nextDownloadCheck = next.size ? 0 : Date.now() + 60000;
+        var refreshRings = next.size || activeDownloadsByItem.size;
         activeDownloadsByItem = next;
-        refreshDownloadRingsOnCards();
+        if (refreshRings) { refreshDownloadRingsOnCards(); }
         updateDetailPageRing();
       })
       .catch(function () {
@@ -1895,7 +1894,8 @@
 
         sharingDisabledIds.add(normalizeId(itemId));
         setButtonState(button, 'done', 'Stopped sharing', 'Not shared with any friend');
-        refreshDownloadRingsOnCards();
+        allCardsDirty = true;
+        scheduleScan();
       })
       .catch(function () {
         setButtonState(button, 'error', 'Failed', 'Could not stop sharing this item');
@@ -1921,16 +1921,8 @@
 
         sharingDisabledIds.delete(normalizeId(itemId));
         setButtonState(button, 'done', 'Sharing', 'Shared per its existing per-friend settings');
-        document.querySelectorAll('.card[data-id],.listItem[data-id]').forEach(function (el) {
-          if (normalizeId(el.getAttribute('data-id')) === normalizeId(itemId)) {
-            var badge = el.querySelector('.federation-badge-corner');
-            if (badge) {
-              badge.remove();
-            }
-
-            el.setAttribute('data-federation-badge', '0');
-          }
-        });
+        allCardsDirty = true;
+        scheduleScan();
       })
       .catch(function () {
         setButtonState(button, 'error', 'Failed', 'Could not resume sharing this item');
@@ -2243,11 +2235,11 @@
   // so every federated title sprouted the icon three or four times over,
   // including in the middle of the hover controls. Restricting to the card
   // element itself gives exactly one badge per title.
-  var CARD_SELECTOR = [
-    '.card[data-id]:not([data-federation-badge])',
-    '.listItem[data-id]:not([data-federation-badge])'
-  ].join(',');
-
+  var CARD_SELECTOR = '.card[data-id], .listItem[data-id]';
+  var allCardsDirty = true;
+  var dirtyCards = new Set();
+  var dirtyContainers = new Set();
+  var lastRoute, lastViewer, lastOrigin, lastApi;
   var ORIGIN_STORAGE_KEY = 'federation-origin-filter';
   var ORIGIN_OTHER = 'Other servers';
 
@@ -2266,6 +2258,7 @@
     } catch (e) { /* sessionStorage unavailable */ }
 
     if (changed) {
+      allCardsDirty = true;
       firstPageOfEveryLibrary();
     }
   }
@@ -2385,13 +2378,25 @@
     // tabs already contain local titles with other copies on that server.
     var mode = originFilterActive() ? getOriginFilter() : 'all';
     var serverFiltered = (mode === 'friends' || mode.indexOf('friend:') === 0) && originServerFiltered();
-    document.querySelectorAll('.card[data-id], .listItem[data-id]').forEach(function (el) {
+    var full = allCardsDirty || mode !== lastOrigin;
+    lastOrigin = mode;
+    allCardsDirty = false;
+    var cards = full ? document.querySelectorAll(CARD_SELECTOR) : dirtyCards;
+    cards.forEach(function (el) {
+      if (!el.isConnected) { return; }
       var id = normalizeId(el.getAttribute('data-id'));
+      badgeCard(el, id);
+      if (!full && el.parentNode && el.parentNode.classList && el.parentNode.classList.contains('itemsContainer')) {
+        dirtyContainers.add(el.parentNode);
+      }
       var hide = unavailableIds.has(id) || (mode !== 'all' && !serverFiltered && originModeForCard(id) !== mode);
       el.classList.toggle('federation-origin-hidden', hide);
     });
 
-    document.querySelectorAll('.itemsContainer').forEach(function (container) {
+    dirtyCards.clear();
+    var containers = full ? document.querySelectorAll('.itemsContainer') : dirtyContainers;
+    containers.forEach(function (container) {
+      if (!container.isConnected) { return; }
       var empty = container.querySelector(':scope > .federation-origin-empty');
       if (mode === 'all') {
         if (empty) {
@@ -2412,6 +2417,7 @@
       if (!empty.textContent) { empty.textContent = 'No titles from this source in the current view.'; }
       empty.setAttribute('data-show', visibleCard ? '0' : '1');
     });
+    dirtyContainers.clear();
   }
 
   function joinQueryTag(existing, tag) {
@@ -3160,6 +3166,12 @@
   // End movie requests.
 
   function scan() {
+    lastApi = window.ApiClient;
+    if (lastRoute !== location.href || lastViewer !== currentUserId()) {
+      lastRoute = location.href;
+      lastViewer = currentUserId();
+      allCardsDirty = true;
+    }
     syncMovieRequests();
     if (!clientSettingsLoaded) {
       return;
@@ -3168,10 +3180,8 @@
     injectStyle();
     hookPlaybackOverlay();
     syncVideoCopyPickers();
-    document.querySelectorAll(CARD_SELECTOR).forEach(badgeCard);
     badgeDetailPage();
     renderEditions();
-    refreshDownloadRingsOnCards();
     updateDetailPageRing();
     renderOriginFilter();
     renderFriendRows(friendFavorites);
@@ -3508,16 +3518,99 @@
   }
 
   var scheduled = false;
-  function scheduleScan() {
-    if (scheduled) {
-      return;
-    }
-
+  var needsPageScan = false;
+  function queueFrame(page) {
+    needsPageScan = needsPageScan || page;
+    if (scheduled || document.visibilityState === 'hidden') { return; }
     scheduled = true;
     requestAnimationFrame(function () {
       scheduled = false;
-      scan();
+      if (!window.document || document.visibilityState === 'hidden') { return; }
+      var refresh = needsPageScan;
+      needsPageScan = false;
+      if (refresh) { scan(); }
+      else if (clientSettingsLoaded) { applyOriginVisibility(); }
     });
+  }
+
+  function scheduleScan() { queueFrame(true); }
+
+  function contextChanged() {
+    return lastApi !== window.ApiClient || lastRoute !== location.href || lastViewer !== currentUserId()
+      || lastOrigin !== (originFilterActive() ? getOriginFilter() : 'all');
+  }
+
+  var pageParts = '.page,.pageTabContent,.itemsContainer,.headerRight,.trackSelections,.itemMiscInfo-primary,.itemMiscInfo,' +
+    '.btnMoreCommands,.itemsViewSettingsContainer,.btnFilter,.padded-left.padded-right,.syncPlayGroupMenu,.playerStats,.playerStats-stats,' +
+    '.detailImageContainer,.itemDetailImage,.detailPageImageContainer,#homeTab,#favoritesTab';
+  var gridParts = CARD_SELECTOR + ',.itemsContainer';
+  function collectNode(el) {
+    if (el.classList.contains('itemsContainer')) { dirtyContainers.add(el); }
+    else { dirtyCards.add(el); }
+  }
+
+  function onPageMutations(records) {
+    if (!window.document) { return; }
+    if (document.visibilityState === 'hidden') {
+      allCardsDirty = true;
+      dirtyCards.clear();
+      dirtyContainers.clear();
+      return;
+    }
+    var refresh = contextChanged();
+    records.forEach(function (record) {
+      var parent = record.target;
+      if (record.type === 'attributes') {
+        if (parent.classList.contains('card') || parent.classList.contains('listItem')) {
+          if (record.attributeName === 'data-id' || !parent.__fedCard) { dirtyCards.add(parent); }
+        } else if (parent.matches('.page,.pageTabContent,.playerStats,#homeTab,#favoritesTab')) { refresh = true; }
+        return;
+      }
+      if (parent.classList.contains('itemsContainer') && record.removedNodes.length) { dirtyContainers.add(parent); }
+      if (record.removedNodes.length && parent.matches('.cardImageContainer,.listItemImage')) {
+        // The web client can repaint the inside of existing artwork.
+        var repainted = parent.closest(CARD_SELECTOR);
+        if (repainted) { dirtyCards.add(repainted); }
+      }
+      if (parent.closest('.trackSelections,.playerStats-stats,.syncPlayGroupMenu')) { refresh = true; }
+      record.addedNodes.forEach(function (node) {
+        if (node.nodeType !== 1) { return; }
+        if (node.matches(CARD_SELECTOR)) { dirtyCards.add(node); return; }
+        if (node.classList.contains('itemsContainer')) { dirtyContainers.add(node); }
+        if (node.childElementCount) { node.querySelectorAll(gridParts).forEach(collectNode); }
+        if (!refresh && (node.matches(pageParts) || (node.childElementCount && node.querySelector(pageParts)))) { refresh = true; }
+        if (node.matches('.cardImageContainer,.listItemImage') || (node.childElementCount && node.querySelector('.cardImageContainer,.listItemImage'))) {
+          var card = parent.closest(CARD_SELECTOR);
+          if (card) { dirtyCards.add(card); }
+        }
+      });
+      if (!refresh) {
+        refresh = Array.prototype.some.call(record.removedNodes, function (node) {
+          return node.nodeType === 1 && (node.matches(pageParts) || (node.childElementCount && node.querySelector(pageParts)));
+        });
+      }
+    });
+    if (refresh || dirtyCards.size || dirtyContainers.size) { queueFrame(refresh); }
+  }
+
+  // Route changes may use pushState without inserting elements. Keep
+  // time-based updates for visible feeds and playback independent of grids.
+  var nextMaintenance = Date.now() + 10000;
+  function checkVisiblePage() {
+    if (!window.document || document.visibilityState === 'hidden') { return; }
+    var now = Date.now();
+    if (contextChanged()) { scheduleScan(); return; }
+    if (connection.panel && !connection.pending && now >= connection.next) { injectPlaybackConnection(); }
+    if (now >= nextMaintenance) {
+      nextMaintenance = now + 10000;
+      syncMovieRequests();
+      if (editionView && now >= editionView.expires) { renderEditions(); }
+      [friendFavorites, friendPopular, friendLatest].forEach(function (feed) {
+        if (feed !== friendLatest || recentImports) {
+          if (!feed.request && (!feed.next || now >= feed.next)) { renderFriendRows(feed); }
+        }
+      });
+    }
   }
 
   // ---------------------------------------------------------------------
@@ -4643,7 +4736,8 @@
     catalogTag = '';
     clearFriendRows(friendFavorites);
     clearFriendRows(friendPopular);
-    document.querySelectorAll('.federation-source-tag,.federation-badge-corner,.federation-origin-filter').forEach(function (el) { el.remove(); });
+    allCardsDirty = true;
+    document.querySelectorAll('.federation-source-tag,.federation-badge-corner,.federation-origin-filter,.federation-download-ring').forEach(function (el) { el.remove(); });
     document.querySelectorAll('[data-federation-badge]').forEach(function (el) { el.removeAttribute('data-federation-badge'); });
     if (token) { loadSession(); }
     scheduleScan();
@@ -4652,7 +4746,11 @@
   loadSession();
   window.addEventListener('online', queueCatalogRefresh);
   document.addEventListener('visibilitychange', function () {
-    if (!document.hidden && Date.now() - lastCatalogAt > 15000) { queueCatalogRefresh(); }
+    if (document.visibilityState !== 'hidden') {
+      watchSession();
+      scheduleScan();
+      if (Date.now() - lastCatalogAt > 15000) { queueCatalogRefresh(); }
+    }
   });
   setInterval(function refreshCatalogIfVisible() {
     if (!document.hidden && getToken()) { return refreshFederatedIds(); }
@@ -4662,13 +4760,12 @@
 
   setInterval(refreshDownloadsList, 3000);
 
-  // jellyfin-web is a client-routed SPA (pushState navigation), which does
-  // not reliably fire DOM mutations synchronously with a route change - this
-  // catches detail-page navigation the MutationObserver below might miss.
-  setInterval(scheduleScan, 1500);
+  window.addEventListener('hashchange', scheduleScan);
+  window.addEventListener('popstate', scheduleScan);
+  setInterval(function scheduleScan() { checkVisiblePage(); }, 1500);
   setInterval(watchSession, 1000);
 
-  var observer = new MutationObserver(scheduleScan);
-  observer.observe(document.body, { childList: true, subtree: true });
+  var observer = new MutationObserver(onPageMutations);
+  observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-id', 'class'] });
 
 })();

@@ -27,7 +27,9 @@ public partial class FederationItemCache
     {
         lock (_saveGate)
         {
-            if (_closing || !ConsolidateDelta()) return false;
+            CheckSavedFiles();
+            if (_closing || _replaceBase || !ConsolidateDelta()) return false;
+            _syncCommit = null;
             return WriteSnapshot(recovered: false, checkpoint: true);
         }
     }

@@ -9,6 +9,8 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Logging;
+using Microsoft.EntityFrameworkCore;
+using Jellyfin.Database.Implementations;
 
 namespace Jellyfin.Plugin.Federation.Services
 {
@@ -40,6 +42,7 @@ namespace Jellyfin.Plugin.Federation.Services
             Jellyfin.Data.Enums.BaseItemKind.Book
         };
 
+        private readonly IDbContextFactory<JellyfinDbContext>? _database;
         private readonly ILibraryManager _libraryManager;
         private readonly IItemPersistenceService _itemPersistence;
         private readonly ILogger<FederationItemPersistenceService> _logger;
@@ -59,8 +62,10 @@ namespace Jellyfin.Plugin.Federation.Services
             IItemPersistenceService itemPersistence,
             FederationArtworkService? artworkService = null,
             FederationVisibilityService? visibility = null,
-            WatchProgressService? progress = null)
+            WatchProgressService? progress = null,
+            IDbContextFactory<JellyfinDbContext>? database = null)
         {
+            _database = database;
             _libraryManager = libraryManager;
             _itemPersistence = itemPersistence;
             _logger = logger;
@@ -587,7 +592,11 @@ namespace Jellyfin.Plugin.Federation.Services
                         && FirstEnabledSource(ep, config, offlineServerIds) != null)
                     .Select(x => x.Item.ParentId).ToHashSet();
                 var artworkCandidates = new List<(BaseItem Item, FederatedCacheEntry Entry)>();
-                foreach (var x in existing)
+                await foreach (var (x, streamPage) in ReconcileStreams.Pages(existing,
+                    row => !deletedIds.Contains(row.Item.Id) && row.Item is Video or MediaBrowser.Controller.Entities.Audio.Audio
+                        ? row.Item.Id : (Guid?)null,
+                    _database == null ? null : (ids, token) => ReconcileStreams.ReadAsync(_database, ids, token),
+                    _logger, cancellationToken).ConfigureAwait(false))
                 {
                     if (deletedIds.Contains(x.Item.Id))
                     {
@@ -752,28 +761,18 @@ namespace Jellyfin.Plugin.Federation.Services
                         changed = true;
                     }
 
-                    // Backfill for items created before real stream data was tracked
-                    // at all (see FederationLibraryManager.TryPersistMediaStreams), or
-                    // before a Plex source's video BitRate/HDR data or full audio
-                    // track list was captured. Plex's bulk section-listing endpoint
-                    // (what a sync used to rely on entirely) reports one combined
-                    // bitrate and one audio codec for the whole item and no color/
-                    // HDR information at all; ApplyMediaDetailsAsync now fetches each
-                    // item's own detail endpoint for the real per-stream breakdown,
-                    // but only for whatever gets (re-)persisted here - an item whose
-                    // streams were already saved under an earlier version keeps
-                    // whatever it has until one of these gaps is actually detected.
-                    // Only when actually missing something the cache now has, so
-                    // this doesn't re-save on every sync once it's already caught up.
-                    var storedStreams = x.Item.GetMediaStreams();
-                    var cachedStreams = playable?.MediaStreams
-                        ?? (ReferenceEquals(playable, entry.GetPrimarySource()) ? entry.Metadata.MediaStreams : null)
-                        ?? Array.Empty<MediaBrowser.Model.Entities.MediaStream>();
-                    if ((playable == null || !offlineServerIds.Contains(playable.ServerId))
-                        && !System.Text.Json.JsonSerializer.Serialize(storedStreams)
-                        .Equals(System.Text.Json.JsonSerializer.Serialize(cachedStreams), StringComparison.Ordinal))
+                    // Recheck the actual stored stream records on every pass. A
+                    // transient outage must never erase the last usable tracks.
+                    if (playable == null || !offlineServerIds.Contains(playable.ServerId))
                     {
-                        _federationManager.TryPersistMediaStreams(x.Item, entry);
+                        var cachedStreams = playable?.MediaStreams
+                            ?? (ReferenceEquals(playable, entry.GetPrimarySource()) ? entry.Metadata.MediaStreams : null)
+                            ?? Array.Empty<MediaStream>();
+                        var matches = streamPage != null && x.Item is Video or MediaBrowser.Controller.Entities.Audio.Audio
+                            ? ReconcileStreams.Same(streamPage[x.Item.Id], cachedStreams)
+                            : System.Text.Json.JsonSerializer.Serialize(x.Item.GetMediaStreams())
+                                .Equals(System.Text.Json.JsonSerializer.Serialize(cachedStreams), StringComparison.Ordinal);
+                        if (!matches) _federationManager.TryPersistMediaStreams(x.Item, entry);
                     }
 
                     var playbackContainer = playable?.Container
@@ -885,11 +884,6 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
 
                     itemParent.Children = null;
-                    var freshCount = libraryFolder.GetRecursiveChildren().Count(i => FederationLibraryManager.GetFederationKey(i) != null);
-                    _logger.LogInformation(
-                        "[Federation] Debug {Name}: after create, federated items now visible via GetRecursiveChildren={FreshCount}",
-                        mapping.LocalLibraryName,
-                        freshCount);
                 }
 
                 // Includes reachability-only reconciliations with no creations.

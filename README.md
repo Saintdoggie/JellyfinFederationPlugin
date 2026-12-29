@@ -10,7 +10,7 @@ show up in yours and play from their server, with no copying or syncing of files
 This is NOT true federation: it does not connect you to unknown public Jellyfin servers. You only
 connect with servers whose admins you send a friend request to (or accept one from).
 
-Current release: **1.5.0** for Jellyfin 12. [Download the release](https://github.com/CrankyVase/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
+Current release: **1.6.0** for Jellyfin 12. [Download the release](https://github.com/CrankyVase/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
 
 ## Get started
 
@@ -34,17 +34,23 @@ Starting with 1.4.0, the daily check compares the local import timestamp with th
 
 Upgrading from 1.3.0 can reuse compatible index entries. The first daily review of an older cache will fetch details once to establish local timestamps. No action is required.
 
+### Idle sync and browsing
+
+Version 1.6.0 checks the complete visible index and verifies local source membership before reusing a matching plan. After a successful sync the plugin can skip building a new cache snapshot while its tracked state and backing files stay unchanged. A restart, recovery, pending checkpoint, explicit save or a day since the last verification brings back the deep comparison. Edited catalogs still use the incremental storage path below.
+
+Jellyfin stream records are read in batches of up to 256 items. If a batch read fails or is unavailable, the plugin returns to individual checks. Missing stream data can still be repaired. Jellyfin Web updates added or recycled cards without revisiting the entire poster grid on every timer tick.
+
 ### Saving changes and backups
 
 For catalogs of at least 8 MiB, small changes can be stored in a single matching `.progress` file beside the JSON. This file can contain committed changes. Keep it with the JSON, including when using a custom cache location. Before a backup or downgrade, stop Jellyfin cleanly so the plugin can consolidate the latest changes into the JSON. If a stop was interrupted or consolidation failed, start and stop the current plugin normally before installing an older build. For a live backup, use a consistent filesystem snapshot of both files. Copying only the JSON can lose recent catalog changes.
 
 The plugin compares the serialized catalog with its base in bounded windows. It still reads the full base on an incremental save. Larger changes, failed comparisons and broad rebuilds use a full JSON replacement. A damaged change file is ignored and the previous JSON is retained for recovery.
 
-With two 1.5.0 peers, a warmed index page can send only the changed groups of 512 rows. The receiver checks the entire reconstructed page before using it. Older peers, new page sizes, cold caches and widespread changes use the existing full-page response. Both peers still check the index.
+With both peers on 1.5.0 or newer, a warmed index page can send only the changed groups of 512 rows. The receiver checks the entire reconstructed page before using it. Older peers, new page sizes, cold caches and widespread changes use the existing full-page response. Both peers still check the index.
 
 The built-in compressor works automatically. [Optional Rust and Blood compression and build instructions](native/blood/README.md) are available for Linux x64.
 
-### Upgrading to 1.5
+### Upgrading to 1.6
 
 Back up the Jellyfin configuration, database and Federation plugin data before upgrading. Install the new version, restart Jellyfin and check the last successful sync for each library. For rollback, stop Jellyfin and restore the previous plugin and matching backup together.
 
@@ -96,7 +102,7 @@ Open **Settings → Advanced** to search all settings.
 
 ## Requirements
 
-- Jellyfin 12.x for the current release (1.5.0, built for .NET 10).
+- Jellyfin 12.x for the current release (1.6.0, built for .NET 10).
 - Jellyfin 10.11.x: use 0.0.135 (the last 10.11 build). The 12.x plugin cannot load on 10.11.
 - Your server must be reachable by your friends (port forwarding to your own domain, or Tailscale
   with Funnel; the Friends tab helps set this up).
@@ -107,7 +113,7 @@ Open **Settings → Advanced** to search all settings.
    `https://raw.githubusercontent.com/CrankyVase/JellyfinFederationPlugin/master/manifest.json`
 2. Install the **Jellyfin Federation** plugin from the catalog.
 3. Restart Jellyfin, then open Dashboard → Plugins → Federation.
-4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-1.5.0.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
+4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-1.6.0.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
 
 Existing friend connections and settings are kept when you update. Plex settings and cached titles
 are also retained while the add-in is absent, but those sources cannot refresh or play until it is installed.

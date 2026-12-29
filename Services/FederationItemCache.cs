@@ -38,6 +38,30 @@ namespace Jellyfin.Plugin.Federation.Services
         private byte[]? _savedFingerprint;
         private DateTime _savedRefreshUtc;
 
+        // Only the sync coordinator may skip the deep check. Public SaveAsync
+        // still checks mutable DTOs even if no cache method was called.
+        internal TimeProvider SaveClock { get; set; } = TimeProvider.System;
+        private long _catalogRevision;
+        private SyncCommit? _syncCommit;
+        private bool _replaceBase;
+        private sealed record SyncCommit(long Revision, long Splits, long CheckedAt, FileStamp Base, FileStamp? Delta);
+        private readonly record struct FileStamp(long Length, DateTime ModifiedUtc);
+        private void CatalogChanged() => Interlocked.Increment(ref _catalogRevision);
+
+        private static FileStamp? Stamp(string path)
+        {
+            try
+            {
+                var file = new FileInfo(path);
+                return file.Exists ? new FileStamp(file.Length, file.LastWriteTimeUtc) : null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+        }
+
+        // Diagnostic counter for tests: incremented before copying the catalog,
+        // including validation passes that eventually decide not to write.
+        internal long SnapshotPasses { get; private set; }
+
         /// <summary>Where the cache is stored; empty until initialized.</summary>
         public string CacheFilePath => _cacheFilePath;
         private DateTime _lastRefreshUtc = DateTime.MinValue;
@@ -71,6 +95,8 @@ namespace Jellyfin.Plugin.Federation.Services
         public void Initialize(string cacheFilePath)
         {
             _cacheFilePath = cacheFilePath ?? string.Empty;
+            _syncCommit = null;
+            _replaceBase = false;
             _savedFingerprint = _baseFingerprint = null;
             _hasProgress = _hasDelta = _invalidDelta = _closing = false;
             LoadFromDisk();
@@ -314,6 +340,7 @@ namespace Jellyfin.Plugin.Federation.Services
             entry.ParentKey = parentKey;
             _remoteIndex[(serverId, remoteItemId)] = key;
             _lastRefreshUtc = DateTime.UtcNow;
+            CatalogChanged();
             return entry;
         }
 
@@ -425,6 +452,7 @@ namespace Jellyfin.Plugin.Federation.Services
             entry.ParentKey = parentKey;
             _remoteIndex[(serverId, remoteItemId)] = key;
             _lastRefreshUtc = DateTime.UtcNow;
+            CatalogChanged();
             return entry;
         }
 
@@ -460,10 +488,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 // a re-scrape. Prune exact sources, never an entire shared row.
                 // Even a seen copy is stale if a different key now owns it.
                 currentKey = entry.Key;
-                entry.PruneSources(serverId, stale);
+                if (entry.PruneSources(serverId, stale) != 0) CatalogChanged();
                 if (entry.SourceCount == 0 && _entries.TryRemove(kvp.Key, out _))
                 {
                     removed++;
+                    CatalogChanged();
                 }
             }
 
@@ -491,6 +520,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             RemoveStaleIndexEntries();
+            CatalogChanged();
         }
 
         /// <summary>
@@ -573,10 +603,12 @@ namespace Jellyfin.Plugin.Federation.Services
                 if (!string.Equals(rewritten, entry.ParentKey, StringComparison.Ordinal))
                 {
                     entry.ParentKey = rewritten;
+                    CatalogChanged();
                 }
             }
 
             RemoveStaleIndexEntries();
+            if (remapped > 0) CatalogChanged();
             return remapped;
         }
 
@@ -634,9 +666,16 @@ namespace Jellyfin.Plugin.Federation.Services
         public SyncIndexSnapshot? GetSyncIndex(string key)
             => _syncIndexes.TryGetValue(key, out var snapshot) ? snapshot : null;
 
-        public void SetSyncIndex(string key, SyncIndexSnapshot snapshot) => _syncIndexes[key] = snapshot;
+        public void SetSyncIndex(string key, SyncIndexSnapshot snapshot)
+        {
+            _syncIndexes[key] = snapshot;
+            CatalogChanged();
+        }
 
-        public void RemoveSyncIndex(string key) => _syncIndexes.TryRemove(key, out _);
+        public void RemoveSyncIndex(string key)
+        {
+            if (_syncIndexes.TryRemove(key, out _)) CatalogChanged();
+        }
 
         /// <summary>
         /// Whether <paramref name="mappingName"/> currently holds the given remote
@@ -663,19 +702,38 @@ namespace Jellyfin.Plugin.Federation.Services
 
         /// <summary>Every remote item id this mapping holds from one friend.</summary>
         public HashSet<Guid> RemoteIdsHeldFor(string mappingName, string serverId)
+            => CollectHeldIds(mappingName, serverId, null);
+
+        // For an ordinary refresh retain only the exceptions. A second pass
+        // for the exact denominator is needed only on a potential mass removal.
+        internal HashSet<Guid> CollectHeldIds(string mappingName, string serverId, HashSet<Guid>? except)
         {
             var ids = new HashSet<Guid>();
-            foreach (var entry in _entries.Values)
+            foreach (var (_, entry) in _entries)
             {
                 if (!entry.MappingName.Equals(mappingName, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
 
-                entry.CollectRemoteIds(serverId, ids);
+                entry.CollectRemoteIds(serverId, ids, except);
             }
 
             return ids;
+        }
+
+        // One pass across the cache replaces one complete walk per mapping
+        // and avoids allocating a source array for each title.
+        internal Dictionary<string, HashSet<string>> SourceServersByMapping()
+        {
+            var result = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (_, entry) in _entries)
+            {
+                if (!result.TryGetValue(entry.MappingName, out var servers))
+                    result[entry.MappingName] = servers = new(StringComparer.OrdinalIgnoreCase);
+                entry.CollectServerIds(servers);
+            }
+            return result;
         }
 
         public static string RemovalKey(string mappingName, string serverId) => mappingName + "|" + serverId;
@@ -687,11 +745,12 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             if (pending == null || (pending.Missing.Count == 0 && !pending.Approved))
             {
-                _pendingRemovals.TryRemove(key, out _);
+                if (_pendingRemovals.TryRemove(key, out _)) CatalogChanged();
             }
             else
             {
                 _pendingRemovals[key] = pending;
+                CatalogChanged();
             }
         }
 
@@ -704,6 +763,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             pending.Approved = true;
+            CatalogChanged();
             return true;
         }
 
@@ -715,6 +775,7 @@ namespace Jellyfin.Plugin.Federation.Services
             _aliases.Clear();
             _pendingRemovals.Clear();
             _lastRefreshUtc = DateTime.MinValue;
+            CatalogChanged();
         }
 
         // Only the final save of a full run can vouch for the entire catalog. A zero
@@ -730,18 +791,59 @@ namespace Jellyfin.Plugin.Federation.Services
                     s.State == FederationSyncStatus.Done && s.LastSuccessUtc >= started);
             }
 
-            return SaveCoreAsync(recovered);
+            return SaveSyncResultAsync(recovered);
         }
 
-        /// <summary>
-        /// Persists the cache to disk atomically (temp file + move).
-        /// </summary>
-        public Task SaveAsync(CancellationToken cancellationToken = default)
-            => SaveCoreAsync(recovered: false);
+        internal Task SaveAfterSelectedSyncAsync() => SaveSyncResultAsync(recovered: false);
 
-        private Task SaveCoreAsync(bool recovered)
+        // Keep the repair requirement across failed saves. An in-memory
+        // fingerprint cannot vouch for a file which changed independently.
+        private void CheckSavedFiles()
         {
-            lock (_saveGate) WriteSnapshot(recovered);
+            if (_syncCommit is { } prior &&
+                (Stamp(_cacheFilePath) != prior.Base || Stamp(ProgressPath) != prior.Delta))
+            {
+                _replaceBase = true;
+                _syncCommit = null;
+            }
+        }
+
+        private Task SaveSyncResultAsync(bool recovered)
+        {
+            lock (_saveGate)
+            {
+                // Capture before taking snapshots. A mutation during the save
+                // advances its revision and forces another check on the next pass.
+                long revision = Volatile.Read(ref _catalogRevision);
+                long splits = SplitRevision;
+                CheckSavedFiles();
+                var prior = _syncCommit;
+                if (prior != null && !recovered && !_recoveryPending && !_hasProgress && !_closing
+                    && prior.Revision == revision && prior.Splits == splits
+                    && SaveClock.GetElapsedTime(prior.CheckedAt) < TimeSpan.FromDays(1))
+                    return Task.CompletedTask;
+
+                _syncCommit = null;
+                if (WriteSnapshot(recovered) && !_hasProgress && !_recoveryPending
+                    && !_closing && Stamp(_cacheFilePath) is { } file)
+                {
+                    var delta = Stamp(ProgressPath);
+                    if (_hasDelta == delta.HasValue)
+                        _syncCommit = new(revision, splits, SaveClock.GetTimestamp(), file, delta);
+                }
+            }
+            return Task.CompletedTask;
+        }
+
+        /// <summary>Persists the cache to disk atomically, checking all mutable entries.</summary>
+        public Task SaveAsync(CancellationToken cancellationToken = default)
+        {
+            lock (_saveGate)
+            {
+                CheckSavedFiles();
+                _syncCommit = null;
+                WriteSnapshot(recovered: false);
+            }
             return Task.CompletedTask;
         }
 
@@ -760,6 +862,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     Directory.CreateDirectory(dir);
                 }
 
+                SnapshotPasses++;
                 // Sorted so the same content always serializes to the same bytes.
                 var snapshots = _entries.Values.Select(e => e.Snapshot()).ToList();
                 snapshots.Sort(static (a, b) => string.CompareOrdinal(a.Key, b.Key));
@@ -779,7 +882,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 // can stream straight to disk. If the clock is unchanged, compare
                 // the entire snapshot first: removals and index-only changes do
                 // not advance the timestamp. Never allocate one huge JSON buffer.
-                if (!_hasProgress && (!_hasDelta || File.Exists(ProgressPath)) && _savedFingerprint != null && payload.LastRefreshUtc == _savedRefreshUtc && File.Exists(_cacheFilePath)
+                if (!_replaceBase && !_hasProgress && (!_hasDelta || File.Exists(ProgressPath)) && _savedFingerprint != null && payload.LastRefreshUtc == _savedRefreshUtc && File.Exists(_cacheFilePath)
                     && SerializeSnapshot(payload, Stream.Null).AsSpan().SequenceEqual(_savedFingerprint))
                 {
                     _logger.LogDebug("[Federation] Cache unchanged; not rewriting {Path}", _cacheFilePath);
@@ -787,7 +890,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 var compact = checkpoint && !_closing && _baseFingerprint != null && File.Exists(_cacheFilePath);
-                var delta = !checkpoint && !recovered ? TrySaveDelta(payload) : null;
+                var delta = !_replaceBase && !checkpoint && !recovered ? TrySaveDelta(payload) : null;
                 var destination = compact || delta != null ? ProgressPath : _cacheFilePath;
                 byte[] fingerprint;
                 if (delta != null)
@@ -822,6 +925,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 _hasDelta = delta != null;
                 if (!compact && !_hasDelta)
                 {
+                    _replaceBase = false;
                     _baseFingerprint = fingerprint;
                     try { File.Delete(ProgressPath); }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -1281,12 +1385,22 @@ namespace Jellyfin.Plugin.Federation.Services
             }
         }
 
-        internal void CollectRemoteIds(string serverId, HashSet<Guid> ids)
+        internal void CollectRemoteIds(string serverId, HashSet<Guid> ids, HashSet<Guid>? except)
         {
             lock (_sync)
             {
                 foreach (var source in Sources)
-                    if (source.ServerId == serverId) ids.Add(source.RemoteItemId);
+                    if (source.ServerId == serverId && except?.Contains(source.RemoteItemId) != true)
+                        ids.Add(source.RemoteItemId);
+            }
+        }
+
+        internal void CollectServerIds(HashSet<string> ids)
+        {
+            lock (_sync)
+            {
+                foreach (var source in Sources)
+                    if (!string.IsNullOrEmpty(source.ServerId)) ids.Add(source.ServerId);
             }
         }
 
