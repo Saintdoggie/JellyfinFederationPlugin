@@ -1505,7 +1505,12 @@ namespace Jellyfin.Plugin.Federation.Services
                 var existing = Sources.FirstOrDefault(s => s.ServerId == serverId && s.RemoteItemId == remoteItemId);
                 if (existing != null)
                 {
-                    existing.Priority = serverPriority;
+                    if (existing.Priority != serverPriority)
+                    {
+                        existing.Priority = serverPriority;
+                        ReSortSources();
+                    }
+
                     return;
                 }
 

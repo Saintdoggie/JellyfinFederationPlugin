@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Jellyfin.Plugin.Federation.Configuration;
 using Jellyfin.Plugin.Federation.Services;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
@@ -81,5 +82,33 @@ public class FederationCacheDedupTests
         var entry = cache.GetAllEntries().Single();
         Assert.Equal("lowPrioServer", entry.GetPrimarySource()?.ServerId);
         Assert.Equal(idLow, entry.GetPrimarySource()?.RemoteItemId);
+    }
+
+    [Theory]
+    [InlineData(1, -1, "b")]
+    [InlineData(-1, 1, "a")]
+    [InlineData(-1, 0, "a")] // Equal priorities use server id order.
+    public void ExistingCopyPriorityChangeUpdatesPrimaryAndPlaybackOrder(int before, int after, string preferred)
+    {
+        var cache = CreateCache();
+        var a = new RemoteServer { Id = "a", Enabled = true };
+        var b = new RemoteServer { Id = "b", Enabled = true, Priority = before };
+        var config = new PluginConfiguration { RemoteServers = [a, b], SmartSourceSelection = false };
+        var copyId = Guid.NewGuid();
+        FederatedCacheEntry RefreshB() => cache.UpsertByProviderId("Movies", "imdb", "tt1",
+            MakeItem("Movie", imdb: "tt1"), b.Id, copyId, b.Priority, "Movie");
+
+        var entry = cache.UpsertByProviderId("Movies", "imdb", "tt1",
+            MakeItem("Movie", imdb: "tt1"), a.Id, Guid.NewGuid(), a.Priority, "Movie");
+        Assert.Same(entry, RefreshB());
+        Assert.NotEqual(preferred, entry.GetPrimarySource()?.ServerId);
+
+        b.Priority = after;
+        Assert.Same(entry, RefreshB());
+        Assert.Equal(2, entry.GetSourcesSnapshot().Length);
+        Assert.Equal(preferred, entry.GetPrimarySource()?.ServerId);
+        Assert.Equal(preferred, FederationItemPersistenceService.FirstEnabledSource(entry, config)?.ServerId);
+        config.RemoteServers.Single(s => s.Id == preferred).Enabled = false;
+        Assert.Equal(preferred == "a" ? "b" : "a", FederationItemPersistenceService.FirstEnabledSource(entry, config)?.ServerId);
     }
 }
