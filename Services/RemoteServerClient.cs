@@ -38,9 +38,8 @@ namespace Jellyfin.Plugin.Federation.Services
         // resume, player re-requesting PlaybackInfo seconds apart, seeking back
         // into the same session) while staying short enough that a remote-side
         // library rescan or sharing-scope change is picked up within minutes.
-        private static readonly ConcurrentDictionary<string, (DateTime Expires, PlaybackInfoResponse Response)> PlaybackInfoCache = new();
+        private static readonly PlaybackMetadataCache PlaybackInfoCache = new();
         private static readonly TimeSpan PlaybackInfoCacheTtl = TimeSpan.FromMinutes(15);
-        private static readonly PlaybackRequestGate PlaybackInfoRequests = new();
 
         // Same rationale as PlaybackInfoCache above (a client is constructed per
         // call, so this has to be static to survive between them). Keeps one sync
@@ -997,6 +996,8 @@ namespace Jellyfin.Plugin.Federation.Services
             string? localActingUserId = null,
             string? localActingUserName = null)
         {
+            PlaybackMetadataCache.Slot? slot = null;
+            bool entered = false;
             try
             {
                 // userId is unused under the scoped-federation-token model - kept
@@ -1005,18 +1006,20 @@ namespace Jellyfin.Plugin.Federation.Services
                 // Metadata is authorized per viewer. Keep credentials/addresses in
                 // the identity too so reconfiguration cannot reuse an old response.
                 // Hash structured values; never put a raw credential in a cache key.
-                var identity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-                    JsonSerializer.Serialize(new[] { _binding.Fingerprint, localActingUserId ?? string.Empty }))));
-                var cacheKey = $"{_binding.ServerId}:{identity}:{itemId}";
-                using var lease = await PlaybackInfoRequests.EnterAsync(cacheKey, cancellationToken).ConfigureAwait(false);
+                var identity = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+                    new[] { _binding.Fingerprint, localActingUserId ?? string.Empty })));
+                slot = PlaybackInfoCache.Acquire(_binding.ServerId, itemId, identity);
+                await slot.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                entered = true;
+                if (slot.Retired) return null;
                 // A standalone client can still probe the peer without a plugin
                 // configuration, but it must not reuse a detached grant's metadata.
                 var current = CurrentPairing;
                 if (!current && Plugin.Instance != null) return null;
-                if (current && PlaybackInfoCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTime.UtcNow)
+                if (current && slot.Response != null && slot.Expires > DateTime.UtcNow)
                 {
                     _logger.LogDebug("[Federation] Using cached playback info for item {ItemId} from {ServerName}", itemId, _server.Name);
-                    return cached.Response;
+                    return slot.Retired ? null : slot.Response;
                 }
 
                 var url = $"/Plugins/Federation/Peer/PlaybackInfo/{itemId}";
@@ -1035,10 +1038,11 @@ namespace Jellyfin.Plugin.Federation.Services
                     _server.Name,
                     playbackInfo?.MediaSources?.Count ?? 0);
 
-                if (!CurrentPairing) return null;
+                if (!CurrentPairing || slot.Retired) return null;
                 if (playbackInfo != null && (playbackInfo.MediaSources?.Count ?? 0) > 0)
                 {
-                    PlaybackInfoCache[cacheKey] = (DateTime.UtcNow + PlaybackInfoCacheTtl, playbackInfo);
+                    slot.Expires = DateTime.UtcNow + PlaybackInfoCacheTtl;
+                    slot.Response = playbackInfo;
                 }
 
                 if ((playbackInfo?.MediaSources?.Count ?? 0) == 0)
@@ -1055,14 +1059,26 @@ namespace Jellyfin.Plugin.Federation.Services
                         playbackInfo?.ErrorCode ?? "(none)");
                 }
 
-                return playbackInfo;
+                return slot.Retired ? null : playbackInfo;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return null;
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error getting playback info for item {ItemId} from remote server {ServerName}", itemId, _server.Name);
                 return null;
             }
+            finally
+            {
+                if (entered) slot!.Gate.Release();
+                if (slot != null) PlaybackInfoCache.Release(slot);
+            }
         }
+
+        internal static void InvalidatePlaybackInfo(string serverId, IEnumerable<Guid> remoteItemIds)
+            => PlaybackInfoCache.Invalidate(serverId, remoteItemIds);
 
         /// <summary>
         /// Gets system information from the remote server.
@@ -2007,10 +2023,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var prefix = serverId + ":";
-            foreach (var key in PlaybackInfoCache.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
-            {
-                PlaybackInfoCache.TryRemove(key, out _);
-            }
+            PlaybackInfoCache.Invalidate(serverId);
 
             foreach (var key in UserSessionTokenCache.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
             {
