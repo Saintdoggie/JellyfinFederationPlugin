@@ -170,6 +170,17 @@ def smoke():
         def movies(url, headers):
             return qa.request(url, '/Items?Recursive=true&IncludeItemTypes=Movie&Fields=MediaSources,MediaStreams', headers)['Items']
         native = qa.wait_for(lambda: movies(source_base, source_admin), 'Source did not scan media')[0]
+        stage = 'dashboard response caching'
+        for endpoint in ('Configuration', 'Sync/Status', 'Servers', 'NowWatching', 'Logs'):
+            route = '/Plugins/Federation/' + endpoint
+            qa.request(base, route, viewer, expected=403, raw=True)
+            headers, _ = qa.request(base, route, admin, raw=True)
+            normalized = {k.lower(): v.lower() for k, v in headers.items()}
+            qa.check('no-store' in normalized.get('cache-control', '') and 'private' in normalized.get('cache-control', ''),
+                     f'{endpoint} did not opt out of caching')
+            qa.check(normalized.get('referrer-policy') == 'no-referrer'
+                     and normalized.get('x-content-type-options') == 'nosniff', f'Missing dashboard headers on {endpoint}')
+        print('PRIVACY PASS: five admin endpoints denied viewers and returned private no-store responses for admins', flush=True)
         stage = 'actual friendship and catalog'
         sent = qa.request(base, '/Plugins/Federation/Friends/Send', admin, {'Url':f'http://{names[0]}:8096'})
         qa.check(sent['success'], 'Friend request failed')

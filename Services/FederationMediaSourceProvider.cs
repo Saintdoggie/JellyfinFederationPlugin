@@ -1013,6 +1013,15 @@ namespace Jellyfin.Plugin.Federation.Services
 
                         var sourcePath = direct && !RemoteServerClient.IsLinkedOriginal(src, userId) ? VersionPath(path, server, remote, entry.ItemType == "Audio") : path;
                         var advertised = DescribeDeliveredSource(server, sourcePath, remote, entry.ItemType);
+                        // The integrated Android player treats raw Http originals as
+                        // HLS. A selected friend version of a local movie needs the
+                        // same authenticated static route as an imported movie.
+                        var reachable = !direct || PlayerReach.PlayerCanOpen(sourcePath, context.Connection.RemoteIpAddress);
+                        var androidOriginal = profile != null && direct && reachable && isPick
+                            && !RemoteServerClient.IsLinkedOriginal(src, userId)
+                            && SourceOverageBitrate(server, remote) == 0
+                            && DevicePlayFit.Evaluate(profile, remote.Container, remote.MediaStreams, language).Fit == PlayFit.Direct
+                            && NativeClientPlaybackPath.TryAndroidOriginal(context, nativeIdentity.Client, sourceId, sourcePath);
                         sources.Add(new MediaSourceInfo
                         {
                             Id = sourceId,
@@ -1027,8 +1036,8 @@ namespace Jellyfin.Plugin.Federation.Services
                                 FederationPlaybackProfileFilter.Get(context),
                                 advertised.MediaStreams ?? new List<MediaStream>(),
                                 authorization?.User?.AudioLanguagePreference, advertised.Container).ToList(),
-                            SupportsDirectPlay = NativeClientCapabilities.SupportsRawHttpDirectPlay(context.Request, nativeIdentity.Client, nativeIdentity.Device)
-                                && (!direct || PlayerReach.PlayerCanOpen(sourcePath, context.Connection.RemoteIpAddress)),
+                            SupportsDirectPlay = androidOriginal || (reachable
+                                && NativeClientCapabilities.SupportsRawHttpDirectPlay(context.Request, nativeIdentity.Client, nativeIdentity.Device)),
                             SupportsDirectStream = true,
                             SupportsTranscoding = false,
                             SupportsProbing = false,

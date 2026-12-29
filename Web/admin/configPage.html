@@ -1628,6 +1628,9 @@
                     // the panel starts collapsed so the Friends list reads as a plain
                     // roster until an admin asks to manage someone.
                     var expandedFriends = {};
+                    var serverWrites = new Map();
+                    var configRead = null;
+                    var waitingConfigOwner = null;
 
                     // This server's own real libraries (never the virtual ones this
                     // plugin provisions), for the per-friend sharing picker. Loaded
@@ -1708,31 +1711,54 @@
 
                     function getToken() {
                         try {
+                            // An available client is authoritative even when it reports sign-out.
+                            // Consult saved credentials only during startup, before the client exists.
                             if (window.ApiClient && typeof window.ApiClient.accessToken === 'function') {
-                                var t = window.ApiClient.accessToken();
-                                if (t) {
-                                    return t;
+                                return window.ApiClient.accessToken() || null;
+                            }
+                            var base = apiBase;
+                            var target = new URL(base);
+                            var servers = JSON.parse(localStorage.getItem('jellyfin_credentials') || '{}').Servers || [];
+                            var match = null;
+                            for (var i = 0; i < servers.length; i++) {
+                                var s = servers[i];
+                                if (!s || !s.AccessToken) { continue; }
+                                var addresses = [s.Url, s.ManualAddress, s.LocalAddress, s.RemoteAddress];
+                                for (var a = 0; a < addresses.length; a++) {
+                                    if (!addresses[a]) { continue; }
+                                    var candidate;
+                                    try { candidate = new URL(addresses[a]); } catch (e) { continue; }
+                                    if (candidate.origin === target.origin && !candidate.username && !candidate.password
+                                            && candidate.pathname.replace(/\/+$/, '') === target.pathname.replace(/\/+$/, '')) {
+                                        if (match && match !== s.AccessToken) { return null; }
+                                        match = s.AccessToken;
+                                    }
                                 }
                             }
-                        } catch (e) { /* fall through to credentials store */ }
+                            return match;
+                        } catch (e) { return null; }
+                    }
 
-                        try {
-                            var creds = JSON.parse(localStorage.getItem('jellyfin_credentials') || '{}');
-                            var servers = creds.Servers || [];
-                            var origin = window.location.origin.replace(/\/+$/, '');
-                            var i, s;
-                            for (i = 0; i < servers.length; i++) {
-                                s = servers[i];
-                                if (s && s.AccessToken && s.Url && String(s.Url).replace(/\/+$/, '') === apiBase) {
-                                    return s.AccessToken;
-                                }
-                            }
-                        } catch (e) { /* no token available */ }
-
-                        return null;
+                    var dashboardOwner = null;
+                    function dashboardActive() {
+                        if (!dashboardOwner) { return true; }
+                        if (currentServerEditor(dashboardOwner)) { return true; }
+                        // A retained SPA page can survive a change of user or server.
+                        // Do not expose the previous dashboard or send its pending edits.
+                        if (activePage && !activePage.querySelector('.fed-session-changed')) {
+                            var content = activePage.querySelector('.content-primary');
+                            if (content) { content.hidden = true; content.inert = true; content.style.display = 'none'; }
+                            var notice = document.createElement('p');
+                            notice.className = 'fed-session-changed';
+                            notice.setAttribute('role', 'alert');
+                            notice.textContent = 'Your Jellyfin sign-in or server changed. Reload this page to open Federation for the current account.';
+                            activePage.appendChild(notice);
+                        }
+                        return false;
                     }
 
                     function fedFetch(path, options) {
+                        if (!dashboardActive()) { return Promise.reject(new Error('Jellyfin session changed. Reload this page.')); }
                         options = options || {};
                         var headers = {};
                         if (options.headers) {
@@ -1753,7 +1779,12 @@
                         }
 
                         options.headers = headers;
+                        options.cache = 'no-store';
+                        var requestOwner = dashboardOwner;
                         return fetch(apiBase + path, options).then(function (r) {
+                            if (requestOwner && (requestOwner !== dashboardOwner || !dashboardActive())) {
+                                throw new Error('Jellyfin session changed. Reload this page.');
+                            }
                             if (r.status === 401 || r.status === 403) {
                                 throw new Error('Not authorized. Open this page from the Jellyfin dashboard while logged in as an administrator.');
                             }
@@ -3622,7 +3653,11 @@
                                     html += renderRemoteUserAccessBlock(server);
                                 } else {
                                     html += '<div class="fed-friend-section">';
-                                    html += renderFriendAdvanced(server, i);
+                                    // A roster refresh can move this row during a save.
+                                    var edit = serverWrites.get(server.Id);
+                                    var draft = edit && (edit.next || edit.active);
+                                    html += renderFriendAdvanced(draft && currentServerEditor(edit.owner)
+                                        ? Object.assign({}, server, draft.body) : server, i);
                                     html += '<div class="fed-inline fed-actions">';
                                     html += '<button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="test-server" data-i="' + i + '">Check connection</button>';
                                     if (!server.Kind) {
@@ -4272,6 +4307,9 @@
                             return;
                         }
 
+                        clearTimeout(st._fedFadeTimer);
+                        st._fedProbe = null;
+                        st.removeAttribute('data-fed-transient');
                         st.style.display = 'block';
                         st.className = 'fed-srvstatus fed-srvstatus-' + kind;
                         st.innerHTML = msg;
@@ -4303,68 +4341,165 @@
                         }, 2500);
                     }
 
-                    function toggleThroughFriend(i) {
-                        var server = currentConfig.RemoteServers[i];
-                        if (!server) { return; }
-                        var body = JSON.parse(JSON.stringify(server));
-                        body.Enabled = server.Enabled === false;
-                        fedFetch('/Plugins/Federation/Servers/' + encodeURIComponent(server.Id) + '?setEnabled=' + body.Enabled, { method: 'PUT', body: JSON.stringify(body) })
-                        .then(function (r) { return readJson(r); })
-                        .then(function () { server.Enabled = body.Enabled; renderFriends(); })
-                        .catch(function () { showError('Could not switch ' + (server.Name || 'this friend') + (body.Enabled ? ' on.' : ' off.')); });
+                    function serverEditor() {
+                        var api = window.ApiClient;
+                        try {
+                            var address = api && typeof api.serverAddress === 'function' && api.serverAddress();
+                            return { page: activePage, token: getToken(),
+                                user: api && typeof api.getCurrentUserId === 'function' ? api.getCurrentUserId() : null,
+                                base: address ? address.replace(/\/+$/, '') : apiBase };
+                        } catch (e) { return { page: null }; }
                     }
 
-                    function saveServerDetails(i, silent, setEnabled) {
-                        var server = collectServer(i);
-                        if (!server.Url && currentConfig.RemoteServers[i].Kind !== 3) {
-                            return Promise.resolve();
+                    function currentServerEditor(owner) {
+                        var now = serverEditor();
+                        return owner.page && owner.page === now.page && owner.page.isConnected
+                            && owner.token === now.token && owner.user === now.user && owner.base === now.base && now.base === apiBase;
+                    }
+
+                    function serverIndex(id) {
+                        return currentConfig.RemoteServers.findIndex(function (row) { return row.Id === id; });
+                    }
+
+                    // Only collectServer's editable fields belong to this PUT.
+                    // Enabled is a separate explicit decision, never an implied
+                    // side effect of a name, priority or quality edit.
+                    function confirmedDetails(job) {
+                        var fields = Object.assign({}, job.body);
+                        delete fields.ApiKey;
+                        delete fields.Id;
+                        if (!job.setEnabled) { delete fields.Enabled; }
+                        return fields;
+                    }
+
+                    function drainServerWrite(edit) {
+                        if (edit.active || !edit.next || configSaving) { return; }
+                        var id = edit.id;
+                        function currentIndex() {
+                            if (serverWrites.get(id) !== edit || !currentServerEditor(edit.owner)) { return -1; }
+                            var index = serverIndex(id);
+                            return index >= 0 && currentConfig.RemoteServers[index].Kind === edit.kind ? index : -1;
                         }
-
-                        return fedFetch('/Plugins/Federation/Servers/' + encodeURIComponent(server.Id) + (setEnabled ? '?setEnabled=' + server.Enabled : ''), {
-                            method: 'PUT',
-                            body: JSON.stringify(server)
-                        })
-                        .then(function (r) {
-                            return readJson(r);
-                        })
-                        .then(function () {
-                            var s = currentConfig.RemoteServers[i];
-                            if (s.Enabled !== server.Enabled || s.Url !== server.Url) { fedHealth.reload(); }
-                            s.Name = server.Name;
-                            s.Url = server.Url;
-                            s.UserId = server.UserId;
-                            s.Enabled = server.Enabled;
-                            s.StreamingMode = server.StreamingMode;
-                            s.Priority = server.Priority;
-                            s.RequireApiKeyForImages = server.RequireApiKeyForImages;
-                            s.WanCapMode = server.WanCapMode;
-                            s.WanMaxBitrateMbps = server.WanMaxBitrateMbps;
-                            s.WanMaxHeight = server.WanMaxHeight;
-
-                            if (silent) {
-                                // "silent" only means "don't show a wordy confirmation" -
-                                // a failure below is never swallowed. Autosave that fails
-                                // without telling anyone is exactly how this page has lost
-                                // edits before, so a quiet success still gets a brief flash.
-                                flashServerSaved(i);
+                        var index = currentIndex();
+                        if (index < 0) {
+                            if (serverWrites.get(id) === edit) { serverWrites.delete(id); }
+                            return;
+                        }
+                        var job = edit.active = edit.next;
+                        edit.next = null;
+                        setServerStatus(index, 'Saving…', 'info');
+                        var suffix = job.setEnabled ? '?setEnabled=' + job.body.Enabled : '';
+                        fedFetch('/Plugins/Federation/Servers/' + encodeURIComponent(id) + suffix, {
+                            method: 'PUT', body: JSON.stringify(job.body)
+                        }).then(readJson).then(function (result) {
+                            if (result.success === false) { throw new Error(result.message || 'Server update failed'); }
+                            var i = currentIndex();
+                            if (i < 0) { return; }
+                            var row = currentConfig.RemoteServers[i];
+                            var fields = confirmedDetails(job);
+                            var recheck = row.Url !== fields.Url || (job.setEnabled && row.Enabled !== fields.Enabled);
+                            Object.assign(row, fields);
+                            // A GET that was sent before our acknowledgement may
+                            // contain the old values, even when it returns later.
+                            if (configRead) {
+                                configRead.ack.set(id, Object.assign({}, configRead.ack.get(id), fields));
                             }
-                        })
-                        .catch(function (e) {
-                            setServerStatus(i, 'Save failed: ' + escapeHtml(e.message), 'err');
+                            if (recheck) { fedHealth.reload(); }
+                            if (!edit.next) {
+                                if (edit.through) { renderFriends(); }
+                                else {
+                                    var status = q('#fedSrvStatus' + i);
+                                    if (!status) { return; }
+                                    var card = status.closest('.fed-server');
+                                    var heading = card.querySelector('.fed-server-head');
+                                    card.classList.toggle('fed-server-off', row.Enabled === false);
+                                    if (row.Enabled !== false) {
+                                        card.querySelectorAll('.fed-offnote,.fed-pill-off').forEach(function (node) { node.remove(); });
+                                    }
+                                    heading.querySelector('strong').textContent = row.Name || row.Url || 'Friend';
+                                    var address = heading.querySelector('.fed-server-url');
+                                    if (address) { address.textContent = row.Url || ''; }
+                                    renderFriendHealth();
+                                    renderDisabledWarning();
+                                }
+                                if (edit.error) { setServerStatus(i, edit.error, 'err'); }
+                                else { flashServerSaved(i); }
+                                loadStatus();
+                            }
+                        }).catch(function (err) {
+                            var i = currentIndex();
+                            if (i < 0) { return; }
+                            // If a switch failed, a later ordinary edit cannot
+                            // perform it or claim it succeeded.
+                            if (job.setEnabled && !(edit.next && edit.next.setEnabled)) {
+                                var enabled = currentConfig.RemoteServers[i].Enabled !== false;
+                                var toggle = q('.fedSrvEnabled[data-i="' + i + '"]');
+                                if (toggle) { toggle.checked = enabled; }
+                                if (edit.next) { edit.next.body.Enabled = enabled; }
+                                edit.error = 'Server switch failed. Check the connection and try again.';
+                            }
+                            if (!edit.next) { setServerStatus(i, 'Save failed: ' + escapeHtml(err.message), 'err'); }
+                        }).finally(function () {
+                            if (serverWrites.get(id) !== edit) { return; }
+                            edit.active = null;
+                            if (edit.next && currentIndex() >= 0) { drainServerWrite(edit); }
+                            else { serverWrites.delete(id); }
+                            resumeConfigSave();
                         });
+                    }
+
+                    function resumeConfigSave() {
+                        if (waitingConfigOwner && !serverWrites.size && !configSaving) {
+                            var owner = waitingConfigOwner;
+                            waitingConfigOwner = null;
+                            if (currentServerEditor(owner)) { saveConfiguration(); }
+                        }
+                    }
+
+                    function saveServerDetails(i, setEnabled, through) {
+                        var saved = currentConfig.RemoteServers[i];
+                        if (!saved || !saved.Id) { return; }
+                        var owner = serverEditor();
+                        if (!owner.token || !currentServerEditor(owner)) { return; }
+                        var id = saved.Id;
+                        var edit = serverWrites.get(id);
+                        if (edit && !currentServerEditor(edit.owner)) { return; }
+                        var body = collectServer(i);
+                        if (!body.Url && saved.Kind !== 3) {
+                            if (edit) { edit.error = 'Enter a server address to save changes.'; }
+                            setServerStatus(i, 'Enter a server address to save changes.', 'err');
+                            return;
+                        }
+                        if (!edit) {
+                            edit = { id: id, kind: saved.Kind, through: through, owner: owner };
+                            serverWrites.set(id, edit);
+                        }
+                        if (through) {
+                            var previous = edit.next || edit.active;
+                            body.Enabled = previous ? !previous.body.Enabled : saved.Enabled === false;
+                        }
+                        if (setEnabled || edit.error === 'Enter a server address to save changes.') { edit.error = null; }
+                        edit.next = { body: body, setEnabled: setEnabled || !!(edit.next && edit.next.setEnabled) };
+                        setServerStatus(i, 'Saving…', 'info');
+                        drainServerWrite(edit);
                     }
 
                     function testServer(i) {
                         setServerDot(i, 'unknown');
                         setServerStatus(i, 'Checking connection…', 'info');
                         var server = collectServer(i);
+                        var owner = serverEditor();
+                        var probe = q('#fedSrvStatus' + i)._fedProbe = {};
                         fedFetch('/Plugins/Federation/TestServer', {
                             method: 'POST',
                             body: JSON.stringify(server)
                         })
                         .then(function (r) { return readJson(r); })
                         .then(function (res) {
-                            var configured = currentConfig.RemoteServers[i] || {};
+                            i = serverIndex(server.Id);
+                            if (i < 0 || !currentServerEditor(owner) || !q('#fedSrvStatus' + i)
+                                || q('#fedSrvStatus' + i)._fedProbe !== probe) { return; }
+                            var configured = currentConfig.RemoteServers[i];
                             if (configured.Kind !== 0 && configured.Kind !== 2) {
                                 if (isUnsupportedPlexProvider(res)) {
                                     externalProviderState[server.Id] = 'unavailable';
@@ -4393,6 +4528,9 @@
                             }
                         })
                         .catch(function (e) {
+                            i = serverIndex(server.Id);
+                            if (i < 0 || !currentServerEditor(owner) || !q('#fedSrvStatus' + i)
+                                || q('#fedSrvStatus' + i)._fedProbe !== probe) { return; }
                             setServerDot(i, 'err');
                             setServerStatus(i, 'Error: ' + escapeHtml(e.message), 'err');
                         });
@@ -8143,7 +8281,7 @@
                     /* sync-status:start */
                     function nextStep(status, sync, dirty, configured) {
                         if (dirty) { return ['save', 'Your library choices have changed.', 'Review changes']; }
-                        var libs = sync && sync.libraries || [];
+                        var libs = currentRunLibraries(sync);
                         if (sync && sync.running) { return ['progress', 'You can leave this page while Jellyfin syncs.', 'View progress']; }
                         if (libs.some(function (lib) { return lib.state === 'failed' || lib.heldRemovals > 0; })) {
                             return ['progress', 'Some libraries need your attention.', 'Review libraries'];
@@ -8151,7 +8289,7 @@
                         if (!status) { return null; }
                         if (status.totalServers === 0) { return ['connect', 'Start with a friend’s server address. You choose what to share.', 'Connect a friend']; }
                         if (status.activeServers === 0) { return ['friends', 'All your connections are disabled.', 'Manage friends']; }
-                        if (!configured && !libs.length) { return ['pick', 'Connected. Choose what to add to Jellyfin.', 'Choose libraries']; }
+                        if (!configured && !(sync && sync.libraries && sync.libraries.length)) { return ['pick', 'Connected. Choose what to add to Jellyfin.', 'Choose libraries']; }
                         return null;
                     }
 
@@ -8170,7 +8308,7 @@
 
                     // Plain-language state of one friend library: what it is doing,
                     // what it found up front, and how the last attempt ended.
-                    function describeLibrarySync(lib, now) {
+                    function describeLibrarySync(lib, now, running) {
                         var label;
                         var tone = 'busy';
                         var progress = null;
@@ -8205,18 +8343,20 @@
                                 tone = 'bad';
                                 break;
                             default:
-                                label = lib.lastSuccessUtc ? 'Waiting · last synced ' + syncTimeAgo(lib.lastSuccessUtc, now) : 'Waiting for the next sync';
+                                label = running ? 'Queued for this sync'
+                                    : lib.lastSuccessUtc ? 'Waiting · last synced ' + syncTimeAgo(lib.lastSuccessUtc, now) : 'Waiting for the next sync';
                         }
 
                         var facts = [];
                         var total = lib.total != null ? lib.total : lib.lastTotal;
-                        if (total != null) { facts.push(syncCount(total) + ' items'); }
+                        if (total != null) { facts.push(syncCount(total) + (total === 1 ? ' item' : ' items')); }
                         var finished = lib.state === 'done' || lib.state === 'saving';
                         if (lib.reused || lib.state === 'checking' || lib.state === 'waiting') {
                             // Counts belong to the run that is about to start.
                         } else if (finished) {
                             // What the run did, not what it planned.
-                            facts.push(lib.downloaded > 0 ? syncCount(lib.downloaded) + ' downloaded' : 'no changes');
+                            if (lib.downloaded > 0) { facts.push(syncCount(lib.downloaded) + ' downloaded'); }
+                            else if (!lib.removed && !lib.heldRemovals && !lib.waitingRemovals) { facts.push('no changes'); }
                             if (lib.removed > 0) { facts.push(syncCount(lib.removed) + ' removed'); }
                         } else if (lib.mode === 'changes' || lib.mode === 'full') {
                             var remaining = Math.max(0, lib.toDownload - (lib.downloaded || 0));
@@ -8228,7 +8368,7 @@
                             facts.push(syncCount(lib.checkpointed) + ' saved for restart');
                         }
                         if (lib.bytesReceived > 0) { facts.push(formatBytes(lib.bytesReceived) + ' received'); }
-                        if (lib.lastSuccessUtc && lib.state !== 'waiting') { facts.push('last synced ' + syncTimeAgo(lib.lastSuccessUtc, now)); }
+                        if (lib.lastSuccessUtc && (running || lib.state !== 'waiting')) { facts.push('last synced ' + syncTimeAgo(lib.lastSuccessUtc, now)); }
                         if (!lib.lastSuccessUtc && lib.state === 'failed') { facts.push('never synced successfully'); }
 
                         var note = '';
@@ -8242,7 +8382,7 @@
                         if (lib.mode === 'legacy') {
                             note = lib.serverName + ' runs an older Federation version, so every sync downloads the whole library. Updating the plugin there makes syncs much faster.';
                         } else if (lib.mode === 'full' && lib.state !== 'done') {
-                            note = 'Downloading every title this time: first sync, changed settings here, or a scheduled full check.';
+                            note = 'A full check reads every title for the first import, a settings change or a scheduled check.';
                         }
 
                         return { label: label, tone: tone, progress: progress, facts: facts, note: note, held: held, error: lib.state === 'failed' ? (lib.error || 'The sync failed. The Log tab has details.') : '' };
@@ -8251,20 +8391,32 @@
                     function renderSyncStatusHtml(data, now) {
                         var libs = (data && data.libraries) || [];
                         if (!libs.length) {
-                            return '<p class="fed-muted">No friend libraries are picked yet. Pick some above and save; they show up here after the next sync.</p>';
+                            return data && data.running ? '<p class="fed-muted">Preparing the library list…</p>'
+                                : '<p class="fed-muted">No friend libraries are picked yet. Choose some above and save to start syncing.</p>';
                         }
 
                         var html = '';
-                        // Keep problems and active imports above completed libraries.
+                        // A single-friend retry retains the other friends' last outcomes.
+                        // Keep those visible and actionable, separate from this run.
+                        var current = currentRunLibraries(data);
+                        var previous = libs.filter(function (lib) { return data.runId && lib.runId !== data.runId; });
                         function priority(l) {
-                            if (l.state === 'failed' || l.heldRemovals > 0) { return 0; }
-                            return l.state === 'done' ? 2 : 1;
+                            if (l.state === 'downloading' || l.state === 'saving') { return 0; }
+                            if (l.state === 'checking') { return 1; }
+                            if (l.state === 'failed' || l.heldRemovals > 0) { return 2; }
+                            return l.state === 'done' ? 4 : 3;
                         }
-                        libs = libs.slice().sort(function (a, b) { return priority(a) - priority(b); });
+                        function ordered(a, b) { return priority(a) - priority(b); }
                         var retryOffered = Object.create(null);
                         var resyncOffered = Object.create(null);
-                        libs.forEach(function (lib) {
-                            var d = describeLibrarySync(lib, now);
+                        if (previous.length && current.length) {
+                            html += '<h5 class="fed-subhead">' + (data.running ? 'Sync in progress' : 'Latest sync') + '</h5>';
+                        }
+                        current.slice().sort(ordered).concat(previous.sort(ordered)).forEach(function (lib, index) {
+                            if (index === current.length) {
+                                html += '<h5 class="fed-subhead">Other libraries</h5><p class="fed-hint">Earlier results, outside this sync.</p>';
+                            }
+                            var d = describeLibrarySync(lib, now, data.running && index < current.length);
                             html += '<div class="fed-syncrow" data-sync-key="' + escapeHtml(lib.key) + '">';
                             html += '<div class="fed-syncrow-head"><span><strong>' + escapeHtml(lib.serverName) + '</strong> · '
                                 + escapeHtml(lib.remoteLibraryName) + ' <span class="fed-muted">→ ' + escapeHtml(lib.localLibraryName) + '</span></span>';
@@ -8279,7 +8431,7 @@
                                 retryOffered[lib.serverId] = true;
                                 html += '<button is="emby-button" type="button" class="emby-button fed-btn-sm" data-fed-action="retry-friend" data-server-id="' + escapeHtml(lib.serverId) + '"'
                                     + (data.running ? ' disabled' : '') + '>Retry ' + escapeHtml(lib.serverName || 'this friend') + '</button>'
-                                    + '<span class="fed-muted"> Checks this friend’s libraries without clearing them.</span>';
+                                    + '<span class="fed-muted"> Checks only this friend’s libraries. Saved progress is kept.</span>';
                             }
                             if (d.note) { html += '<div class="fed-syncrow-note">' + escapeHtml(d.note) + '</div>'; }
                             if (d.held) {
@@ -8301,29 +8453,58 @@
                     }
 
                     // One-line summary for the banner at the top while a sync runs.
-                    function syncRunSummary(data) {
+                    function currentRunLibraries(data) {
                         var libs = (data && data.libraries) || [];
-                        var finished = libs.filter(function (l) { return l.state === 'done' || l.state === 'failed'; }).length;
-                        var checking = libs.some(function (l) { return l.state === 'checking'; });
-                        var toDownload = 0;
-                        var downloaded = 0;
-                        libs.forEach(function (l) {
-                            if (!l.reused && l.toDownload > 0) {
-                                toDownload += l.toDownload;
+                        return data && data.runId ? libs.filter(function (l) { return l.runId === data.runId; }) : libs;
+                    }
+
+                    function syncRunSummary(data) {
+                        var libs = currentRunLibraries(data);
+                        if (!libs.length) { return 'Starting sync…'; }
+                        var active = libs.filter(function (l) { return l.state === 'downloading'; });
+                        var checking = libs.filter(function (l) { return l.state === 'checking'; }).length;
+                        var saving = libs.filter(function (l) { return l.state === 'saving'; }).length;
+                        var queued = libs.filter(function (l) { return l.state === 'waiting' || l.state === 'ready'; }).length;
+                        var done = libs.filter(function (l) { return l.state === 'done'; }).length;
+                        var failed = libs.filter(function (l) { return l.state === 'failed'; }).length;
+                        var parts = [];
+                        if (libs.length === 1) {
+                            var one = libs[0];
+                            parts.push('Syncing ' + (one.serverName || 'one library'));
+                            if (one.remoteLibraryName) { parts.push(one.remoteLibraryName); }
+                        } else {
+                            var first = libs[0];
+                            var oneFriend = first.serverId && first.serverName && libs.every(function (lib) { return lib.serverId === first.serverId; });
+                            parts.push(oneFriend ? 'Syncing ' + first.serverName : 'Syncing');
+                            if (done) { parts.push(syncCount(done) + ' of ' + syncCount(libs.length) + ' libraries finished'); }
+                            else { parts.push(syncCount(libs.length) + ' libraries'); }
+                        }
+                        if (checking) { parts.push(libs.length === 1 ? 'Checking catalog…' : syncCount(checking) + ' checking'); }
+                        if (queued) { parts.push(libs.length === 1 ? 'Queued' : syncCount(queued) + ' queued'); }
+                        if (failed) { parts.push(libs.length === 1 ? 'Failed' : syncCount(failed) + ' failed'); }
+                        // With run IDs we can report the active transfers separately.
+                        // Retain the older aggregate summary for servers without run IDs.
+                        var transfers = data.runId ? active : libs;
+                        var planned = 0, downloaded = 0, uncounted = 0;
+                        transfers.forEach(function (l) {
+                            if (l.reused) { return; }
+                            if (l.toDownload > 0) {
+                                planned += l.toDownload;
                                 downloaded += Math.min(l.downloaded || 0, l.toDownload);
+                            } else if (l.state === 'downloading') {
+                                uncounted += l.downloaded || 0;
                             }
                         });
-                        var text = 'Syncing · ' + finished + ' of ' + libs.length + ' libraries finished';
-                        if (checking) {
-                            text += ' · checking what friends have';
-                        } else if (toDownload > 0) {
-                            text += ' · ' + syncCount(downloaded) + ' of ' + syncCount(toDownload) + ' titles downloaded';
+                        if (active.length && libs.length > 1 && data.runId) {
+                            parts.push(syncCount(active.length) + (active.length === 1 ? ' active transfer' : ' active transfers'));
                         }
-                        if (libs.some(function (l) { return l.state === 'saving'; })) {
-                            text += ' · adding to Jellyfin';
-                        }
-
-                        return text;
+                        if (uncounted) { parts.push(syncCount(uncounted) + (planned ? ' downloaded without a total' : ' downloaded so far')); }
+                        if (planned === 1) { parts.push(downloaded ? '1 title downloaded' : 'Downloading 1 title'); }
+                        else if (planned) { parts.push(syncCount(downloaded) + ' of ' + syncCount(planned) + ' titles downloaded'); }
+                        if (active.length && !planned && !uncounted && libs.length === 1) { parts.push('Reading catalog…'); }
+                        if (saving) { parts.push('adding to Jellyfin' + (saving > 1 ? ' (' + syncCount(saving) + ' libraries)' : '')); }
+                        if (done + failed === libs.length && !failed) { parts.push('Finalizing…'); }
+                        return parts.join(' · ');
                     }
                     /* sync-status:end */
 
@@ -8545,10 +8726,21 @@
                     var syncStatusRunning = false;
                     var syncStatusTick = 0;
 
-                    function loadSyncStatus() {
-                        return fedFetch('/Plugins/Federation/Sync/Status')
+                    var syncStatusRequest = null;
+                    function loadSyncStatus(poll) {
+                        // A manual retry supersedes the old poll even if the
+                        // transport ignores abort. Timer ticks share one read.
+                        if (syncStatusRequest) {
+                            if (poll) { return syncStatusRequest.promise; }
+                            syncStatusRequest.controller.abort();
+                        }
+                        var read = syncStatusRequest = { controller: new AbortController(), owner: serverEditor() };
+                        var timeout = setTimeout(function () { read.controller.abort(); }, 15000);
+                        read.promise = fedFetch('/Plugins/Federation/Sync/Status', { signal: read.controller.signal, cache: 'no-store' })
                         .then(function (r) { return readJson(r); })
                         .then(function (data) {
+                            if (syncStatusRequest !== read || read.controller.signal.aborted || !currentServerEditor(read.owner)
+                                || !data || !Array.isArray(data.libraries)) { return; }
                             var list = q('#fedSyncStatusList');
                             if (list) {
                                 var rows = renderSyncStatusHtml(data, Date.now());
@@ -8557,6 +8749,7 @@
                                     list.fedLastRows = rows;
                                 }
                             }
+                            var previousRun = lastSyncStatus && lastSyncStatus.runId;
                             lastSyncStatus = data;
                             updateNextStep();
                             var wasRunning = syncStatusRunning;
@@ -8565,13 +8758,22 @@
                                 var banner = q('#fedSyncHealth');
                                 if (banner) { banner.innerHTML = '<div class="fed-synchealth">' + escapeHtml(syncRunSummary(data)) + '</div>'; }
                             } else if (wasRunning) {
-                                var failures = data.libraries.filter(function (lib) { return lib.state === 'failed'; }).length;
+                                if (data.runId && (!data.finishedUtc || previousRun !== data.runId)) {
+                                    loadStatus();
+                                    return;
+                                }
+                                var failures = currentRunLibraries(data).filter(function (lib) { return lib.state === 'failed'; }).length;
                                 setSaveMsg(failures ? 'Sync finished. Check ' + failures + (failures === 1 ? ' library' : ' libraries') + ' on the Libraries tab.' : 'Sync finished', failures > 0);
                                 loadStatus();
                                 loadDiagnostics();
                             }
                         })
-                        .catch(function () { /* status is informational; the next poll retries */ });
+                        .catch(function () { /* status is informational; the next poll retries */ })
+                        .finally(function () {
+                            clearTimeout(timeout);
+                            if (syncStatusRequest === read) { syncStatusRequest = null; }
+                        });
+                        return read.promise;
                     }
 
                     function formatBytes(n) {
@@ -8833,6 +9035,7 @@
                     /* ---------------- Load / save ---------------- */
 
                     function loadConfiguration(silent) {
+                        var read = configRead = { owner: serverEditor(), ack: new Map() };
                         if (!silent) {
                             clearError();
                             startWatchdog();
@@ -8841,9 +9044,18 @@
                         return fedFetch('/Plugins/Federation/Configuration')
                         .then(function (r) { return readJson(r); })
                         .then(function (c) {
+                            if (read !== configRead || !currentServerEditor(read.owner)) { return; }
+                            configRead = null;
                             stopWatchdog();
                             currentConfig = c || { RemoteServers: [], LibraryMappings: [] };
                             if (!currentConfig.RemoteServers) { currentConfig.RemoteServers = []; }
+                            currentConfig.RemoteServers.forEach(function (row) {
+                                if (read.ack.has(row.Id)) { Object.assign(row, read.ack.get(row.Id)); }
+                            });
+                            serverWrites.forEach(function (edit, id) {
+                                if (serverIndex(id) < 0) { serverWrites.delete(id); }
+                            });
+                            resumeConfigSave();
                             if (!currentConfig.LibraryMappings) { currentConfig.LibraryMappings = []; }
                             if (!librariesDirty) {
                                 customMappings = savedCustomDraft();
@@ -8915,6 +9127,8 @@
                             }
                         })
                         .catch(function (e) {
+                            if (read !== configRead || !currentServerEditor(read.owner)) { return; }
+                            configRead = null;
                             stopWatchdog();
                             showError('Load failed: ' + e.message);
                         });
@@ -9038,6 +9252,10 @@
                             return;
                         }
 
+                        if (serverWrites.size) {
+                            waitingConfigOwner = serverEditor();
+                            return;
+                        }
                         configSaving = true;
                         var librarySave = pendingLibrarySave;
                         pendingLibrarySave = null;
@@ -9066,22 +9284,9 @@
                             // cleanup and never starts a replacement transfer.
                             EnableQualityReplacementActions: false,
                             RefreshIntervalHours: parseInt(q('#fedTxtRefreshHours').value, 10) || 1,
-                            RemoteServers: (currentConfig.RemoteServers || []).map(function (s) {
-                                return {
-                                    Id: s.Id,
-                                    Name: s.Name,
-                                    Url: s.Url,
-                                    ApiKey: '',
-                                    UserId: s.UserId,
-                                    Enabled: s.Enabled !== false,
-                                    StreamingMode: s.StreamingMode || 0,
-                                    Priority: s.Priority || 0,
-                                    RequireApiKeyForImages: !!s.RequireApiKeyForImages,
-                                    WanCapMode: s.WanCapMode || 0,
-                                    WanMaxBitrateMbps: s.WanMaxBitrateMbps || 0,
-                                    WanMaxHeight: (s.WanMaxHeight === undefined || s.WanMaxHeight === null) ? 1080 : s.WanMaxHeight
-                                };
-                            }),
+                            // ConfigurationUpdate.Merge retains omitted servers.
+                            // Reposting this page's roster can undo an intervening
+                            // connection save or restore a removed friend.
                             LibraryMappings: librarySave ? librarySave.mappings : currentConfig.LibraryMappings || []
                         };
 
@@ -9123,6 +9328,7 @@
                         .then(function () {
                             configSaving = false;
                             savingLibraries = false;
+                            serverWrites.forEach(drainServerWrite);
                             q('#fedBtnDiscardLibraries').disabled = !librariesDirty || !!pendingLibrarySave;
                             if (configSaveAgain) {
                                 configSaveAgain = false;
@@ -9602,7 +9808,7 @@
                                     linkAction(t.getAttribute('data-fed-action').slice(5), t.getAttribute('data-id'), t.closest('.fed-link-block'));
                                     break;
                                 case 'through-toggle':
-                                    toggleThroughFriend(i);
+                                    saveServerDetails(i, true, true);
                                     break;
                                 case 'friend-section':
                                     showFriendSection(t.getAttribute('data-id'), t.getAttribute('data-section'));
@@ -10190,9 +10396,7 @@
                                         var guide = q('#fedModeHelp' + si);
                                         if (guide) { guide.innerHTML = friendRouteGuide(t.value === '1'); }
                                     }
-                                    saveServerDetails(si, true, t.classList.contains('fedSrvEnabled')).then(function () {
-                                        loadStatus();
-                                    });
+                                    saveServerDetails(si, t.classList.contains('fedSrvEnabled'), false);
                                     return;
                                 }
                             }
@@ -10387,6 +10591,10 @@
                     var activePage = null;
 
                     function stopPagePolling() {
+                        if (typeof serverWrites !== 'undefined') {
+                            configRead = waitingConfigOwner = null;
+                            serverWrites.clear();
+                        }
                         if (typeof backupDispose === 'function') { backupDispose(); }
                         if (activePage && activePage.movieRequestsDispose) { activePage.movieRequestsDispose(); }
                         if (typeof fedHealth !== 'undefined') { fedHealth.stop(); }
@@ -10405,6 +10613,12 @@
                         clearInterval(healthPollInterval);
                         clearInterval(logPollInterval);
                         clearInterval(syncStatusPollInterval);
+                        if (typeof syncStatusRequest !== 'undefined' && syncStatusRequest) {
+                            syncStatusRequest.controller.abort();
+                            syncStatusRequest = null;
+                        }
+                        syncStatusRunning = false;
+                        syncStatusTick = 0;
                         lastServerStatus = lastSyncStatus = null;
                         if (typeof stopLinkPolling === 'function') {
                             stopLinkPolling();
@@ -10424,6 +10638,8 @@
                         stopPagePolling();
                         activePage = page;
                         pageEl = page;
+                        if (!dashboardOwner) { dashboardOwner = serverEditor(); }
+                        if (!dashboardActive()) { return; }
                         if (typeof backupInit === 'function') { backupInit(page); }
                         attachHandlers(page);
                         initMovieRequests(page);
@@ -10456,7 +10672,8 @@
                         // Every 2 s while a sync runs (it may also be the scheduled one), every 30 s otherwise.
                         syncStatusPollInterval = setInterval(function () {
                             if (activeTab === 'friends') { fedHealth.current(); }
-                            if (pageIsVisible() && (syncStatusRunning || ++syncStatusTick % 15 === 0)) { loadSyncStatus(); }
+                            if (!dashboardActive()) { return; }
+                            if (pageIsVisible() && (syncStatusRunning || ++syncStatusTick % 15 === 0)) { loadSyncStatus(true); }
                         }, 2000);
                     }
 

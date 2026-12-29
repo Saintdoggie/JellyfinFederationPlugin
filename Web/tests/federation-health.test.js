@@ -736,3 +736,294 @@ test('a queued explicit save freezes the library choices at the instant Save was
     assert.equal(q('#fedBtnSave').disabled, false);
     assert.equal(q('.fedMapName').value, 'Not yet approved');
 });
+
+function deferredReply() {
+    let finish;
+    const response = new Promise(resolve => { finish = resolve; });
+    return { response, finish };
+}
+
+const friendRow = (Id, Name) => ({
+    Id, Name, Url: 'https://' + Id + '.invalid', Kind: 0, Enabled: true, StreamingMode: 0, Priority: 1,
+    AllowDownloads: true, ShareAllLibraries: true, RemoteUserAccessRules: [{ UserId: 'private' }]
+});
+
+function openConnection(q, index) {
+    q('[data-fed-action="manage-friend"][data-i="' + index + '"]').click();
+    q('#fedSrvStatus' + index).closest('.fed-server').querySelector('[data-section="connection"]').click();
+}
+
+function chooseServerField(ui, index, field, value) {
+    const input = ui.q('.fedSrv' + field + '[data-i="' + index + '"]');
+    if (input.type === 'checkbox') input.checked = value;
+    else input.value = value;
+    input.dispatchEvent(new ui.w.Event('change', { bubbles: true }));
+}
+
+test('server saves coalesce edits per ID, retain explicit switches, and let other friends finish first', async t => {
+    const first = deferredReply(), latest = deferredReply(), writes = [];
+    const ui = await page(t, () => snapshot, {
+        Configuration: () => ({ RemoteServers: [friendRow('a', 'Alpha'), friendRow('b', 'Beta')] }),
+        'Servers/a': options => { writes.push(JSON.parse(options.body)); return first.response; },
+        'Servers/a?setEnabled=false': options => { writes.push(JSON.parse(options.body)); return latest.response; },
+        'Servers/b': () => ({ success: true })
+    });
+    openConnection(ui.q, 0);
+    openConnection(ui.q, 1);
+    chooseServerField(ui, 0, 'Name', 'A first');
+    chooseServerField(ui, 0, 'Pri', '4');
+    chooseServerField(ui, 0, 'Enabled', false);
+    chooseServerField(ui, 0, 'Name', 'A latest');
+    chooseServerField(ui, 1, 'Name', 'B latest');
+    await settle();
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].Name, 'A first');
+    assert.match(ui.q('#fedSrvStatus1').textContent, /Saved/);
+    assert.match(ui.q('#fedSrvStatus0').textContent, /Saving/);
+    first.finish({ success: true });
+    await settle();
+    assert.equal(writes.length, 2);
+    assert.equal(writes[1].Name, 'A latest');
+    assert.equal(writes[1].Priority, 4);
+    assert.equal(writes[1].Enabled, false);
+    assert.equal(writes[1].ApiKey, '');
+    assert.equal(writes[1].AllowDownloads, undefined);
+    assert.equal(writes[1].RemoteUserAccessRules, undefined);
+    assert.equal(writes[1].ShareAllLibraries, undefined);
+    assert.match(ui.q('#fedSrvStatus0').textContent, /Saving/);
+    latest.finish({ success: true });
+    await settle();
+    assert.match(ui.q('#fedSrvStatus0').textContent, /Saved/);
+    assert.match(ui.q('#fedSrvStatus0').closest('.fed-server').querySelector('strong').textContent, /A latest/);
+    assert.match(ui.q('#fedSrvStatus1').closest('.fed-server').querySelector('strong').textContent, /B latest/);
+    assert.equal(ui.calls.filter(c => c.options.method === 'PUT').length, 3);
+});
+
+test('a roster refresh moves a pending draft and its acknowledgement to the correct server', async t => {
+    const gate = deferredReply();
+    let servers = [friendRow('a', 'Alpha'), friendRow('b', 'Beta'), friendRow('c', 'Gamma')];
+    const ui = await page(t, () => snapshot, {
+        Configuration: () => ({ RemoteServers: servers }),
+        'Servers/a': () => { servers = servers.slice(1); return { success: true }; },
+        'Servers/b': () => gate.response
+    });
+    ui.w.confirm = () => true;
+    openConnection(ui.q, 1);
+    chooseServerField(ui, 1, 'Name', 'New beta');
+    ui.q('[data-fed-action="manage-friend"][data-i="0"]').click();
+    ui.q('[data-fed-action="remove-friend"][data-i="0"]').click();
+    await settle();
+    assert.equal(ui.q('.fedSrvName[data-i="0"]').value, 'New beta');
+    gate.finish({ success: true });
+    await settle();
+    assert.match(ui.q('#fedSrvStatus0').textContent, /Saved/);
+    assert.equal(ui.q('#fedSrvStatus1').textContent, '');
+    assert.equal(ui.q('#fedSrvStatus1').closest('.fed-server').querySelector('strong').textContent, 'Gamma');
+    assert.equal(ui.q('#fedSrvStatus0').closest('.fed-server').querySelector('strong').textContent, 'New beta');
+});
+
+test('a failed switch cannot be silently retried by an ordinary edit or falsely confirmed', async t => {
+    const gate = deferredReply();
+    const ui = await page(t, () => snapshot, {
+        Configuration: () => ({ RemoteServers: [friendRow('a', 'Alpha')] }),
+        'Servers/a?setEnabled=false': () => gate.response,
+        'Servers/a': () => ({ success: true })
+    });
+    openConnection(ui.q, 0);
+    chooseServerField(ui, 0, 'Enabled', false);
+    chooseServerField(ui, 0, 'Pri', '2');
+    gate.finish({ success: false, message: 'Could not change this switch' });
+    await settle();
+    const writes = ui.calls.filter(c => c.options.method === 'PUT');
+    assert.deepEqual(writes.map(w => w.route), ['Servers/a?setEnabled=false', 'Servers/a']);
+    assert.equal(JSON.parse(writes[1].options.body).Enabled, true);
+    assert.equal(ui.q('.fedSrvEnabled').checked, true);
+    assert.match(ui.q('#fedSrvStatus0').textContent, /switch failed/);
+});
+
+test('an account change discards old server acknowledgements and queued writes', async t => {
+    const gate = deferredReply();
+    const ui = await page(t, () => snapshot, {
+        Configuration: () => ({ RemoteServers: [friendRow('a', 'Alpha')] }), 'Servers/a': () => gate.response
+    });
+    openConnection(ui.q, 0);
+    chooseServerField(ui, 0, 'Name', 'Draft');
+    chooseServerField(ui, 0, 'Pri', '8');
+    ui.changeUser();
+    gate.finish({ success: true });
+    await settle();
+    assert.equal(ui.calls.filter(c => c.options.method === 'PUT').length, 1);
+    assert.equal(ui.q('#fedSrvStatus0').closest('.fed-server').querySelector('strong').textContent, 'Alpha');
+    assert.doesNotMatch(ui.q('#fedSrvStatus0').textContent, /Saved/);
+});
+
+test('full configuration waits for connection saves and never posts stale server rows', async t => {
+    const gate = deferredReply(), posts = [];
+    const ui = await page(t, () => snapshot, {
+        Configuration: options => {
+            if (options.method === 'POST') { posts.push(JSON.parse(options.body)); return { success: true }; }
+            return { RemoteServers: [friendRow('a', 'Alpha')] };
+        },
+        'Servers/a': () => gate.response
+    });
+    openConnection(ui.q, 0);
+    chooseServerField(ui, 0, 'Pri', '5');
+    ui.q('#fedChkFastStart').click();
+    await new Promise(resolve => ui.w.setTimeout(resolve, 560));
+    assert.equal(posts.length, 0);
+    gate.finish({ success: true });
+    await settle();
+    assert.equal(posts.length, 1);
+    assert.equal(Object.hasOwn(posts[0], 'RemoteServers'), false);
+});
+
+test('an earlier configuration read cannot undo a later connection acknowledgement', async t => {
+    const get = deferredReply(), put = deferredReply();
+    const alpha = friendRow('a', 'Alpha'), beta = friendRow('b', 'Beta');
+    let reads = 0;
+    const ui = await page(t, () => snapshot, {
+        Configuration: () => ++reads === 1 ? { RemoteServers: [alpha, beta] } : get.response,
+        'Servers/a': () => ({ success: true }), 'Servers/b': () => put.response
+    });
+    ui.w.confirm = () => true;
+    openConnection(ui.q, 1);
+    chooseServerField(ui, 1, 'Name', 'Confirmed');
+    ui.q('[data-fed-action="manage-friend"][data-i="0"]').click();
+    ui.q('[data-fed-action="remove-friend"][data-i="0"]').click();
+    await settle();
+    assert.equal(reads, 2);
+    put.finish({ success: true });
+    await settle();
+    get.finish({ RemoteServers: [beta] });
+    await settle();
+    assert.equal(ui.q('.fedSrvName').value, 'Confirmed');
+    assert.equal(ui.q('.fed-server-head strong').textContent, 'Confirmed');
+});
+
+test('a removed row never transfers its pending edits, status or error to its successor', async t => {
+    const put = deferredReply(), beta = friendRow('b', 'Beta');
+    let reads = 0;
+    const ui = await page(t, () => snapshot, {
+        Configuration: () => ({ RemoteServers: ++reads === 1 ? [friendRow('a', 'Alpha'), beta] : [beta] }),
+        'Servers/a': options => options.method === 'DELETE' ? { success: true } : put.response
+    });
+    ui.w.confirm = () => true;
+    openConnection(ui.q, 0);
+    chooseServerField(ui, 0, 'Name', 'Draft');
+    chooseServerField(ui, 0, 'Name', 'Later draft');
+    ui.q('[data-fed-action="remove-friend"][data-i="0"]').click();
+    await settle();
+    put.finish({ success: false, message: 'Removed server' });
+    await settle();
+    assert.equal(ui.q('.fed-server-head strong').textContent, 'Beta');
+    assert.equal(ui.q('#fedSrvStatus0').textContent, '');
+    assert.equal(ui.calls.filter(c => c.options.method === 'PUT').length, 1);
+});
+
+test('a manual sync supersedes the previous poll and only counts libraries in the active run', async t => {
+    let release;
+    const delayed = new Promise(resolve => { release = resolve; });
+    let request = 0;
+    const row = { key:'one', serverName:'First', remoteLibraryName:'Movies', localLibraryName:'Films',
+        state:'downloading', mode:'changes', toDownload:100, downloaded:83, runId:'new' };
+    const { q, calls, intervals } = await page(t, () => snapshot, {
+        'Sync/Status': () => ++request === 1 ? delayed : { runId:'new', running:true,
+            libraries:[row, { ...row, key:'other', runId:'older', state:'failed' }] },
+        'Refresh?background=true': () => ({ started:true })
+    });
+    const timer = intervals.find(i => i.ms === 2000 && i.fn.toString().includes('loadSyncStatus'));
+    for (let i = 0; i < 30; i++) timer.fn();
+    assert.equal(request, 1);
+    q('[data-fed-action="refresh-cache"]').click();
+    await settle();
+    assert.equal(request, 2);
+    assert.ok(calls.find(c => c.route === 'Sync/Status').options.signal.aborted);
+    assert.match(q('#fedSyncHealth').textContent, /Syncing First · Movies · 83 of 100 titles downloaded/);
+    release({ runId:'older', running:false, finishedUtc:now, libraries:[] });
+    await settle();
+    assert.match(q('#fedSyncHealth').textContent, /83 of 100/);
+    assert.doesNotMatch(q('#fedSaveMsg').textContent, /finished/i);
+});
+
+test('closing the settings page cancels a status read and ignores a late result', async t => {
+    let release;
+    const delayed = new Promise(resolve => { release = resolve; });
+    const { q, w, calls } = await page(t, () => snapshot, { 'Sync/Status': () => delayed });
+    const before = q('#fedSyncStatusList').innerHTML;
+    q('#federationConfigPage').dispatchEvent(new w.Event('pagehide', { bubbles:true }));
+    assert.ok(calls.find(c=>c.route==='Sync/Status').options.signal.aborted);
+    release({running:false, libraries:[]});
+    await settle();
+    assert.equal(q('#fedSyncStatusList').innerHTML, before);
+});
+
+test('retained dashboard locks on sign-out without reusing a saved token or sending queued settings', async t => {
+    const { q, w, calls, intervals } = await page(t, () => snapshot);
+    w.localStorage.setItem('jellyfin_credentials', JSON.stringify({ Servers: [
+        { Url:'https://fixture.invalid/base', AccessToken:'old-session' }
+    ] }));
+    const before = calls.length;
+    w.ApiClient.accessToken = () => null;
+    intervals.filter(i => i.ms === 2000).forEach(i => i.fn());
+    await settle();
+    assert.equal(q('.content-primary').hidden, true);
+    assert.match(q('.fed-session-changed').textContent, /Reload/);
+    assert.equal(calls.length, before);
+});
+
+test('live sync shows current transfers separately from completed, queued, saving and historical libraries', async t => {
+    const base = { runId:'now', serverId:'alpha', serverName:'Alpha', localLibraryName:'Movies', mode:'changes' };
+    const rows = [
+        { ...base, key:'old', runId:'before', state:'failed', serverName:'Earlier', serverId:'other',
+            remoteLibraryName:'Old', error:'Older problem', toDownload:100000, downloaded:5000 },
+        { ...base, key:'done', state:'done', remoteLibraryName:'Completed', toDownload:1000, downloaded:1000 },
+        { ...base, key:'ready', state:'ready', remoteLibraryName:'Later', toDownload:2000, downloaded:0 },
+        { ...base, key:'wait', state:'waiting', remoteLibraryName:'Waiting' },
+        { ...base, key:'saving', state:'saving', remoteLibraryName:'Saving', toDownload:12, downloaded:12 },
+        { ...base, key:'first', state:'downloading', remoteLibraryName:'First', toDownload:60, downloaded:12 },
+        { ...base, key:'second', state:'downloading', remoteLibraryName:'Second', toDownload:40, downloaded:6 },
+        { ...base, key:'error', state:'failed', remoteLibraryName:'Stopped', toDownload:45, downloaded:10 }
+    ];
+    const { q } = await page(t, () => snapshot, {
+        'Sync/Status': () => ({ runId:'now', running:true, libraries:rows })
+    });
+    const banner = q('#fedSyncHealth').textContent;
+    assert.match(banner, /Syncing Alpha.*1 of 7 libraries finished/);
+    assert.match(banner, /2 active transfers.*18 of 100 titles downloaded/);
+    assert.match(banner, /2 queued/);
+    assert.match(banner, /1 failed/);
+    assert.match(banner, /adding to Jellyfin/);
+    assert.doesNotMatch(banner, /Earlier|1,000|2,000/);
+    const list = q('#fedSyncStatusList');
+    assert.equal(list.querySelectorAll('[role="progressbar"]').length, 2);
+    assert.match(list.querySelector('[data-sync-key="wait"]').textContent, /Queued for this sync/);
+    assert.ok(list.textContent.indexOf('First') < list.textContent.indexOf('Completed'));
+    assert.ok(list.textContent.indexOf('Other libraries') > list.textContent.indexOf('Completed'));
+    assert.match(list.textContent, /Other libraries.*Earlier results.*Older problem/);
+    assert.equal(list.querySelectorAll('[data-fed-action="full-resync"]').length, 1);
+});
+
+test('a completed retry leaves historical failures accessible without reporting them as a failure of the retry', async t => {
+    const earlierFailure = { runId:'first', key:'old', serverName:'North', serverId:'north',
+        state:'failed', remoteLibraryName:'Cinema', localLibraryName:'Movies', error:'Offline yesterday' };
+    const active = { runId:'retry', key:'new', serverName:'<West>', serverId:'west',
+        state:'waiting', remoteLibraryName:'Series', localLibraryName:'TV' };
+    let status = { running:true, runId:'retry', libraries:[earlierFailure, active] };
+    const { q, intervals } = await page(t, () => snapshot, {
+        Status: () => ({ totalServers:2, activeServers:2 }),
+        'Sync/Status': () => status
+    });
+    assert.match(q('#fedSyncHealth').textContent, /Syncing <West> · Series · Queued/);
+    assert.equal(q('#fedSyncHealth west'), null);
+    const poll = intervals.find(i => i.ms === 2000 && i.fn.toString().includes('loadSyncStatus'));
+    status = { running:false, runId:'retry', finishedUtc:now,
+        libraries:[earlierFailure, { ...active, state:'done', downloaded:1, total:1, lastSuccessUtc:now }] };
+    poll.fn();
+    await settle();
+    assert.equal(q('#fedSaveMsg').textContent, 'Sync finished');
+    assert.equal(q('#fedNextStep').hidden, true);
+    assert.match(q('#fedSyncStatusList').textContent, /Latest sync.*1 item.*Earlier results.*Offline yesterday/);
+    const retry = q('[data-fed-action="retry-friend"]');
+    assert.equal(retry.getAttribute('data-server-id'), 'north');
+    assert.equal(retry.disabled, false);
+});

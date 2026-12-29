@@ -1128,9 +1128,12 @@
   }
 
   function refreshClientSettings() {
+    var epoch = sessionEpoch;
+    function current() { return epoch === sessionEpoch && sessionToken === (getToken() || ''); }
     return federationFetch('/Plugins/Federation/ClientSettings', { credentials: 'same-origin' })
       .then(function (res) { return res.ok ? res.json() : {}; })
       .then(function (settings) {
+        if (!current()) { return; }
         var wasLoaded = clientSettingsLoaded;
         var previousValue = showFederatedCloudBadges;
         showFederatedCloudBadges = settings.showFederatedCloudBadges === true;
@@ -1148,10 +1151,11 @@
         }
       })
       .catch(function () {
+        if (!current()) { return; }
         // The privacy-preserving default is also the visual default: no cloud.
         showFederatedCloudBadges = false;
       })
-      .then(function () { clientSettingsLoaded = true; });
+      .then(function () { if (current()) { clientSettingsLoaded = true; } });
   }
 
   // ids of this server's own local items currently excluded from sharing with
@@ -1449,33 +1453,39 @@
   // credentials Jellyfin's web client keeps in localStorage for this origin.
   function getToken() {
     try {
+      // An available client is authoritative even when it reports sign-out.
+      // Consult saved credentials only during startup, before the client exists.
       if (window.ApiClient && typeof window.ApiClient.accessToken === 'function') {
-        var t = window.ApiClient.accessToken();
-        if (t) {
-          return t;
-        }
+        return window.ApiClient.accessToken() || null;
       }
-    } catch (e) { /* fall through */ }
-
-    try {
-      var creds = JSON.parse(localStorage.getItem('jellyfin_credentials') || '{}');
-      var servers = creds.Servers || [];
-      var origin = window.location.origin.replace(/\/+$/, '');
+      var base = window.location.origin;
+      var api = window.ApiClient;
+      if (api && typeof api.serverAddress === 'function') {
+        base = api.serverAddress();
+      } else {
+        var webAt = window.location.pathname.toLowerCase().indexOf('/web');
+        if (webAt >= 0) { base += window.location.pathname.substring(0, webAt); }
+      }
+      var target = new URL(base);
+      var servers = JSON.parse(localStorage.getItem('jellyfin_credentials') || '{}').Servers || [];
+      var match = null;
       for (var i = 0; i < servers.length; i++) {
         var s = servers[i];
         if (!s || !s.AccessToken) { continue; }
-        // jellyfin-web stores the address under ManualAddress, LocalAddress or
-        // RemoteAddress (never "Url", which this used to look for alone).
         var addresses = [s.Url, s.ManualAddress, s.LocalAddress, s.RemoteAddress];
         for (var a = 0; a < addresses.length; a++) {
-          if (addresses[a] && String(addresses[a]).replace(/\/+$/, '').toLowerCase().indexOf(origin.toLowerCase()) === 0) {
-            return s.AccessToken;
+          if (!addresses[a]) { continue; }
+          var candidate;
+          try { candidate = new URL(addresses[a]); } catch (e) { continue; }
+          if (candidate.origin === target.origin && !candidate.username && !candidate.password
+              && candidate.pathname.replace(/\/+$/, '') === target.pathname.replace(/\/+$/, '')) {
+            if (match && match !== s.AccessToken) { return null; }
+            match = s.AccessToken;
           }
         }
       }
-    } catch (e) { /* no credentials available */ }
-
-    return null;
+      return match;
+    } catch (e) { return null; }
   }
 
   // A floating bottom-of-screen toast used to live here for download
@@ -2259,51 +2269,40 @@
 
     if (changed) {
       allCardsDirty = true;
-      firstPageOfEveryLibrary();
+      // Session teardown clears the filter without touching the next viewer's state.
+      if (sessionToken && sessionToken === getToken()) { resetVisibleLibrary(); }
     }
   }
 
-  // Another tab is another list, so it starts at its first page. jellyfin-web
-  // keeps the page a library was left on (in the open page and, per library,
-  // in this browser), and a shorter list asked for from that position showed a
-  // late slice of the tab, or nothing at all.
-  function firstPageOfEveryLibrary() {
+  // Follow the visible grid's own React ancestors. Other open pages, stale
+  // views and third-party localStorage entries must retain their positions.
+  function resetVisibleLibrary() {
+    if (!/^#!?\/(movies|tv|list|music)(?:\.html)?(?:[?\/]|$)/i.test(location.hash)) { return; }
+    var page = originHostPage();
+    var node = page && originGrid(page);
     try {
-      for (var i = 0; i < window.localStorage.length; i++) {
-        var key = window.localStorage.key(i);
-        var text = window.localStorage.getItem(key);
-        if (!text || text.charAt(0) !== '{' || text.indexOf('"StartIndex"') < 0) {
-          continue;
-        }
-
-        var kept = JSON.parse(text);
-        if (kept && typeof kept.StartIndex === 'number' && kept.StartIndex > 0) {
-          kept.StartIndex = 0;
-          window.localStorage.setItem(key, JSON.stringify(kept));
+      var fiber;
+      while (node && !fiber) {
+        var key = Object.keys(node).find(function (name) { return name.indexOf('__reactFiber$') === 0; });
+        if (key) { fiber = node[key]; }
+        if (node === page) { break; }
+        node = node.parentElement;
+      }
+      for (var depth = 0; fiber && depth < 100; depth++, fiber = fiber.return) {
+        var hook = fiber.memoizedState;
+        for (var n = 0; hook && typeof hook === 'object' && 'memoizedState' in hook && n < 80; n++, hook = hook.next) {
+          var state = hook.memoizedState;
+          if (!state || typeof state.StartIndex !== 'number' || typeof state.ViewMode !== 'string'
+              || !hook.queue || typeof hook.queue.dispatch !== 'function') { continue; }
+          // The DOM pointer can reference the previous render. Always check
+          // the live value in React's updater, even when the old offset was 0.
+          hook.queue.dispatch(function (previous) {
+            return previous && previous.StartIndex > 0 ? Object.assign({}, previous, { StartIndex: 0 }) : previous;
+          });
+          return;
         }
       }
-    } catch (e) { /* storage is optional */ }
-
-    // The open library page holds its position in its own state.
-    try {
-      walkPageFibers(function (fiber) {
-        var hook = fiber.memoizedState;
-        for (var n = 0; hook && typeof hook === 'object' && 'memoizedState' in hook && n < 80; n++) {
-          var state = hook.memoizedState;
-          if (state && typeof state === 'object' && !Array.isArray(state)
-            && typeof state.StartIndex === 'number' && state.StartIndex > 0
-            && hook.queue && typeof hook.queue.dispatch === 'function') {
-            hook.queue.dispatch(function (previous) {
-              return previous && typeof previous === 'object' ? Object.assign({}, previous, { StartIndex: 0 }) : previous;
-            });
-          }
-
-          hook = hook.next;
-        }
-
-        return false;
-      });
-    } catch (e) { /* this build of the web client keeps it elsewhere */ }
+    } catch (e) { /* Legacy grids refresh through notifyRefreshNeeded. */ }
   }
 
   // The server names of the last catalogue, kept in this browser so the tabs
@@ -2594,8 +2593,8 @@
     }
 
     var queue = host ? [host.stateNode && host.stateNode.current ? host.stateNode.current : host] : [];
-    for (var seen = 0; queue.length && seen < 6000; seen++) {
-      var fiber = queue.shift();
+    for (var seen = 0; seen < queue.length && seen < 6000; seen++) {
+      var fiber = queue[seen];
       if (!fiber) {
         continue;
       }
@@ -2609,21 +2608,69 @@
     }
   }
 
+  // Jellyfin 12.4 caches home rows even when they have no active observer.
+  // Invalidate only the current view. TanStack refetches active matches and
+  // the home containers below can then ask for fresh, correctly filtered rows.
+  function sourceQueryFilter() {
+    var hash = location.hash.split('?');
+    var route = hash[0].replace(/^#!?\//, '').replace(/\.html$/, '').toLowerCase();
+    var params = new URLSearchParams(hash.slice(1).join('?'));
+    var parent = params.get('topParentId') || params.get('parentId');
+    var term = params.get('query');
+    var viewer = currentUserId();
+    return function (query) {
+      var key = query.queryKey;
+      if (!viewer || !Array.isArray(key)) { return false; }
+      if (route === 'search') {
+        return key[0] === 'Search' && term && key[key.length - 1] === term && query.isActive();
+      }
+      if (key[0] !== 'User' || key[1] !== viewer) { return false; }
+      if (route === 'home') {
+        return ['ResumeItems', 'NextUp', 'LatestMedia'].indexOf(key[2]) >= 0;
+      }
+      return key[2] === 'Items' && key[4] === 'ViewByType'
+        && (parent ? key[3] === parent : query.isActive());
+    };
+  }
+
+  // React's dispatch resets the mounted view but Jellyfin 12.4 can leave
+  // its saved offset intact. Use the active query's exact view and library,
+  // and skip any key whose saved state no longer matches what was on screen.
+  function resetStoredView(query) {
+    var key = query.queryKey;
+    if (key[0] !== 'User' || key[4] !== 'ViewByType' || !key[3] || !key[5] || !query.isActive()) { return; }
+    var view = key[6] && key[6].libraryViewSettings;
+    if (!view || !view.ViewMode || !(view.StartIndex > 0)) { return; }
+    try {
+      var name = key[5] + ' - ' + key[3];
+      var kept = JSON.parse(window.localStorage.getItem(name));
+      if (kept && kept.ViewMode === view.ViewMode && kept.StartIndex === view.StartIndex) {
+        kept.StartIndex = 0;
+        window.localStorage.setItem(name, JSON.stringify(kept));
+      }
+    } catch (e) { /* Storage is optional. */ }
+  }
+
   function reloadLibraryItems() {
+    var page = originHostPage();
+    if (!page) { return false; }
     var asked = false;
-    // The saved lists first: jellyfin-web keeps answers (the home page's rows
-    // among them, across page loads) and hands a row asked to refresh the kept
-    // answer while it counts as fresh. Marked stale, the refresh below asks the
-    // server again, with the chosen tab.
     try {
       var client = findQueryClient();
-      if (client) {
-        client.invalidateQueries();
-        asked = true;
+      if (client && typeof client.getQueryCache === 'function') {
+        var matches = sourceQueryFilter();
+        var related = client.getQueryCache().getAll().filter(matches);
+        if (related.length) {
+          related.forEach(resetStoredView);
+          client.invalidateQueries({ predicate: matches, refetchType: 'active' });
+          asked = true;
+        }
       }
     } catch (e) { /* fall through */ }
 
-    document.querySelectorAll('.itemsContainer').forEach(function (container) {
+    page.querySelectorAll('.itemsContainer').forEach(function (container) {
+      var tab = container.closest('.pageTabContent');
+      if (container.closest('.hide') || (tab && !tab.classList.contains('is-active'))) { return; }
       try {
         if (typeof container.notifyRefreshNeeded === 'function') {
           container.notifyRefreshNeeded(true);
@@ -2631,7 +2678,6 @@
         }
       } catch (e) { /* visibility filter still applies */ }
     });
-
     return asked;
   }
 
@@ -4683,12 +4729,20 @@
   // start and again whenever the token appears or changes.
   var sessionToken = '';
   var sessionEpoch = 0;
+  var sessionApi = null;
+  var sessionInterrupted = false;
   function loadSession() {
     var epoch = ++sessionEpoch;
+    sessionApi = window.ApiClient;
+    sessionInterrupted = false;
     sessionToken = getToken() || '';
     watchLibraryChanges();
     return Promise.all([refreshFederatedIds(), refreshClientSettings(), resolveAdminState()]).then(function () {
-      if (epoch !== sessionEpoch || sessionToken !== (getToken() || '')) { return; }
+      if (epoch !== sessionEpoch) { return; }
+      if (!clientSettingsLoaded || sessionToken !== (getToken() || '')) {
+        sessionInterrupted = true;
+        return;
+      }
       if (currentUserIsAdmin) {
         refreshSharingDisabledIds();
         resumeActiveDownloads();
@@ -4700,7 +4754,10 @@
 
   function watchSession() {
     var token = getToken() || '';
-    if (token === sessionToken) {
+    // The web client may be installed between the stored-session request
+    // and its reply, briefly reporting signed-out before restoring the same
+    // token. Bind fresh reads to the live client instead of reviving stale data.
+    if (token === sessionToken && (!token || (window.ApiClient === sessionApi && !sessionInterrupted))) {
       watchLibraryChanges();
       return;
     }
@@ -4719,8 +4776,11 @@
     if (listRequest) { listRequest.abort(); listRequest = null; }
     nextDownloadCheck = 0;
     activeDownloadsByItem.clear();
-    if (sessionToken) { setOriginFilter('all'); }
+    if (sessionToken && token !== sessionToken) { setOriginFilter('all'); }
     sessionToken = '';
+    showFederatedCloudBadges = false;
+    playbackServerLabelEnabled = false;
+    clientSettingsLoaded = !token;
     currentUserIsAdmin = false;
     sharingDisabledIds = new Set();
     federatedIds = new Map();

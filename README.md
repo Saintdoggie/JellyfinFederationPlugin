@@ -10,7 +10,7 @@ show up in yours and play from their server, with no copying or syncing of files
 This is NOT true federation: it does not connect you to unknown public Jellyfin servers. You only
 connect with servers whose admins you send a friend request to (or accept one from).
 
-Current release: **1.6.0** for Jellyfin 12. [Download the release](https://github.com/CrankyVase/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
+Current release: **1.7.0** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
 
 ## Get started
 
@@ -34,6 +34,22 @@ Starting with 1.4.0, the daily check compares the local import timestamp with th
 
 Upgrading from 1.3.0 can reuse compatible index entries. The first daily review of an older cache will fetch details once to establish local timestamps. No action is required.
 
+### When a friend is slow
+
+An independent library can finish while another friend is still being checked. A library that combines sources waits for all of its contributors. Imports involving the same friend or local library keep their original order. Database writes stay serialized. A stalled download that has already started can still delay other work.
+
+A retry shows progress for the libraries involved in that run. Other libraries keep their own history. Switching sources in Jellyfin Web returns the active view to its first page and leaves unrelated pagination alone.
+
+### Dashboard privacy
+
+After changing accounts or servers, reload the dashboard to work in the new session. The previous session's dashboard stays hidden. Federation tells browsers and proxies to avoid storing administrator responses. Changes for each friend save in order, even if the list moves while a request is pending. Wait for the saved indicator before leaving the page.
+
+New catalog and progress files are created with owner-only permissions on Unix. The plugin leaves existing files and folder ownership alone. Continue running Jellyfin under its usual service account.
+
+### Playback and seeking
+
+If several requests for the exact same play arrive together, Federation can share the pending owner authorization request. Viewer, pairing, title and revision boundaries are kept separate. This reduces duplicate work on the owner without changing your routing or quality settings. On supported Android clients, choosing a compatible friend version of a movie you also own can use the authenticated static route and seek directly on the owner. An ordinary play keeps the local default.
+
 ### Idle sync and browsing
 
 Version 1.6.0 checks the complete visible index and verifies local source membership before reusing a matching plan. After a successful sync the plugin can skip building a new cache snapshot while its tracked state and backing files stay unchanged. A restart, recovery, pending checkpoint, explicit save or a day since the last verification brings back the deep comparison. Edited catalogs still use the incremental storage path below.
@@ -50,7 +66,7 @@ With both peers on 1.5.0 or newer, a warmed index page can send only the changed
 
 The built-in compressor works automatically. [Optional Rust and Blood compression and build instructions](native/blood/README.md) are available for Linux x64.
 
-### Upgrading to 1.6
+### Upgrading to 1.7
 
 Back up the Jellyfin configuration, database and Federation plugin data before upgrading. Install the new version, restart Jellyfin and check the last successful sync for each library. For rollback, stop Jellyfin and restore the previous plugin and matching backup together.
 
@@ -102,7 +118,7 @@ Open **Settings → Advanced** to search all settings.
 
 ## Requirements
 
-- Jellyfin 12.x for the current release (1.6.0, built for .NET 10).
+- Jellyfin 12.x for the current release (1.7.0, built for .NET 10).
 - Jellyfin 10.11.x: use 0.0.135 (the last 10.11 build). The 12.x plugin cannot load on 10.11.
 - Your server must be reachable by your friends (port forwarding to your own domain, or Tailscale
   with Funnel; the Friends tab helps set this up).
@@ -110,10 +126,10 @@ Open **Settings → Advanced** to search all settings.
 ## Installation
 
 1. In Jellyfin, go to Dashboard → Plugins → Repositories and add:
-   `https://raw.githubusercontent.com/CrankyVase/JellyfinFederationPlugin/master/manifest.json`
+   `https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/manifest.json`
 2. Install the **Jellyfin Federation** plugin from the catalog.
 3. Restart Jellyfin, then open Dashboard → Plugins → Federation.
-4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-1.6.0.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
+4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-1.7.0.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
 
 Existing friend connections and settings are kept when you update. Plex settings and cached titles
 are also retained while the add-in is absent, but those sources cannot refresh or play until it is installed.

@@ -10,7 +10,7 @@ TAG = json.loads((ROOT / 'meta.json').read_text())['version'].removesuffix('.0')
 
 OUT = ROOT / 'artifacts/friends/release'
 BIN = Path('bin/Release/net10.0')
-URL = f'https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/{TAG}/'
+URL = f'https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/{TAG}/'
 
 
 def archive(name, files):

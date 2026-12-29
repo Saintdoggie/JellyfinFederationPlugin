@@ -23,7 +23,7 @@ namespace Jellyfin.Plugin.Federation.Services
     /// Client for communicating with remote Jellyfin servers. Uses a shared HttpClient
     /// supplied by <see cref="IRemoteServerClientFactory"/> so sockets are reused.
     /// </summary>
-    public class RemoteServerClient : IDisposable
+    public partial class RemoteServerClient : IDisposable
     {
         // A new RemoteServerClient is constructed per call (see
         // RemoteServerClientFactory), so this cache is static/shared rather than an
@@ -1342,7 +1342,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
         private async Task<(string? Token, DateTime? ExpiresUtc, bool Linked, string? Revision)> GetItemGrantCoreAsync(
             string remoteItemId, CancellationToken cancellationToken, string? localActingUserId,
-            string? localActingUserName, FederationTokenPurpose purpose, string? expectedRevision)
+            string? localActingUserName, FederationTokenPurpose purpose, string? expectedRevision, PendingGrant? pending = null)
         {
             try
             {
@@ -1361,6 +1361,13 @@ namespace Jellyfin.Plugin.Federation.Services
                     && (purpose != FederationTokenPurpose.Playback || cached.LinkedOriginal || !PeerTranscodeCapability.NeedsRefresh(_binding.ServerId)))
                 {
                     return (cached.Token, null, cached.LinkedOriginal, cached.Revision);
+                }
+
+                if (purpose == FederationTokenPurpose.Playback && pending == null)
+                {
+                    var key = new GrantKey(_binding.ServerId, _binding.Fingerprint, remoteItemId,
+                        localActingUserId, localActingUserName, expectedRevision);
+                    return await SharedPlaybackGrantAsync(key, cancellationToken).ConfigureAwait(false);
                 }
 
                 object payload = purpose == FederationTokenPurpose.Playback
@@ -1403,47 +1410,61 @@ namespace Jellyfin.Plugin.Federation.Services
                     return default;
                 }
 
-                if (purpose == FederationTokenPurpose.Playback && !result.LinkedOriginal)
+                if (pending == null) return PublishGrant();
+                lock (PendingGrants)
                 {
-                    PeerTranscodeCapability.RecordPlaybackToken(_binding.ServerId, result.RemoteTranscode);
-                    PeerTranscodeCapability.RecordSharedSegments(_binding.ServerId, result.SharedSegments == true);
-                    PeerTranscodeCapability.RecordQualityLadder(_binding.ServerId, result.QualityLadder == true);
-                    PeerTranscodeCapability.RecordSubtitles(_binding.ServerId, result.Subtitles == true);
-                    PeerTranscodeCapability.RecordCopyPlay(_binding.ServerId, result.CopyPlay == true);
-                    PeerTranscodeCapability.RecordSoundOnly(_binding.ServerId, result.SoundOnly == true);
+                    if (pending.Retired) return default;
+                    return PublishGrant();
                 }
 
-                if (purpose != FederationTokenPurpose.Playback
-                    && !string.Equals(result.Purpose, purpose.ToString(), StringComparison.Ordinal))
+                (string?, DateTime?, bool, string?) PublishGrant()
                 {
-                    _logger.LogWarning(
-                        "[Federation] {ServerName} did not confirm a {Purpose} token for item {ItemId}; refusing to reuse a playback-capable token",
-                        _server.Name,
-                        purpose,
-                        remoteItemId);
-                    return default;
-                }
+                    if (purpose == FederationTokenPurpose.Playback && !result.LinkedOriginal)
+                    {
+                        PeerTranscodeCapability.RecordPlaybackToken(_binding.ServerId, result.RemoteTranscode);
+                        PeerTranscodeCapability.RecordSharedSegments(_binding.ServerId, result.SharedSegments == true);
+                        PeerTranscodeCapability.RecordQualityLadder(_binding.ServerId, result.QualityLadder == true);
+                        PeerTranscodeCapability.RecordSubtitles(_binding.ServerId, result.Subtitles == true);
+                        PeerTranscodeCapability.RecordCopyPlay(_binding.ServerId, result.CopyPlay == true);
+                        PeerTranscodeCapability.RecordSoundOnly(_binding.ServerId, result.SoundOnly == true);
+                    }
 
-                // Expire the cached entry a little before the remote's own expiry
-                // for the token (24h when stated); fall back to a conservative
-                // default when the remote didn't say. Rejected tokens are dropped
-                // eagerly by InvalidateItemPlaybackToken from the relay's 401/403
-                // recovery path, so a stale entry never outlives its first real
-                // failure.
-                var cachedUntil = result.ExpiresUtc.HasValue
-                    ? result.ExpiresUtc.Value - ItemTokenExpirySkew
-                    : DateTime.UtcNow + ItemTokenDefaultTtl;
-                // An explicitly short-lived token is still usable for this request,
-                // but must not acquire a new 30-minute lifetime in our cache.
-                if (result.LinkedOriginal && cachedUntil > DateTime.UtcNow.AddMinutes(1))
-                {
-                    cachedUntil = DateTime.UtcNow.AddMinutes(1);
+                    if (purpose != FederationTokenPurpose.Playback
+                        && !string.Equals(result.Purpose, purpose.ToString(), StringComparison.Ordinal))
+                    {
+                        _logger.LogWarning(
+                            "[Federation] {ServerName} did not confirm a {Purpose} token for item {ItemId}; refusing to reuse a playback-capable token",
+                            _server.Name,
+                            purpose,
+                            remoteItemId);
+                        return default;
+                    }
+
+                    // Expire the cached entry a little before the remote's own expiry
+                    // for the token (24h when stated); fall back to a conservative
+                    // default when the remote didn't say. Rejected tokens are dropped
+                    // eagerly by InvalidateItemPlaybackToken from the relay's 401/403
+                    // recovery path, so a stale entry never outlives its first real
+                    // failure.
+                    var cachedUntil = result.ExpiresUtc.HasValue
+                        ? result.ExpiresUtc.Value - ItemTokenExpirySkew
+                        : DateTime.UtcNow + ItemTokenDefaultTtl;
+                    // An explicitly short-lived token is still usable for this request,
+                    // but must not acquire a new 30-minute lifetime in our cache.
+                    if (result.LinkedOriginal && cachedUntil > DateTime.UtcNow.AddMinutes(1))
+                    {
+                        cachedUntil = DateTime.UtcNow.AddMinutes(1);
+                    }
+                    if (cachedUntil > DateTime.UtcNow && CurrentPairing)
+                    {
+                        ItemPlaybackTokenCache[cacheKey] = (cachedUntil, result.Token, result.LinkedOriginal, result.LinkedRevision, _binding.Fingerprint);
+                    }
+                    return (result.Token, result.ExpiresUtc, result.LinkedOriginal, result.LinkedRevision);
                 }
-                if (cachedUntil > DateTime.UtcNow && CurrentPairing)
-                {
-                    ItemPlaybackTokenCache[cacheKey] = (cachedUntil, result.Token, result.LinkedOriginal, result.LinkedRevision, _binding.Fingerprint);
-                }
-                return (result.Token, result.ExpiresUtc, result.LinkedOriginal, result.LinkedRevision);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return default;
             }
             catch (Exception ex)
             {
@@ -1915,7 +1936,12 @@ namespace Jellyfin.Plugin.Federation.Services
             var key = $"{serverId}:{item}:{viewer}";
             if (!ItemPlaybackTokenCache.TryGetValue(key, out var grant)
                 || grant.Token != PeerPlaybackGrants.TokenFromDirectPath(url)) return false;
-            return ItemPlaybackTokenCache.TryRemove(new(key, grant)) && !grant.LinkedOriginal;
+            lock (PendingGrants)
+            {
+                if (!ItemPlaybackTokenCache.TryRemove(new(key, grant))) return false;
+                RetirePendingGrants(serverId, item, viewer);
+                return !grant.LinkedOriginal;
+            }
         }
 
         /// <summary>
@@ -1930,7 +1956,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 return;
             }
 
-            ItemPlaybackTokenCache.TryRemove($"{serverId}:{remoteItemId}:{localUserId ?? string.Empty}", out _);
+            lock (PendingGrants)
+            {
+                ItemPlaybackTokenCache.TryRemove($"{serverId}:{remoteItemId}:{localUserId ?? string.Empty}", out _);
+                RetirePendingGrants(serverId, remoteItemId, localUserId);
+            }
         }
 
         /// <summary>
@@ -1948,9 +1978,13 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var prefix = serverId + ":";
-            foreach (var key in ItemPlaybackTokenCache.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
+            lock (PendingGrants)
             {
-                ItemPlaybackTokenCache.TryRemove(key, out _);
+                RetirePendingGrants(serverId);
+                foreach (var key in ItemPlaybackTokenCache.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
+                {
+                    ItemPlaybackTokenCache.TryRemove(key, out _);
+                }
             }
 
             foreach (var key in UserSessionTokenCache.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
@@ -1983,9 +2017,13 @@ namespace Jellyfin.Plugin.Federation.Services
                 UserSessionTokenCache.TryRemove(key, out _);
             }
 
-            foreach (var key in ItemPlaybackTokenCache.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
+            lock (PendingGrants)
             {
-                ItemPlaybackTokenCache.TryRemove(key, out _);
+                RetirePendingGrants(serverId);
+                foreach (var key in ItemPlaybackTokenCache.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
+                {
+                    ItemPlaybackTokenCache.TryRemove(key, out _);
+                }
             }
 
             PeerStatusCache.TryRemove(serverId, out _);

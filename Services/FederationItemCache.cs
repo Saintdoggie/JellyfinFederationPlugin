@@ -847,6 +847,34 @@ namespace Jellyfin.Plugin.Federation.Services
             return Task.CompletedTask;
         }
 
+        // Atomic replacement retains the temporary file's mode. Set it at
+        // creation so even the first bytes of a catalog or sidecar stay private.
+        // Never truncate an earlier run's temporary file or inherit its mode.
+        internal static FileStream CreateCacheTemp(string destination, FileAccess access, int bufferSize, out string created)
+        {
+            var options = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew, Access = access, Share = FileShare.None, BufferSize = bufferSize
+            };
+            if (!OperatingSystem.IsWindows())
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+            var path = destination + ".tmp";
+            FileStream output;
+            try { output = new FileStream(path, options); }
+            catch (IOException) when (File.Exists(path))
+            {
+                // A leftover file must not block later saves. Keep the new file
+                // in the same directory and require exclusive creation again.
+                path = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                output = new FileStream(path, options);
+            }
+
+            // The caller may clean up only a path that this call actually opened.
+            created = path;
+            return output;
+        }
+
         private bool WriteSnapshot(bool recovered, bool checkpoint = false)
         {
             if (string.IsNullOrEmpty(_cacheFilePath))
@@ -899,10 +927,10 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
                 else
                 {
-                    var tempPath = destination + ".tmp";
+                    string? tempPath = null;
                     try
                     {
-                        using (var file = new FileStream(tempPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 131072))
+                        using (var file = CreateCacheTemp(destination, FileAccess.ReadWrite, 131072, out tempPath))
                         {
                             fingerprint = compact ? CompressSnapshot(payload, file) : SerializeSnapshot(payload, file);
                             file.Flush(flushToDisk: true);
@@ -911,7 +939,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
                     catch
                     {
-                        try { File.Delete(tempPath); }
+                        try { if (tempPath != null) File.Delete(tempPath); }
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
                         if (compact)
                         {

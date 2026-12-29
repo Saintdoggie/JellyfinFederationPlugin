@@ -252,6 +252,27 @@ def smoke():
         qa.check(status == 302 and target.startswith(friend['host'] + '/Plugins/Federation/DirectStream/'), f'The picked copy was not sent to the friend (HTTP {status})')
         print('OWNED PASS: picked copy: first in the answer, stream request redirected to the friend', flush=True)
 
+        stage = 'Android alternate versions use the selected owner and exact bytes'
+        for client in ('Jellyfin Android', 'Jellyfin for Android'):
+            auth_header = {'Authorization': f'MediaBrowser Client="{client}", Device="QA", DeviceId="alternate-{client.replace(" ", "-")}", Version="1"'}
+            login = qa.request(base, '/Users/AuthenticateByName', auth_header, {'Username':'qa-viewer','Pw':''})
+            app = {'Authorization': auth_header['Authorization'] + ', Token="' + login['AccessToken'] + '"'}
+            body = {'UserId': viewer_id, 'MaxStreamingBitrate': 120000000, 'EnableDirectPlay': True, 'EnableDirectStream': True,
+                    'EnableTranscoding': True, 'MediaSourceId': pick, 'DeviceProfile': profile('h264,hevc')}
+            choice = qa.request(base, f'/Items/{own["Id"]}/PlaybackInfo?userId={viewer_id}', app, body)['MediaSources'][0]
+            qa.check(choice['Id'] == pick and choice['Protocol'] == 'File' and choice.get('SupportsDirectPlay')
+                     and '/DirectStream/' not in choice.get('Path',''), 'Android version did not use the static route')
+            status, headers, _ = no_redirect(base, f'/Videos/{own["Id"]}/stream?static=true&mediaSourceId={pick}',
+                {**app, 'Range':'bytes=1234-1590'})
+            target = headers.get('Location') or headers.get('location') or ''
+            qa.check(status == 302 and target.startswith(friend['host'] + '/Plugins/Federation/DirectStream/'), 'Wrong owner')
+            _, portion = qa.request(friend['base'] + target[len(friend['host']):], '', {'Range':'bytes=1234-1590'}, expected=206, raw=True)
+            qa.check(portion == head[1234:1591], 'Seek did not serve the selected owner bytes')
+            del body['MediaSourceId']
+            local = qa.request(base, f'/Items/{own["Id"]}/PlaybackInfo?userId={viewer_id}', app, body)['MediaSources']
+            qa.check(len(local) == 1 and local[0]['Id'].replace('-', '') == own_id, 'An ordinary play lost the local default')
+        print('OWNED PASS: both Android identities selected the exact owner bytes and preserved the local default', flush=True)
+
         stage = 'a picked copy the device cannot play as stored falls back to the own file'
         fallback = negotiate_pick('hevc')
         qa.check(len(fallback) == 1 and fallback[0]['Id'].replace('-', '') == own_id and not fallback[0].get('TranscodingUrl'),

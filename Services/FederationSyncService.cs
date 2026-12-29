@@ -93,7 +93,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
         /// <summary>
         /// Each friend's shared library ids for the sync running now (null entry:
-        /// unknown, the request failed). Filled before any library is synced.
+        /// unknown, the request failed). Published before the affected library syncs.
         /// </summary>
         private System.Collections.Concurrent.ConcurrentDictionary<string, HashSet<string>?>? _sharedLibrariesThisRun;
 
@@ -502,55 +502,14 @@ namespace Jellyfin.Plugin.Federation.Services
             return fresh;
         }
 
-        /// <summary>
-        /// Check phase: reads every enabled friend library's title list before
-        /// anything is downloaded, so each library's status shows what it will
-        /// transfer from the start.
-        /// </summary>
+        // Single-friend syncs still finish all their checks before applying
+        // changes. Full syncs consume the same plans as each library is ready.
         private async Task PlanAllAsync(IEnumerable<LibraryMapping> mappings, PluginConfiguration config, string? onlyServerId, CancellationToken cancellationToken)
         {
-            var work = new List<(LibraryMapping Mapping, RemoteLibrarySource Source, RemoteServer Server)>();
-            foreach (var mapping in mappings)
+            await foreach (var _ in ReadyMappingsAsync(mappings, config, onlyServerId, cancellationToken).ConfigureAwait(false))
             {
-                foreach (var source in mapping.RemoteLibrarySources ?? new List<RemoteLibrarySource>())
-                {
-                    if (onlyServerId != null && source.ServerId != onlyServerId)
-                    {
-                        continue;
-                    }
-
-                    var server = config.RemoteServers?.Find(s => s.Id == source.ServerId);
-                    if (server != null && server.Enabled && !LinkCatalog.IsHiddenLinkedSource(server)
-                        && _freshFlexSources?.Contains(StatusKey(mapping, source)) != true)
-                    {
-                        work.Add((mapping, source, server));
-                    }
-                }
+                // Plans are consumed by the selected sync's existing write loop.
             }
-
-            // Friends are checked at the same time, each friend's own libraries one
-            // after another: a friend never gets more than one request at once from
-            // this server, and a slow friend no longer holds up the others.
-            var plans = new System.Collections.Concurrent.ConcurrentDictionary<string, SourcePlan>(StringComparer.OrdinalIgnoreCase);
-            using var gate = new SemaphoreSlim(MaxParallelFriends);
-            await Task.WhenAll(work.GroupBy(w => w.Server.Id).Select(async friend =>
-            {
-                await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-                try
-                {
-                    foreach (var (mapping, source, server) in friend)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        plans[StatusKey(mapping, source)] = await PlanSourceAsync(mapping, server, source, config, cancellationToken).ConfigureAwait(false);
-                    }
-                }
-                finally
-                {
-                    gate.Release();
-                }
-            })).ConfigureAwait(false);
-
-            _currentPlans = new Dictionary<string, SourcePlan>(plans, StringComparer.OrdinalIgnoreCase);
         }
 
         private int FinishMappingPersistence(LibraryMapping mapping, bool saved, CancellationToken cancellationToken)
@@ -677,71 +636,6 @@ namespace Jellyfin.Plugin.Federation.Services
         }
 
         /// <summary>
-        /// Pulls each Jellyfin friend's current per-user rules for this server's
-        /// users (see <c>Peer/UserRules</c>). A push that was lost - the friend
-        /// changed a rule while this server was down or unreachable - used to leave
-        /// the old copy enforced forever; this makes every sync self-correcting.
-        /// A failed or unsupported request keeps the stored rules. Never throws.
-        /// </summary>
-        private async Task PullFriendUserRulesAsync(IEnumerable<RemoteServer> servers, CancellationToken cancellationToken)
-        {
-            var friends = servers
-                .Where(s => s.Enabled && s.Kind == ServerKind.Jellyfin && !string.IsNullOrEmpty(s.ApiKey))
-                .ToList();
-            var results = await Task.WhenAll(friends.Select(async server =>
-            {
-                try
-                {
-                    var client = _clientFactory.GetClient(server);
-                    return (Server: server, Result: client == null ? null : await client.GetUserRulesAsync(cancellationToken).ConfigureAwait(false));
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogDebug(ex, "[Federation] Could not pull per-user rules from {Server}", server.Name);
-                    return (Server: server, Result: (PeerUserRulesResult?)null);
-                }
-            })).ConfigureAwait(false);
-
-            var changed = false;
-            foreach (var (server, result) in results)
-            {
-                if (result is not { Supported: true })
-                {
-                    continue;
-                }
-
-                if (server.PeerAllowsDownloads != result.AllowDownloads || server.PeerSharesFavorites != result.ShareFavorites)
-                {
-                    server.PeerAllowsDownloads = result.AllowDownloads;
-                    server.PeerSharesFavorites = result.ShareFavorites;
-                    changed = true;
-                }
-
-                var current = server.FriendUserAccessRules ?? new List<RemoteUserAccessRule>();
-                if (SameRules(current, result.Rules))
-                {
-                    continue;
-                }
-
-                server.FriendUserAccessRules = result.Rules.ToList();
-                changed = true;
-                _logger.LogInformation(
-                    "[Federation] {Server} has {Count} per-user rule(s) for this server's users (updated from their server)",
-                    server.Name,
-                    server.FriendUserAccessRules.Count);
-            }
-
-            if (changed)
-            {
-                Plugin.Instance?.SaveConfiguration();
-            }
-        }
-
-        /// <summary>
         /// Re-applies friends' per-user rules to the library without contacting
         /// anyone: restamps the hide tags on every mapping that uses
         /// <paramref name="serverId"/> (all mappings when null) and updates user
@@ -812,40 +706,6 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
             });
             return true;
-        }
-
-        /// <summary>
-        /// Asks each Jellyfin friend which of its libraries it shares with us right
-        /// now (<c>Peer/Libraries</c>), for <see cref="IsRemovalAuthoritative"/>.
-        /// A failed request leaves that friend unknown; it never counts as "nothing
-        /// shared". Never throws.
-        /// </summary>
-        private async Task FetchSharedLibrariesAsync(IEnumerable<RemoteServer> servers, CancellationToken cancellationToken)
-        {
-            var run = new System.Collections.Concurrent.ConcurrentDictionary<string, HashSet<string>?>(StringComparer.Ordinal);
-            await Task.WhenAll(servers
-                .Where(s => s.Enabled && s.Kind == ServerKind.Jellyfin && !string.IsNullOrEmpty(s.ApiKey) && !string.IsNullOrEmpty(s.Id))
-                .Select(async server =>
-                {
-                    try
-                    {
-                        var client = _clientFactory.GetClient(server);
-                        var libraries = client == null ? null : await client.GetLibrariesAsync(cancellationToken).ConfigureAwait(false);
-                        run[server.Id] = libraries?
-                            .Select(l => NormalizeLibraryId(l.Id.ToString()))
-                            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-                    }
-                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogDebug(ex, "[Federation] Could not read which libraries {Server} shares", server.Name);
-                        run[server.Id] = null;
-                    }
-                })).ConfigureAwait(false);
-            _sharedLibrariesThisRun = run;
         }
 
         private static string NormalizeLibraryId(string? id)
@@ -938,11 +798,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 _freshFlexSources = automatic && !_cache.DestructiveReconcileBlocked
                     ? FreshFlexSources(mappings, config) : null;
                 BeginStatusRun(mappings, config, null);
-                await RefreshWanBandwidthAsync(config.RemoteServers ?? new List<RemoteServer>(), cancellationToken).ConfigureAwait(false);
-                await PullFriendUserRulesAsync(config.RemoteServers ?? new List<RemoteServer>(), cancellationToken).ConfigureAwait(false);
-                await FetchSharedLibrariesAsync(config.RemoteServers ?? new List<RemoteServer>(), cancellationToken).ConfigureAwait(false);
-                SyncProgressTracker.Update(operationId, 0, "Checking what each friend has");
-                await PlanAllAsync(mappings, config, null, cancellationToken).ConfigureAwait(false);
+                SyncProgressTracker.Update(operationId, 0, "Checking friend libraries");
 
                 // One-time migration: items created before 0.0.16 never had
                 // SeriesPresentationUniqueKey set (see FederationLibraryManager.
@@ -1006,11 +862,12 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 int totalItems = 0;
                 int failedSources = 0;
-                for (int i = 0; i < mappings.Count; i++)
+                int i = 0;
+                await foreach (var mapping in ReadyMappingsAsync(mappings, config, null, cancellationToken).ConfigureAwait(false))
                 {
-                    var mapping = mappings[i];
+                    i++;
                     cancellationToken.ThrowIfCancellationRequested();
-                    SyncProgressTracker.Update(operationId, totalItems, $"Processing mapping {i + 1}/{mappings.Count}: {mapping.LocalLibraryName}");
+                    SyncProgressTracker.Update(operationId, totalItems, $"Processing mapping {i}/{mappings.Count}: {mapping.LocalLibraryName}");
 
                     if (RemovedSinceSyncStarted(mapping, config))
                     {
@@ -1285,9 +1142,6 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 BeginStatusRun(mappings, config!, serverId);
-                await RefreshWanBandwidthAsync(new[] { server }, cancellationToken).ConfigureAwait(false);
-                await PullFriendUserRulesAsync(new[] { server }, cancellationToken).ConfigureAwait(false);
-                await FetchSharedLibrariesAsync(new[] { server }, cancellationToken).ConfigureAwait(false);
                 await PlanAllAsync(mappings, config!, serverId, cancellationToken).ConfigureAwait(false);
 
                 // Same one-time migrations as SyncAllAsync (see there for details). The
@@ -1700,7 +1554,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
             // A full sync checks every library before downloading anything (see
             // SyncAllAsync); anything else plans its own library here.
-            var plan = _currentPlans != null && _currentPlans.TryGetValue(statusKey, out var planned)
+            var plan = _currentPlans != null && _currentPlans.Remove(statusKey, out var planned)
                 ? planned
                 : await PlanSourceAsync(mapping, server, source, config, cancellationToken).ConfigureAwait(false);
 

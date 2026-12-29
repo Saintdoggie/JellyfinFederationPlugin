@@ -58,7 +58,7 @@ def prepare(old, new, notes):
     require(versions[0]['version'] in (old, old + '.0'), 'Unexpected current manifest version')
     require(all(v['version'] not in (new, new + '.0') for v in versions), 'Duplicate release')
     versions.insert(0, dict(version=new + '.0', changelog=notes, targetAbi='12.0.0.0', timestamp=ts,
-                            sourceUrl=f'https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/{new}/Jellyfin.Federation.zip',
+                            sourceUrl=f'https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/{new}/Jellyfin.Federation.zip',
                             checksum='CHECKSUM_PENDING'))
     edits['manifest.json'] = encode(manifest)
     originals = {name: Path(name).read_bytes() for name in edits}

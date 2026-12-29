@@ -35,13 +35,17 @@ Compatible native clients receive the signed proxy playback address on the recei
 
 The two-server fixture covers HEVC with TrueHD and DTS, 4K original-file delivery, nonzero byte ranges and Moonfin Android TV and tvOS request patterns. Re-run the high-bitrate path with `FEDERATION_QA_4K_TRANSPORT=1 FEDERATION_QA_NATIVE_AUDIO=truehd python3 scripts/federation_peer_smoke.py`. Actual living-room playback and WAN buffering still need verification.
 
-## State right now (2026-12-28, CrankyVase fork)
+## State right now (2026-12-28, Saintdoggie repository)
+
+Use Saintdoggie/JellyfinFederationPlugin on origin for releases and the catalog. Versions 1.2.0 through 1.6.0 and the four checkpoints have been mirrored here with their original ZIPs. Check migration from 1.1.0 as well as the previous release. The parallel grant code lives in PlaybackGrantRequests.cs and the Android alternate copy regression is in federation_owned_title_smoke.py.
+
+Version 1.7.0 moves per-friend preparation into LibrarySyncPlanning. Full sync consumes ready independent libraries while the original sync lock still serializes database work. Recheck merged libraries, cancellation and stale per-user rules with LibrarySyncPlanningTests. DashboardResponsePolicy applies only to elevated actions in the plugin assembly. The peer smoke verifies cache headers and viewer denial. Source filter behavior depends on Jellyfin Web's query shape, so rerun the browser checks after client upgrades.
 
 Version 1.6.0 skips deep serialization only for coordinated sync saves with unchanged catalog and split revisions, matching backing-file stamps and a recent successful deep check. Any new mutation of persisted cache data must advance the relevant revision. Explicit SaveAsync remains the path for mutable DTO edits. SyncSaveTests cover invalidation, recovery and failed file repair. ReconcileStreams batches existing stream reads with individual fallback. Verify the field comparison against the target Jellyfin version on future API upgrades. The browser observer and 5,000-card tests are in federation-badge.js and federation-grid.test.js.
 
 Version 1.5.0 uses one atomic .progress sidecar for either an intermediate compressed snapshot or a committed delta. Never remove it as a temporary file. CacheDelta.cs, CacheCheckpoint.cs and IncrementalCacheTests cover consolidation and recovery. Index block replies are opt-in and reconstructed against the prior page before verifying the full ordered result. Tests are in IndexTagTests.cs. The storage work reduces writes but still scans the serialized snapshot. The index work reduces response bytes but still enumerates visible titles.
 
-Version 1.4.0 keeps the 1.3 import format key for compatible upgrades. If the import interpretation changes, bump the version inside SyncContext. Changes to labels, navigation or the plugin assembly alone should not force a full import. IndexReviewTests cover the daily selective review, weekly full pass, clock changes and legacy stamps. PeerIndexHashCacheTests cover bounded admission when scans cross the cache limit. The 1.4.0 package and repository belong to CrankyVase. Companion has its own release process and remains unchanged.
+Version 1.4.0 keeps the 1.3 import format key for compatible upgrades. If the import interpretation changes, bump the version inside SyncContext. Changes to labels, navigation or the plugin assembly alone should not force a full import. IndexReviewTests cover the daily selective review, weekly full pass, clock changes and legacy stamps. PeerIndexHashCacheTests cover bounded admission when scans cross the cache limit. The 1.4.0 package and repository belong to Saintdoggie. Companion has its own release process and remains unchanged.
 
 ## Previous state (2026-11-29)
 

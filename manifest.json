@@ -8,11 +8,19 @@
     "category": "General",
     "versions": [
       {
+        "version": "1.7.0.0",
+        "changelog": "Independent library syncs, safer per-friend saves and session changes, clearer retry progress and targeted source filtering. Keeps existing choices and playback routes.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-29T03:36:39Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/1.7.0/Jellyfin.Federation.zip",
+        "checksum": "cbf547cfd63564ba2ad2efe63ba62206"
+      },
+      {
         "version": "1.6.0.0",
         "changelog": "Avoid full catalog serialization on verified unchanged syncs, read Jellyfin stream records in batches and limit browser updates to changed cards. Existing settings and playback paths are preserved.",
         "targetAbi": "12.0.0.0",
         "timestamp": "2026-12-29T02:45:09Z",
-        "sourceUrl": "https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/1.6.0/Jellyfin.Federation.zip",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/1.6.0/Jellyfin.Federation.zip",
         "checksum": "8802ccb10732e685817ecc373f436fd1"
       },
       {
@@ -20,7 +28,7 @@
         "changelog": "Atomic incremental saves for large catalogs and smaller changed-page transfers between updated friends. Clean shutdown consolidates the cache. Back up the JSON and its matching .progress file together.",
         "targetAbi": "12.0.0.0",
         "timestamp": "2026-12-28T19:11:48Z",
-        "sourceUrl": "https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/1.5.0/Jellyfin.Federation.zip",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/1.5.0/Jellyfin.Federation.zip",
         "checksum": "b4165a6229705d89d3845e12981f510d"
       },
       {
@@ -28,7 +36,7 @@
         "changelog": "Lighter daily checks for unchanged libraries, faster catalog updates, phone navigation for every dashboard section and direct shortcuts to advanced settings. All existing settings remain available.",
         "targetAbi": "12.0.0.0",
         "timestamp": "2026-12-28T18:48:08Z",
-        "sourceUrl": "https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/1.4.0/Jellyfin.Federation.zip",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/1.4.0/Jellyfin.Federation.zip",
         "checksum": "f90cd59ae519b0bfa6284fa801cc9d11"
       },
       {
@@ -36,7 +44,7 @@
         "changelog": "Basic and Advanced settings, lighter idle polling, smaller repeat syncs between updated friends and Android static video playback from the owner. Existing connections and settings are retained. Includes the optional Rust and Blood checkpoint helper.",
         "targetAbi": "12.0.0.0",
         "timestamp": "2026-12-28T18:35:25Z",
-        "sourceUrl": "https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/1.3.0/Jellyfin.Federation.zip",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/1.3.0/Jellyfin.Federation.zip",
         "checksum": "bbaddaf7d184b513e535ecc3b5d7e107"
       },
       {
@@ -44,7 +52,7 @@
         "changelog": "Faster imports, resumable progress, one-click retries for individual friends and guided setup. Unified home browsing, Flex updates and direct playback improvements. Optional Blood compression on Linux x64.",
         "targetAbi": "12.0.0.0",
         "timestamp": "2026-12-28T18:16:27Z",
-        "sourceUrl": "https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/1.2.0/Jellyfin.Federation.zip",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/1.2.0/Jellyfin.Federation.zip",
         "checksum": "04867a1cf49bb4b478e8ec82313346b3"
       },
       {
@@ -762,11 +770,19 @@
     "category": "General",
     "versions": [
       {
+        "version": "1.7.0.0",
+        "changelog": "Optional Plex integration for Federation 1.7.0.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-29T03:36:39Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/1.7.0/Jellyfin.FederationPlex.zip",
+        "checksum": "4fcba2acdaa5096064504d12d8444389"
+      },
+      {
         "version": "1.6.0.0",
         "changelog": "Optional Plex integration for Federation 1.6.0.",
         "targetAbi": "12.0.0.0",
         "timestamp": "2026-12-29T02:45:09Z",
-        "sourceUrl": "https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/1.6.0/Jellyfin.FederationPlex.zip",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/1.6.0/Jellyfin.FederationPlex.zip",
         "checksum": "113792706fca8376c4fd9fb18b937db7"
       },
       {
@@ -774,7 +790,7 @@
         "changelog": "Optional Plex integration for Federation 1.5.0.",
         "targetAbi": "12.0.0.0",
         "timestamp": "2026-12-28T19:11:48Z",
-        "sourceUrl": "https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/1.5.0/Jellyfin.FederationPlex.zip",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/1.5.0/Jellyfin.FederationPlex.zip",
         "checksum": "3fd90049d91c0310a554235e79e837d2"
       },
       {
@@ -782,7 +798,7 @@
         "changelog": "Optional Plex integration for Federation 1.4.0.",
         "targetAbi": "12.0.0.0",
         "timestamp": "2026-12-28T18:48:08Z",
-        "sourceUrl": "https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/1.4.0/Jellyfin.FederationPlex.zip",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/1.4.0/Jellyfin.FederationPlex.zip",
         "checksum": "cb973b455e9d5e2d555d0d2e7c0e634f"
       },
       {
@@ -790,7 +806,7 @@
         "changelog": "Optional Plex integration for Federation 1.3.0.",
         "targetAbi": "12.0.0.0",
         "timestamp": "2026-12-28T18:35:25Z",
-        "sourceUrl": "https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/1.3.0/Jellyfin.FederationPlex.zip",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/1.3.0/Jellyfin.FederationPlex.zip",
         "checksum": "b769b90e241c0f9f85b2c35b8193451b"
       },
       {
@@ -798,7 +814,7 @@
         "changelog": "Optional Plex integration for Federation 1.2.0.",
         "targetAbi": "12.0.0.0",
         "timestamp": "2026-12-28T18:16:27Z",
-        "sourceUrl": "https://github.com/CrankyVase/JellyfinFederationPlugin/releases/download/1.2.0/Jellyfin.FederationPlex.zip",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/1.2.0/Jellyfin.FederationPlex.zip",
         "checksum": "5b56fdea9e532549114e9872250208f6"
       }
     ]

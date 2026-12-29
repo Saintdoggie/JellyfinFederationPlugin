@@ -29,10 +29,10 @@ public partial class FederationItemCache
             using var writer = new DeltaWriter(original, patch, (int)Math.Min(DeltaLimit, original.Length / 8));
             var digest = SerializeSnapshot(payload, writer);
             writer.Complete(_baseFingerprint);
-            var temp = ProgressPath + ".tmp";
+            string? temp = null;
             try
             {
-                using (var output = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (var output = CreateCacheTemp(ProgressPath, FileAccess.Write, 4096, out temp))
                 {
                     output.Write(DeltaMagic);
                     output.Write(_baseFingerprint);
@@ -44,7 +44,7 @@ public partial class FederationItemCache
             }
             catch
             {
-                try { File.Delete(temp); }
+                try { if (temp != null) File.Delete(temp); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
                 throw;
             }
@@ -76,12 +76,12 @@ public partial class FederationItemCache
     {
         if (!_hasDelta) return true;
         if (_savedFingerprint == null || _baseFingerprint == null) return false;
-        var temp = _cacheFilePath + ".tmp";
+        string? temp = null;
         try
         {
             using (var original = File.OpenRead(_cacheFilePath))
             using (var changes = File.OpenRead(ProgressPath))
-            using (var output = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 131072))
+            using (var output = CreateCacheTemp(_cacheFilePath, FileAccess.Write, 131072, out temp))
             {
                 Span<byte> header = stackalloc byte[5 + 2 * SHA256.HashSizeInBytes];
                 changes.ReadExactly(header);
@@ -99,6 +99,7 @@ public partial class FederationItemCache
                 output.Flush(flushToDisk: true);
             }
             File.Move(temp, _cacheFilePath, overwrite: true);
+            temp = null;
             _baseFingerprint = _savedFingerprint;
             _hasDelta = false;
             File.Delete(ProgressPath);
@@ -106,7 +107,7 @@ public partial class FederationItemCache
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
-            try { File.Delete(temp); }
+            try { if (temp != null) File.Delete(temp); }
             catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException) { }
             _logger.LogWarning(ex, "[Federation] Could not consolidate the catalog. Keep its progress file alongside it");
             return false;

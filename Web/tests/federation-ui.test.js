@@ -397,42 +397,89 @@ test('friend origin tab asks the server for that friend and hides nothing in a l
   dom.window.close();
 });
 
-test('choosing a server tab starts every library at its first page', async () => {
+test('switching source resets only the current grid and never rewrites unrelated browser storage', async t => {
   const { dom } = makeLibraryWindow();
-  await settle();
-  await settle();
-  const store = dom.window.localStorage;
-  store.setItem('movies - lib1', JSON.stringify({ ViewMode: 'grid', SortBy: ['SortName'], StartIndex: 200 }));
-  store.setItem('series - lib2', JSON.stringify({ ViewMode: 'grid', StartIndex: 300 }));
-  store.setItem('unrelated', 'StartIndex 5, not a settings object');
-  // The open page keeps its position in its own state: stand in for that.
-  const updates = [];
-  const pageState = { ViewMode: 'grid', StartIndex: 200 };
-  const root = dom.window.document.createElement('div');
-  root['__reactContainer$test'] = {
-    child: { memoizedState: { memoizedState: 'other', next: { memoizedState: pageState, queue: { dispatch: (update) => updates.push(update) }, next: null } } }
+  const w = dom.window, doc = w.document;
+  t.after(() => w.close());
+  w.history.replaceState({}, '', '#/movies?topParentId=lib1');
+  w.ApiClient.getCurrentUserId = () => 'viewer';
+  await settleMany();
+  const store = w.localStorage;
+  const saved = ['movies - lib1', 'series - lib2', 'other-viewer - movies - lib1', 'unrelated'];
+  for (const key of saved) store.setItem(key, JSON.stringify({ ViewMode: 'grid', StartIndex: 200 }));
+
+  const state = { ViewMode:'grid', StartIndex:200, SortBy:['SortName'] };
+  const updates = [], otherUpdates = [], refreshed = [], invalidated = [];
+  const grid = doc.querySelector('.itemsContainer');
+  const hidden = doc.createElement('div');
+  hidden.className = 'page libraryPage hide';
+  hidden.innerHTML = '<div class="itemsContainer"></div>';
+  doc.body.appendChild(hidden);
+  grid.notifyRefreshNeeded = () => refreshed.push('current');
+  hidden.firstChild.notifyRefreshNeeded = () => refreshed.push('other');
+  function hook(value, output) {
+    return { memoizedState:value, queue:{ dispatch:update => output.push(update) } };
+  }
+  const unrelated = hook({ StartIndex: 250 }, otherUpdates);
+  // DOM can reference a previous render. The updater sees the current offset.
+  unrelated.next = hook({ ...state, StartIndex:0 }, updates);
+  grid['__reactFiber$test'] = { return:{ memoizedState:unrelated } };
+  hidden.firstChild['__reactFiber$test'] = { memoizedState:hook(state, otherUpdates) };
+  const keys = [
+    ['User', 'viewer', 'Items', 'lib1', 'ViewByType', 'movies', { libraryViewSettings: state }],
+    ['User', 'viewer', 'Items', 'lib2', 'ViewByType', 'movies'],
+    ['User', 'other', 'Items', 'lib1', 'ViewByType', 'movies'],
+    ['User', 'viewer', 'Items', 'lib1'],
+    ['User', 'viewer', 'Views'], ['SystemInfo'], ['SyncPlay', 'Groups']
+  ];
+  const queries = keys.map(queryKey => ({ queryKey, isActive:() => true }));
+  const client = {
+    getQueryCache:() => ({ getAll:() => queries }),
+    invalidateQueries: opts => invalidated.push(queries.filter(opts.predicate).map(q => q.queryKey))
   };
-  dom.window.document.body.appendChild(root);
-  const tab = (name) => [...dom.window.document.querySelectorAll('.federation-origin-tab')].find((t) => t.textContent.trim() === name);
+  hidden['__reactContainer$test'] = { memoizedProps:{ client }, memoizedState:hook(state, otherUpdates) };
+  const tab = name => [...doc.querySelectorAll('.federation-origin-tab')].find(el => el.textContent === name);
   tab('Friend').click();
-  await settle();
-  assert.deepEqual(JSON.parse(store.getItem('movies - lib1')), { ViewMode: 'grid', SortBy: ['SortName'], StartIndex: 0 });
-  assert.equal(JSON.parse(store.getItem('series - lib2')).StartIndex, 0);
-  assert.equal(store.getItem('unrelated'), 'StartIndex 5, not a settings object');
+  await settleMany();
+  for (const key of saved) assert.equal(JSON.parse(store.getItem(key)).StartIndex, key === 'movies - lib1' ? 0 : 200, key);
+  assert.deepEqual(refreshed, ['current']);
+  assert.deepEqual(invalidated, [[keys[0]]]);
+  assert.equal(otherUpdates.length, 0);
   assert.equal(updates.length, 1);
-  assert.equal(JSON.stringify(updates[0](pageState)), JSON.stringify({ ViewMode: 'grid', StartIndex: 0 }));
-  assert.equal(pageState.StartIndex, 200, 'the page state object itself is not changed in place');
-  // The same tab again is not a new list.
-  store.setItem('movies - lib1', JSON.stringify({ StartIndex: 100 }));
+  assert.deepEqual({ ...updates[0](state) }, { ...state, StartIndex:0 });
+  assert.equal(state.StartIndex, 200, 'the page state is not mutated');
   tab('Friend').click();
-  await settle();
-  assert.equal(JSON.parse(store.getItem('movies - lib1')).StartIndex, 100);
-  assert.equal(updates.length, 1);
+  assert.equal(updates.length, 1, 'selecting the same tab is a no-op');
   tab('This server').click();
-  await settle();
-  assert.equal(JSON.parse(store.getItem('movies - lib1')).StartIndex, 0);
   assert.equal(updates.length, 2);
-  dom.window.close();
+  assert.equal(otherUpdates.length, 0);
+});
+
+test('home and search refresh just the viewer’s feeds or the active search term', async t => {
+  const { dom } = makeLibraryWindow();
+  t.after(() => dom.window.close());
+  const w = dom.window, doc = w.document;
+  w.ApiClient.getCurrentUserId = () => 'viewer';
+  const keys = [
+    ['User', 'viewer', 'LatestMedia', {}], ['User', 'viewer', 'NextUp', {}],
+    ['User', 'viewer', 'ResumeItems', {}], ['User', 'other', 'NextUp', {}],
+    ['User', 'viewer', 'Views'], ['Search', 'Items', null, null, 'One two'],
+    ['Search', 'Items', null, null, 'Old'], ['Search', 'Video', null, null, 'One two']
+  ];
+  const queries = keys.map((queryKey, i) => ({ queryKey, isActive:() => i === 5 || i === 6 }));
+  const invalidated = [];
+  const client = {
+    getQueryCache:() => ({ getAll:() => queries }),
+    invalidateQueries: filters => invalidated.push(queries.filter(filters.predicate).map(q => q.queryKey))
+  };
+  doc.querySelector('.page')['__reactContainer$test'] = { memoizedProps:{ client } };
+  w.history.replaceState({}, '', '#/home');
+  await settleMany();
+  doc.querySelector('[data-origin="local"]').click();
+  w.history.replaceState({}, '', '#/search?query=One%20two');
+  await settleMany();
+  doc.querySelector('[data-origin="all"]').click();
+  assert.deepEqual(invalidated, [keys.slice(0, 3), [keys[5]]]);
 });
 
 test('server tab reaches the server through XMLHttpRequest too, and sits above the grid', async () => {
@@ -3776,5 +3823,70 @@ test('changing users stops queued requests and discards in-flight favorites', as
     await settleMany();
     assert.equal(releases.length, 2);
     assert.equal(dom.window.document.querySelectorAll('.federation-fav-card').length, 0);
+  } finally { dom.window.close(); }
+});
+
+test('the active client owns sign-out and stored sessions must match the exact Jellyfin base', async t => {
+  for (const [active, addresses, expected] of [
+    [true, ['http://localhost/base'], false],
+    [false, ['http://localhost/elsewhere'], false],
+    [false, ['http://localhost:9999/base'], false],
+    [false, ['http://localhost/base', 'http://localhost/base/'], false],
+    [false, ['http://localhost/base/'], true]
+  ]) {
+    const dom = new JSDOM('<body></body>', { runScripts:'outside-only', url:'http://localhost/base/web/index.html#/home' });
+    try {
+      const w = dom.window;
+      if (active) w.ApiClient = { accessToken: () => null };
+      w.localStorage.setItem('jellyfin_credentials', JSON.stringify({
+        Servers: addresses.map((ManualAddress,i) => ({ ManualAddress, AccessToken:'fixture'+i }))
+      }));
+      const sent = [];
+      w.fetch = async (_,opts) => {
+        if (opts.headers?.Authorization) sent.push(opts.headers.Authorization);
+        return { ok:true, json:async () => ({}) };
+      };
+      w.setInterval = () => 0;
+      w.requestAnimationFrame = fn => w.setTimeout(fn,0);
+      w.eval(badgeScript);
+      await settleMany();
+      assert.equal(sent.length > 0, expected);
+    } finally { dom.window.close(); }
+  }
+});
+
+test('stored startup session recovers when Jellyfin briefly signs out before restoring the same token', async () => {
+  const dom = new JSDOM('<body><div class="page libraryPage"><div class="itemsContainer"><div class="card" data-id="a"></div></div></div></body>',
+    { runScripts:'outside-only', url:'http://localhost/web/index.html#/movies', pretendToBeVisual:true });
+  try {
+    const w = dom.window;
+    w.localStorage.setItem('jellyfin_credentials', JSON.stringify({ Servers:[{ ManualAddress:'http://localhost', AccessToken:'session' }] }));
+    const intervals = [];
+    let catalogCalls = 0;
+    w.setInterval = fn => intervals.push(fn);
+    w.requestAnimationFrame = cb => w.setTimeout(cb, 0);
+    w.fetch = async url => {
+      if (String(url).includes('ClientCatalog')) {
+        catalogCalls++;
+        return Response.json({ items:{a:'Friend'}, hasFriends:true });
+      }
+      if (String(url).includes('ClientSettings')) return Response.json({ showFederatedCloudBadges:true });
+      return Response.json({});
+    };
+    w.eval(badgeScript);
+    w.ApiClient = { accessToken:()=>null, getCurrentUserId:()=>null };
+    await settleMany();
+    assert.equal(catalogCalls, 1);
+    assert.equal(w.document.querySelector('.federation-badge-corner'), null);
+    w.ApiClient.accessToken = () => 'session';
+    w.ApiClient.getCurrentUserId = () => 'viewer';
+    const tick = intervals.find(fn => fn.name === 'watchSession');
+    tick();
+    await settleMany();
+    assert.equal(catalogCalls, 2);
+    assert.ok(w.document.querySelector('.federation-badge-corner'));
+    tick();
+    await settleMany();
+    assert.equal(catalogCalls, 2);
   } finally { dom.window.close(); }
 });

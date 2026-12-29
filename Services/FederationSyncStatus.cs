@@ -29,6 +29,7 @@ namespace Jellyfin.Plugin.Federation.Services
         private readonly ConcurrentDictionary<string, LibrarySyncState> _libraries = new(StringComparer.OrdinalIgnoreCase);
         private string? _filePath;
         private bool _pending;
+        private Guid? _runId;
 
         public bool Running { get; private set; }
 
@@ -84,6 +85,8 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 if (Running) return false;
                 _pending = true;
+                _runId = Guid.NewGuid();
+                FinishedUtc = null;
                 Running = true;
                 StartedUtc = DateTime.UtcNow;
                 return true;
@@ -114,6 +117,8 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             lock (_sync)
             {
+                if (!_pending) _runId = Guid.NewGuid();
+                FinishedUtc = null;
                 var list = sources.ToList();
                 if (replaceAll)
                 {
@@ -126,6 +131,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 foreach (var source in list)
                 {
                     var state = _libraries.GetOrAdd(source.Key, _ => source);
+                    state.RunId = _runId;
                     state.ServerId = source.ServerId;
                     state.ServerName = source.ServerName;
                     state.RemoteLibraryId = source.RemoteLibraryId;
@@ -196,7 +202,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             lock (_sync)
             {
-                foreach (var state in _libraries.Values.Where(s => s.State is not (Done or Failed)))
+                foreach (var state in _libraries.Values.Where(s => s.RunId == _runId && s.State is not (Done or Failed)))
                 {
                     state.State = Failed;
                     state.Error ??= "The sync stopped before this library was finished.";
@@ -235,6 +241,13 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 Save();
             }
+        }
+
+        // A poll must never pair one run's rows with another run's state.
+        internal (Guid? RunId, bool Running, DateTime? StartedUtc, DateTime? FinishedUtc,
+            IReadOnlyList<LibrarySyncState> Libraries) ReadRun()
+        {
+            lock (_sync) return (_runId, Running, StartedUtc, FinishedUtc, Snapshot());
         }
 
         public IReadOnlyList<LibrarySyncState> Snapshot()
@@ -324,6 +337,10 @@ namespace Jellyfin.Plugin.Federation.Services
 
         public int? LastTotal { get; set; }
         public bool Reused { get; set; }
+
+        // Only live polls need this. Existing on-disk history stays compatible.
+        [System.Text.Json.Serialization.JsonIgnore]
+        internal Guid? RunId { get; set; }
 
         public LibrarySyncState Clone() => (LibrarySyncState)MemberwiseClone();
     }

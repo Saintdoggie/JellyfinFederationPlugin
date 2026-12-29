@@ -6243,14 +6243,16 @@ namespace Jellyfin.Plugin.Federation.Api
         public IActionResult GetSyncStatus()
         {
             _syncService.ForgetUnconfiguredLibraries(Plugin.Instance?.Configuration);
-            var status = _syncService.Status;
+            var status = _syncService.Status.ReadRun();
             return Ok(new
             {
+                runId = status.RunId,
                 running = status.Running,
                 startedUtc = status.StartedUtc,
                 finishedUtc = status.FinishedUtc,
-                libraries = status.Snapshot().Select(s => new
+                libraries = status.Libraries.Select(s => new
                 {
+                    runId = s.RunId,
                     key = s.Key,
                     serverId = s.ServerId,
                     serverName = s.ServerName,
