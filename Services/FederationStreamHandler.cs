@@ -34,6 +34,12 @@ namespace Jellyfin.Plugin.Federation.Services
 
         internal static HttpClient ProxyHttpClient => HttpClientOverride ?? DefaultProxyHttpClient;
 
+        // Ordinary requests, including resumes, use the same header budget as
+        // Flex and cached originals. The owner's progressive MP4 encoder can
+        // take longer to start on a busy server.
+        private static readonly TimeSpan HeaderTimeout = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan ConversionHeaderTimeout = TimeSpan.FromMinutes(5);
+
         // A single ReadAsync stalling this long (remote briefly saturated, tunnel
         // hiccup, etc.) is treated as a failed attempt and retried rather than
         // silently hanging for up to the 3-hour HttpClient timeout above.
@@ -694,6 +700,26 @@ namespace Jellyfin.Plugin.Federation.Services
             }
         }
 
+        private async Task<HttpResponseMessage> SendForHeadersAsync(HttpClient transport, HttpRequestMessage request,
+            bool localGateway, CancellationToken cancellationToken)
+        {
+            // BuildDirectGatewayLoopbackUrl uses /stream.mp4 only for a capped
+            // video conversion. A remote URL alone cannot select this budget.
+            var converting = localGateway && request.RequestUri!.AbsolutePath.EndsWith("/stream.mp4", StringComparison.OrdinalIgnoreCase);
+            using var deadline = new CancellationTokenSource(converting ? ConversionHeaderTimeout : HeaderTimeout, _clock);
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+            var reply = await transport.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stop.Token).ConfigureAwait(false);
+            if (stop.IsCancellationRequested)
+            {
+                reply.Dispose();
+                stop.Token.ThrowIfCancellationRequested();
+            }
+
+            // Both timer and linked source are disposed before any body read.
+            // The existing client cancellation and per-read idle limit continue.
+            return reply;
+        }
+
         private async Task<int?> RelayAsync(
             string url,
             HttpRequest request,
@@ -711,6 +737,7 @@ namespace Jellyfin.Plugin.Federation.Services
             byte[]? lookaheadBuffer = null;
             var startupTimer = Stopwatch.StartNew();
             var firstByteWritten = false;
+            var headersSent = false;
             try
             {
                 var range = request.Headers["Range"].FirstOrDefault();
@@ -727,7 +754,6 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
                 var (rangeStartInit, rangeEnd) = ParseRange(range);
                 rangeStart = rangeStartInit;
-                var headersSent = false;
 
                 // 256 KB: the relay is a pure copy loop, so a larger buffer means
                 // proportionally fewer await/syscall round trips per byte on the
@@ -795,13 +821,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         if (!headersSent && playback?.Warm != null && cache == null) return 403;
                         var attemptWatch = Stopwatch.StartNew();
                         var transport = privateFlex ? HttpClientOverride ?? FlexTransport.Client : ProxyHttpClient;
-                        using var headerDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                        if (privateFlex || cache != null) headerDeadline.CancelAfter(TimeSpan.FromSeconds(30));
-                        using var remoteResp = await transport.SendAsync(
-                            remoteReq,
-                            HttpCompletionOption.ResponseHeadersRead,
-                            headerDeadline.Token).ConfigureAwait(false);
-                        headerDeadline.CancelAfter(Timeout.InfiniteTimeSpan);
+                        using var remoteResp = await SendForHeadersAsync(transport, remoteReq, internalRelayKey != null, cancellationToken).ConfigureAwait(false);
                         viewer?.Check();
                         var headersMs = attemptWatch.ElapsedMilliseconds;
                         var firstByteLogged = false;
@@ -891,21 +911,14 @@ namespace Jellyfin.Plugin.Federation.Services
 
                         resumeGuard?.Confirm(remoteReq, remoteResp);
                         if (headersSent && owner != null && !owner.Authorized()) throw new PlaybackCache.RevokedException();
-                        // A resume (headers already sent, resuming from a non-zero
-                        // offset) asked the remote for "bytes={rangeStart}-" and the
-                        // Content-Length already committed to the client covers only
-                        // what was promised on the very first attempt. If an
-                        // intermediate proxy/tunnel strips the Range header on this
-                        // retry, the remote answers 200 with the *whole* file from
-                        // byte 0 instead of 206 from rangeStart - accepting that would
-                        // splice bytes 0..N onto the wire at the position rangeStart
-                        // already reached (corrupted playback) and eventually write
-                        // past the committed Content-Length, which is the exact
-                        // Kestrel mismatch/reset this handler works elsewhere to
-                        // avoid. Require the resume to actually be a resume.
-                        if (headersSent && rangeStart > 0
+                        // The first reply fixed the range advertised to the player.
+                        // A bounded request can still be at byte zero after a failed
+                        // first read. Never replace it with a whole file or a 206
+                        // that would end at a different offset.
+                        if (headersSent && (rangeStart > 0 || rangeEnd.HasValue)
                             && (remoteResp.StatusCode != System.Net.HttpStatusCode.PartialContent
-                                || remoteResp.Content.Headers.ContentRange?.From != rangeStart))
+                                || remoteResp.Content.Headers.ContentRange?.From != rangeStart
+                                || (rangeEnd.HasValue && remoteResp.Content.Headers.ContentRange?.To != rangeEnd)))
                         {
                             response.HttpContext.Abort();
                             return null;
@@ -1195,6 +1208,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 else
                 {
                     _logger.LogWarning("[Federation] Relayed stream from {UpstreamHost} gave up after {Max} consecutive stalls at byte {Offset}", upstreamLabel, MaxAttempts, rangeStart);
+                    if (!headersSent && !response.HasStarted)
+                    {
+                        response.StatusCode = StatusCodes.Status504GatewayTimeout;
+                        return null;
+                    }
                 }
 
                 response.HttpContext.Abort();
