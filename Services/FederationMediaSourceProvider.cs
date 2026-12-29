@@ -212,11 +212,15 @@ namespace Jellyfin.Plugin.Federation.Services
                 var deviceAwarePossible = !adaptive && localUserId.HasValue
                     && (selectionConfig?.SmartSourceSelection == true || !TranscodePolicy.MayConvertForOwnViewers(selectionConfig));
                 var deviceAwareWanted = deviceAwarePossible && entrySources.Length > 1;
-                // A native player negotiating playback needs the provider's
+                // A player negotiating playback may need the provider's
                 // original-file capabilities even when a Proxy item's static
                 // path is current. Jellyfin's static HTTP source is not tailored
                 // to the device and can trigger an unnecessary remux.
-                var nativeOriginalWanted = FederationPlaybackProfileFilter.Get(_httpContextAccessor.HttpContext) != null
+                var context = _httpContextAccessor.HttpContext;
+                var profile = FederationPlaybackProfileFilter.Get(context);
+                var webOriginalWanted = !adaptive && item is Video && localUserId.HasValue && profile != null
+                    && context != null && WebOriginalRequest(context.Request, nativeIdentity.Client);
+                var nativeOriginalWanted = profile != null
                     && NativeClientCapabilities.SupportsRawHttpDirectPlay(_httpContextAccessor.HttpContext?.Request, nativeIdentity.Client, nativeIdentity.Device);
                 var requestedId = RequestedMediaSourceId(item.Id);
                 var automatic = string.IsNullOrEmpty(requestedId) || (Guid.TryParse(requestedId, out var requestedItem) && requestedItem == item.Id);
@@ -274,7 +278,9 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
 
                     primaryAvailable |= i == primaryIndex;
-                    if (named == null && staticSourceCoversPrimary && i == primaryIndex && !adaptive && !deviceAwareWanted && !nativeOriginalWanted && !IsPeerDirect(server))
+                    if (named == null && staticSourceCoversPrimary && i == primaryIndex && !adaptive && !deviceAwareWanted && !nativeOriginalWanted
+                        && !(webOriginalWanted && server.Kind == ServerKind.Jellyfin && !server.IsThroughLink
+                            && IsMp4(src.Container ?? entry.Metadata.Container)) && !IsPeerDirect(server))
                     {
                         // The item's own Path already IS this source (stamped once
                         // at materialization time, outside any request context - see
@@ -285,7 +291,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         // an older path stale immediately and emits a fresh,
                         // user-bound provider source below.
                         //
-                        // Also never skipped for a native player's PlaybackInfo:
+                        // Also keep the source for native and Web negotiation:
                         // the provider can describe the original file for that
                         // device and replace the static source under the same id.
                         //
@@ -353,8 +359,6 @@ namespace Jellyfin.Plugin.Federation.Services
                 // An exact lookup by Jellyfin's source manager only consumes one id.
                 // A warm, already negotiated single-file copy can answer immediately.
                 // A cold or uncertain result rejoins the normal parallel lookup.
-                var context = _httpContextAccessor.HttpContext;
-                var profile = FederationPlaybackProfileFilter.Get(context);
                 var only = -1;
                 if (!adaptive && candidates.Count > 1 && profile == null && localUserId is Guid viewer
                     && !string.IsNullOrWhiteSpace(authorization?.DeviceId)
@@ -808,6 +812,13 @@ namespace Jellyfin.Plugin.Federation.Services
                         && (linkedOriginal || handoff || candidate.Server.StreamingMode == StreamingMode.Proxy || candidate.Server.Kind != ServerKind.Jellyfin);
                     var canOpen = candidate.Server.StreamingMode != StreamingMode.Direct
                         || PlayerReach.PlayerCanOpen(candidate.Path, _httpContextAccessor.HttpContext?.Connection.RemoteIpAddress);
+                    // Long-GOP files can leave holes between the advertised HLS
+                    // timeline and the frames returned after a backward seek.
+                    // Offer the seekable original to Jellyfin for final negotiation.
+                    var webOriginal = webOriginalWanted && hasLive && canOpen && !mustConvert && !linkedOriginal
+                        && candidate.Server.Kind == ServerKind.Jellyfin && !candidate.Server.IsThroughLink
+                        && WebOriginalFits(context!, profile!, candidate.Server, remote, candidate.Path, candidate.Issuer.PeerBase);
+                    if (webOriginal) NativeClientPlaybackPath.MarkWebOriginal(context!, sourceId, candidate.Path);
                     var androidOriginal = canOpen && !mustConvert && !linkedOriginal
                         && item is Video && localUserId.HasValue && IsPeerDirect(candidate.Server)
                         && _httpContextAccessor.HttpContext is { } phoneContext
@@ -860,10 +871,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             FederationPlaybackProfileFilter.Get(_httpContextAccessor.HttpContext),
                             advertised.MediaStreams ?? new List<MediaStream>(),
                             authorization?.User?.AudioLanguagePreference, advertised.Container).ToList(),
-                        // Native apps that can fetch the original directly avoid a
-                        // conversion; browser and known Android raw-HTTP paths keep
-                        // the container-aware Direct Stream/transcode route.
-                        SupportsDirectPlay = androidOriginal || (!mustConvert
+                        SupportsDirectPlay = webOriginal || androidOriginal || (!mustConvert
                             && NativeClientCapabilities.SupportsRawHttpDirectPlay(_httpContextAccessor.HttpContext?.Request, nativeIdentity.Client, nativeIdentity.Device)
                             && (canOpen || staticFallback)),
                         SupportsDirectStream = !mustConvert,
@@ -924,16 +932,44 @@ namespace Jellyfin.Plugin.Federation.Services
             }
         }
 
-        // Keep full negotiation when subtitles may require burn-in, a
-        // different audio track may fit better, or the original cannot be
-        // opened from this page. Never enable raw HTTP Direct Play for Web.
-        private static bool FitsWebStream(HttpRequest request, RemoteServer server, MediaSourceInfo file, string peerBase)
-            => string.Equals(file.Container, "mp4", StringComparison.OrdinalIgnoreCase)
+        // Jellyfin Web can omit Origin on a same-site request. A different
+        // origin must not opt in to the browser-specific original path.
+        private static bool WebOriginalRequest(HttpRequest request, string client)
+            => string.Equals(client, "Jellyfin Web", StringComparison.OrdinalIgnoreCase)
+                && request.Host.HasValue && request.Scheme is "http" or "https"
+                && (request.Headers.Origin.Count == 0 || string.Equals(request.Headers.Origin.ToString(),
+                    $"{request.Scheme}://{request.Host.Value}", StringComparison.OrdinalIgnoreCase));
+
+        private bool WebOriginalFits(HttpContext context, MediaBrowser.Model.Dlna.DeviceProfile profile,
+            RemoteServer server, MediaSourceInfo file, string path, string peerBase)
+        {
+            if (!SimpleWebMp4(file) || SourceFitGroup(server, file) != 0
+                || (FederationPlaybackProfileFilter.BitrateMbps(context) is double limit && SourceBitrate(file) > limit * 1_000_000)
+                || path.Contains("capMbps=", StringComparison.OrdinalIgnoreCase)
+                || DevicePlayFit.Evaluate(profile, "mp4", file.MediaStreams, null).Fit != PlayFit.Direct)
+                return false;
+
+            // Proxy originals use the existing viewer-bound signed relay.
+            return server.StreamingMode == StreamingMode.Proxy
+                || (PeerPlaybackGrants.TokenFromDirectPath(path) != null && WebOwnerReachable(context.Request, server, peerBase));
+        }
+
+        // FFprobe often reports the complete MOV/MP4 demuxer alias list.
+        private static bool IsMp4(string? container)
+            => container?.Split(',', StringSplitOptions.TrimEntries).Contains("mp4", StringComparer.OrdinalIgnoreCase) == true;
+
+        private static bool SimpleWebMp4(MediaSourceInfo file)
+            => IsMp4(file.Container)
                 && file.MediaStreams is { Count: 2 } streams
                 && streams.Any(s => s.Type == MediaStreamType.Video && string.Equals(s.Codec, "h264", StringComparison.OrdinalIgnoreCase))
-                && streams.Any(s => s.Type == MediaStreamType.Audio && string.Equals(s.Codec, "aac", StringComparison.OrdinalIgnoreCase))
-                && PlayerReach.CanOpenHandoff(peerBase, request.Scheme, request.HttpContext.Connection.RemoteIpAddress)
-                && !BrowserPlaybackHeaders.KnownPlaybackProblem(server, peerBase, request.Headers.Origin.ToString());
+                && streams.Any(s => s.Type == MediaStreamType.Audio && string.Equals(s.Codec, "aac", StringComparison.OrdinalIgnoreCase));
+
+        private static bool WebOwnerReachable(HttpRequest request, RemoteServer server, string peerBase)
+            => PlayerReach.CanOpenHandoff(peerBase, request.Scheme, request.HttpContext.Connection.RemoteIpAddress)
+                && !BrowserPlaybackHeaders.KnownPlaybackProblem(server, peerBase, $"{request.Scheme}://{request.Host.Value}");
+
+        private static bool FitsWebStream(HttpRequest request, RemoteServer server, MediaSourceInfo file, string peerBase)
+            => SimpleWebMp4(file) && WebOwnerReachable(request, server, peerBase);
 
         private bool FitsDirectStart(RemoteServer server, MediaSourceInfo file, string path,
             MediaBrowser.Model.Dlna.DeviceProfile profile, long limit, string? language)

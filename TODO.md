@@ -2,6 +2,11 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 2.1.1 · Browser seeks
+
+- [x] Reproduce a stalled backward seek on a merged movie and check decoded frames in both directions in Chromium. Keep the original stream available for compatible H.264/AAC files in Direct and Proxy mode.
+- [ ] Check long gaps between keyframes when HLS is required by subtitles, audio selection or the player. Compare playlist timing against the first timestamps in the returned fragments. Test Safari and embedded TV browsers on physical devices.
+
 ## 2.1.0 and next steps
 
 [Active roadmap, implementation checks and reference projects](docs/PLAYBACK-PLAN.md)

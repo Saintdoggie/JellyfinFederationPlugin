@@ -34,7 +34,7 @@ def hls_version():
     return json.loads((qa.REPO / 'node_modules/hls.js/package.json').read_text())['version']
 
 
-def smoke(*, recovery=None, mode='Direct'):
+def smoke(*, recovery=None, mode='Direct', isolated=False):
     work = Path(tempfile.mkdtemp(prefix='federation-standby-qa-')); os.chmod(work, 0o700)
     suffix = secrets.token_hex(5)
     network = 'fed-standby-' + suffix
@@ -51,8 +51,10 @@ def smoke(*, recovery=None, mode='Direct'):
             '--entrypoint', '/usr/lib/jellyfin-ffmpeg/ffmpeg', qa.JELLYFIN_IMAGE]
         qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=24', '-f', 'lavfi', '-i',
             'sine=frequency=440:sample_rate=48000', '-t', '90', '-c:v', 'libx264', '-preset', 'veryfast', '-b:v', '6M',
+            # Preserve the long GOP used by the browser seek regression.
+            *(['-g', '250'] if recovery is not None else []),
             '-c:a', 'aac', '-metadata:s:a:0', 'language=eng', '-y', movie])
-        qa.run(['podman', 'network', 'create', network])
+        qa.run(['podman', 'network', 'create', *(['--internal'] if isolated else []), network])
         servers = []
         for name in names:
             config = work / name

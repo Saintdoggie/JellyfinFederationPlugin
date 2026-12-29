@@ -10,7 +10,7 @@ their titles in your own libraries without copying the files. A reachable Direct
 This is NOT true federation: it does not connect you to unknown public Jellyfin servers. You only
 connect with servers whose admins you send a friend request to (or accept one from).
 
-Current release: **2.1.0** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
+Current release: **2.1.1** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
 
 ## Get started
 
@@ -33,6 +33,10 @@ Both peers on 1.3.0 or newer can confirm unchanged pages after sharing checks. O
 Starting with 1.4.0, the daily check compares the local import timestamp with the stored index for each unchanged title. It re-fetches entries that are uncertain, merged, skipped or missing. Linked sources, libraries with incoming content filters and recovery runs keep daily full checks. Eligible libraries still fetch every detail at the first scheduled sync after seven days. A change invisible to the remote hash and local timestamp can therefore take up to a week to correct. Flex uses its own schedule.
 
 Upgrading from 1.3.0 can reuse compatible index entries. The first daily review of an older cache will fetch details once to establish local timestamps. No action is required.
+
+### Seeking in Jellyfin Web
+
+If a shared MP4 freezes after you skip back, update the Jellyfin server you sign in to and start a new play. Version 2.1.1 lets a compatible browser request the original video by byte range when it has one H.264 picture track and one AAC sound track. Direct mode gets it from the owner when the browser can reach it. Proxy mode uses the existing relay. Keep your current quality and sharing settings.
 
 ### When a friend is slow
 
@@ -82,7 +86,7 @@ The built-in compressor works automatically. [Optional Rust and Blood compressio
 
 ### Upgrading to 2.1
 
-Federation 2.1 keeps the existing Jellyfin 12 catalog and plugin ID. Keep your existing friends and library mappings. You do not need to pair again. You can upgrade one server at a time. Upgrade both ends to get the new reconnect behavior and file checks. If you use Plex, update your existing Plex integration to the matching 2.1.0 package.
+Federation 2.1 keeps the existing Jellyfin 12 catalog and plugin ID. Keep your existing friends and library mappings. You do not need to pair again. You can upgrade one server at a time. Upgrade both ends to get the new reconnect behavior and file checks. If you use Plex, update your existing Plex integration to the matching 2.1.1 package.
 
 Back up the Jellyfin configuration, database and Federation plugin data before upgrading. Install the new version, restart Jellyfin and check the last successful sync for each library. For rollback, stop Jellyfin and restore the previous plugin and matching backup together.
 
@@ -141,7 +145,7 @@ Open **Settings → Advanced** to search all settings.
 
 ## Requirements
 
-- Jellyfin 12.x for the current release (2.1.0, built for .NET 10).
+- Jellyfin 12.x for the current release (2.1.1, built for .NET 10).
 - Jellyfin 10.11.x: use 0.0.135 (the last 10.11 build). The 12.x plugin cannot load on 10.11.
 - Use a server address your friends can reach, or [pair by code](docs/PAIRING.md) on supported Linux servers. Pairing requires outbound UDP, QUIC and ML-KEM support on both sides. Some routers prevent a direct server link.
 
@@ -151,7 +155,7 @@ Open **Settings → Advanced** to search all settings.
    `https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/manifest.json`
 2. Install the **Jellyfin Federation** plugin from the catalog.
 3. Restart Jellyfin, then open Dashboard → Plugins → Federation.
-4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-2.1.0.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
+4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-2.1.1.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
 
 Existing friend connections and settings are kept when you update. Plex settings and cached titles
 are also retained while the add-in is absent, but those sources cannot refresh or play until it is installed.

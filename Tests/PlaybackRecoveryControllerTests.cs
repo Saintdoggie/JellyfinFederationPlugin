@@ -562,7 +562,7 @@ public sealed class PlaybackRecoveryControllerTests : IDisposable
             if (early)
             {
                 var file = Assert.Single(await play.WaitAsync(TimeSpan.FromSeconds(2)));
-                Assert.False(file.SupportsDirectPlay);
+                Assert.True(file.SupportsDirectPlay);
                 Assert.True(file.SupportsDirectStream);
                 Assert.StartsWith("https://origin.invalid/", file.Path);
                 Assert.Equal(_movie.Id.ToString("N"), file.Id);
@@ -576,6 +576,47 @@ public sealed class PlaybackRecoveryControllerTests : IDisposable
             }
         }
         finally { slow.Hold.TrySetResult(); }
+    }
+
+    [Theory]
+    [InlineData("aliases", true)]
+    [InlineData("proxy", true)]
+    [InlineData("cap", false)]
+    [InlineData("codec", false)]
+    [InlineData("container", false)]
+    [InlineData("extra-track", false)]
+    [InlineData("foreign", false)]
+    [InlineData("audio", false)]
+    [InlineData("unknown-client", false)]
+    [InlineData("adaptive", false)]
+    [InlineData("no-profile", false)]
+    [InlineData("profile-rejects", false)]
+    public async Task WebOriginalRequiresACompatibleSeekableFile(string mode, bool expected)
+    {
+        NativePlayback(mode);
+        _auth.Client = mode == "unknown-client" ? "Jellyfin Webview" : "Jellyfin Web";
+        _plugin.Configuration.EnableAdaptivePlayback = mode == "adaptive";
+        if (mode == "foreign") _controller.Request.Headers.Origin = "https://other.invalid";
+        if (mode == "no-profile") _controller.HttpContext.Items.Clear();
+        if (mode == "profile-rejects")
+            FederationPlaybackProfileFilter.Get(_controller.HttpContext)!.DirectPlayProfiles[0].VideoCodec = "av1";
+        foreach (var server in _plugin.Configuration.RemoteServers)
+        {
+            if (mode == "proxy") server.StreamingMode = StreamingMode.Proxy;
+            var file = _peers[server.Id].Item.MediaSources![0];
+            file.Container = mode == "container" ? "mkv" : "mov,mp4,m4a,3gp,3g2,mj2";
+            if (mode != "extra-track") file.MediaStreams = file.MediaStreams.Take(2).ToArray();
+            if (mode == "audio") file.MediaStreams[1].Codec = "dts";
+            if (mode == "codec") file.MediaStreams[0].Codec = "hevc";
+        }
+        var sources = (await _provider.GetMediaSources(_movie, default)).ToList();
+        Assert.NotEmpty(sources);
+        Assert.All(sources, s => Assert.Equal(expected, s.SupportsDirectPlay));
+        if (mode == "proxy")
+        {
+            NativeClientPlaybackPath.Rewrite(_controller.Request, sources, _movie.Id);
+            Assert.All(sources, s => Assert.StartsWith("https://receiver.invalid/Plugins/Federation/Stream?", s.Path));
+        }
     }
 
     [Theory]

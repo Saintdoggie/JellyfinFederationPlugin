@@ -38,6 +38,18 @@ namespace Jellyfin.Plugin.Federation.Services
             return true;
         }
 
+        private static readonly object WebOriginals = new();
+
+        internal static void MarkWebOriginal(HttpContext context, string id, string path)
+        {
+            if (context.Items[WebOriginals] is not Dictionary<string, string> originals)
+            {
+                originals = new(StringComparer.OrdinalIgnoreCase);
+                context.Items[WebOriginals] = originals;
+            }
+            originals[id] = path;
+        }
+
         private const string StaticFallbackKey = "Federation.NativeStaticFallback";
 
         internal static void MarkStaticFallback(HttpContext context, string sourceId)
@@ -51,7 +63,7 @@ namespace Jellyfin.Plugin.Federation.Services
             ids.Add(sourceId);
         }
 
-        internal static void Rewrite(HttpRequest request, IEnumerable<MediaSourceInfo>? sources, Guid? itemId = null)
+        internal static void Rewrite(HttpRequest request, IEnumerable<MediaSourceInfo>? sources, Guid? itemId = null, string? playSessionId = null)
         {
             if (sources == null || !request.Host.HasValue
                 || (request.Scheme != "http" && request.Scheme != "https"))
@@ -71,8 +83,22 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 var playerBase = request.Scheme + "://" + request.Host.ToUriComponent()
                     + request.PathBase.ToUriComponent().TrimEnd('/');
+                // Web 12 reads the play session from the URL when it reports
+                // playback. Keep that ID in a browser-only fragment so it
+                // reaches neither the owner's gateway nor the signed query.
+                var webSession = source.Id != null && Guid.TryParseExact(playSessionId, "N", out _)
+                    && request.HttpContext.Items[WebOriginals] is Dictionary<string, string> web
+                    && web.TryGetValue(source.Id, out var selected) && selected == source.Path
+                    && path.Fragment.Length == 0 && !QueryHelpers.ParseQuery(path.Query).ContainsKey("PlaySessionId")
+                    ? "#?PlaySessionId=" + playSessionId : string.Empty;
                 if (source.IsRemote)
                 {
+                    if (webSession.Length != 0)
+                    {
+                        source.Path += webSession;
+                        continue;
+                    }
+
                     // Jellyfin has already applied its codec, bitrate, subtitle
                     // and playback policy checks. Only rewrite surviving originals.
                     // Android builds /Videos/.../stream from the item and source
@@ -119,7 +145,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 // Jellyfin has already applied its trusted-proxy settings to the
                 // request. Never read forwarding headers ourselves, and retain
                 // the exact item/user/purpose signature and all query parameters.
-                source.Path = playerBase + "/Plugins/Federation/Stream" + path.Query;
+                source.Path = playerBase + "/Plugins/Federation/Stream" + path.Query + webSession;
             }
         }
     }

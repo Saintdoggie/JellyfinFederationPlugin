@@ -176,13 +176,27 @@ design; this plan is about Direct mode Jellyfin friends.
 
 ## Facts established (do not re-derive)
 
-- A source offered with `SupportsDirectPlay=false` makes Jellyfin hand a
-  server-driven app a `TranscodingUrl` (HLS) even when the device plays the file.
-  jellyfin-web still fetches the original then, through
-  `Videos/{id}/stream?static=true`.
-- The per-app `SupportsDirectPlay` flag only applies to sources the plugin's
-  provider emits (Direct mode). In Proxy mode Jellyfin builds the source from the
-  item's own address.
+- In Jellyfin Web 12.4, disabling Direct Play can force HLS even for a playable
+  MP4. In the long-GOP fixture, a six-second playlist and a backward seek left
+  the browser waiting at 11.54 s between buffered ranges ending at 10.35 s and
+  starting at 17.35 s. The same movie played locally with HTTP byte ranges.
+- Since 2.1.1, an eligible Web profile can negotiate the original on a live
+  authorized Jellyfin copy with a single H.264 video track and one AAC audio
+  track. FFprobe may list several container aliases including MP4. Keep quality
+  caps, client reachability and known header problems in the decision. The
+  owner uses the existing item grant in Direct mode. Proxy uses a viewer-bound
+  relay through the receiver. Adaptive playback keeps its own negotiation.
+- Web 12.4 reads PlaySessionId from its chosen media URL when it reports
+  playback. On a negotiated Web original, keep the response session in the URL
+  fragment. The browser can identify the play without changing a signed query
+  or sending the session to the owner. Missing sessions suppress recovery.
+  Test this behavior again when updating Jellyfin Web.
+- To check a release build with rootless Podman and Playwright, run
+  `python3 scripts/federation_seek_smoke.py --mode Direct` and repeat with
+  `--mode Proxy`. The receiver merges two copies. The viewer clicks Play,
+  pauses and uses the seek bar at 55, 12, 78, 39 and 7 seconds. The test waits
+  for decoded frames near each target, checks the byte route and plays to the
+  last second. Run the separate recovery smoke to test a stopped owner.
 - Jellyfin's `MediaInfoHelper` turns direct stream off (`EnableDirectStream=false`
   unless forced), so "wrapper only" plays arrive as HLS transcode requests whose
   `TranscodeReasons` say why: `ContainerNotSupported`, or `DirectPlayError` when
@@ -358,6 +372,5 @@ not delete anything afterwards without asking. Record results here.
 - When the owner's upload is the narrow side, a lower-bitrate version on another
   server should win (the scorer already ranks by link speed; check it with copy
   plays).
-- A browser could be given the owner's file directly when the owner's address is
-  https and sends the right cross-origin headers; today that happens by redirect
-  only when the schemes match.
+- Check additional browser formats against actual device profiles and owner
+  headers before extending the H.264/AAC original path.

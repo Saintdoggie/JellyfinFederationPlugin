@@ -13,6 +13,34 @@ public class NativeClientPlaybackPathTests
     private const string Gateway = "/Plugins/Federation/Stream";
 
     [Theory]
+    [InlineData("owner", true)]
+    [InlineData("relay", true)]
+    [InlineData("unmarked", false)]
+    [InlineData("changed", false)]
+    [InlineData("denied", false)]
+    [InlineData("bad-session", false)]
+    [InlineData("existing", false)]
+    public void WebSessionStaysInThePlayerOnTheExactNegotiatedOriginal(string mode, bool expected)
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "https";
+        context.Request.Host = new HostString("receiver.example");
+        var id = Guid.NewGuid().ToString("N");
+        var session = mode == "bad-session" ? "other&value" : Guid.NewGuid().ToString("N");
+        var path = mode == "relay" ? "http://localhost:8096" + Gateway + Query
+            : "https://owner.example/Plugins/Federation/DirectStream/abc?token=opaque";
+        if (mode == "existing") path += "&playSessionId=prior";
+        if (mode != "unmarked") NativeClientPlaybackPath.MarkWebOriginal(context, id, path);
+        if (mode == "changed") path += "&other=1";
+        var source = new MediaSourceInfo { Id = id, Path = path, Protocol = MediaProtocol.Http,
+            IsRemote = mode != "relay", SupportsDirectPlay = mode != "denied" };
+        NativeClientPlaybackPath.Rewrite(context.Request, [source], Guid.NewGuid(), session);
+        var sent = mode == "relay" ? "https://receiver.example" + Gateway + Query : path;
+        Assert.Equal(sent + (expected ? "#?PlaySessionId=" + session : ""), source.Path);
+        Assert.Equal(new Uri(path).Query, new Uri(source.Path!).Query);
+    }
+
+    [Theory]
     [InlineData("http://127.0.0.1:8096", "http", "receiver.example:8096", "")]
     [InlineData("http://10.0.0.5:9000/internal", "https", "media.example", "/jellyfin")]
     public void A_direct_play_proxy_path_uses_the_players_server_and_preserves_the_capability(

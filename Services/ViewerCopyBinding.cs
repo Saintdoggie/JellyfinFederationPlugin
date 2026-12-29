@@ -203,14 +203,14 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             // Keep loopback paths inside the media-source manager for ffmpeg.
-            // Only the final PlaybackInfo sent to a native player gets a URL on
+            // Only the final PlaybackInfo sent to a player gets a URL on
             // the server the player is actually connected to.
             if (Get(context.HttpContext) != null
                 && executed.Result is Microsoft.AspNetCore.Mvc.ObjectResult { Value: MediaBrowser.Model.MediaInfo.PlaybackInfoResponse response })
             {
                 PlaybackContinuity.Publish(context.HttpContext, response);
                 NativeClientPlaybackPath.Rewrite(context.HttpContext.Request, response.MediaSources,
-                    context.ActionArguments.TryGetValue("itemId", out var rawItem) && rawItem is Guid itemId ? itemId : null);
+                    context.ActionArguments.TryGetValue("itemId", out var rawItem) && rawItem is Guid itemId ? itemId : null, response.PlaySessionId);
             }
         }
 

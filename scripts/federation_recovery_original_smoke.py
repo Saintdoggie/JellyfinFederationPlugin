@@ -167,13 +167,4 @@ if __name__ == '__main__':
     parser.add_argument('--mode', choices=['Direct', 'Proxy'], default='Direct')
     parser.add_argument('--browser', action='store_true')
     args = parser.parse_args()
-    # Isolate all three fixture servers without changing the shared standby test.
-    original_run = qa.run
-
-    def isolated_run(cmd):
-        if cmd[:3] == ['podman', 'network', 'create']:
-            cmd = cmd[:3] + ['--internal'] + cmd[3:]
-        return original_run(cmd)
-
-    qa.run = isolated_run
-    smoke(recovery=lambda *fixture: check(*fixture, args.mode, args.browser), mode=args.mode)
+    smoke(recovery=lambda *fixture: check(*fixture, args.mode, args.browser), mode=args.mode, isolated=True)

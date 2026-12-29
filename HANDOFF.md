@@ -5,6 +5,14 @@ the rules), then this file (what is going on now), then `TODO.md` (every open it
 newest release first). Keep this file current: update "State right now" whenever a
 release goes out or a piece of work stops half way.
 
+## 2.1.1 · Backward seeks in Jellyfin Web
+
+The original-file path now includes a narrow Web case in FederationMediaSourceProvider.
+Keep Jellyfin's final device negotiation and the signed Direct and Proxy paths.
+Run scripts/federation_seek_smoke.py with --mode Direct and --mode Proxy after
+changes. It checks displayed frames on a clip with widely spaced keyframes.
+Keep the separate recovery test for a lost owner. See DIRECT-PLAY.md.
+
 ## 2.1.0 · Playback and connections
 
 The [active work list](docs/PLAYBACK-PLAN.md) prioritizes native playback,

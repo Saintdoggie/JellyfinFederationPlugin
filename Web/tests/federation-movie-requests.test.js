@@ -35,8 +35,12 @@ async function viewer(t, answer) {
         return { ok: true, json: async () => result };
     };
     w.eval(badge);
-    await settle();
     const $ = selector => w.document.querySelector(selector);
+    // A loaded runner may need more than one frame to mount the header.
+    const deadline = Date.now() + 2000;
+    while (!$('#fedMovieRequestsButton') && Date.now() < deadline) await settle();
+    assert.ok($('#fedMovieRequestsButton'), 'Movie request button did not mount');
+    await settle();
     return { $, calls, change: async () => { user = 'second'; ticks.forEach(f => f()); await settle(); } };
 }
 

@@ -149,34 +149,37 @@ public sealed class FederationChangeNotifierTests : IDisposable
         sync.NotifiedSyncSpacing = TimeSpan.Zero;
         sync.BusyRetryDelay = TimeSpan.FromMilliseconds(10);
         var calls = 0;
-        var done = new TaskCompletionSource();
-        sync.NotifiedSyncOverride = async (serverId, ct) =>
+        var releaseBusy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refreshed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nextRefresh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        sync.NotifiedSyncOverride = async (_, ct) =>
         {
-            await Task.Delay(50, ct);
             var call = Interlocked.Increment(ref calls);
             if (call == 1)
             {
+                await releaseBusy.Task.WaitAsync(ct);
                 return new SyncResult { Success = true, Message = "A sync is already in progress; skipped" };
             }
 
-            done.TrySetResult();
+            if (call == 2) refreshed.TrySetResult();
+            else nextRefresh.TrySetResult();
             return new SyncResult { Success = true, Message = "Refreshed 3 items from Friend" };
         };
 
-        Assert.True(sync.OnFriendCatalogChanged("friend", CancellationToken.None));
-        Assert.False(sync.OnFriendCatalogChanged("friend", CancellationToken.None));
-        Assert.False(sync.OnFriendCatalogChanged("friend", CancellationToken.None));
-        await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Assert.True(sync.OnFriendCatalogChanged("friend", stop.Token));
+        Assert.False(sync.OnFriendCatalogChanged("friend", stop.Token));
+        Assert.False(sync.OnFriendCatalogChanged("friend", stop.Token));
+        releaseBusy.SetResult();
+        await refreshed.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(2, Volatile.Read(ref calls));
 
-        // Scheduled again once the previous one finished.
-        var deadline = DateTime.UtcNow.AddSeconds(5);
-        while (!sync.OnFriendCatalogChanged("friend", CancellationToken.None) && DateTime.UtcNow < deadline)
-        {
-            await Task.Delay(20);
-        }
-
-        Assert.True(DateTime.UtcNow < deadline);
+        // Each notice marks the catalog dirty even when a worker is finishing.
+        // Submit exactly one change and observe its refresh, without polling
+        // the mutating endpoint and perpetually scheduling another pass.
+        sync.OnFriendCatalogChanged("friend", stop.Token);
+        await nextRefresh.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(3, Volatile.Read(ref calls));
     }
 
     [Fact]
