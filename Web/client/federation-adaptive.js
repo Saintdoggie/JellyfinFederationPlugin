@@ -362,6 +362,9 @@
               entry.hls.attachMedia(video); entry.hls.loadSource(parsed.href);
               entry.hls.on(Hls.Events.ERROR, (_, data) => {
                 if (!data.fatal) return;
+                if (this.restartLoading(entry, data)) return;
+                clearTimeout(entry.reloadTimer);
+                entry.reloadTimer = null;
                 if (this.active === entry) this.schedule(true);
                 entry.error = true;
                 console.warn('[Federation] HLS playback failed', {
@@ -381,6 +384,45 @@
           return entry;
         } catch (error) { this.disposeSource(entry); throw error; }
       }
+      // Keep the current MediaSource and its buffered timeline intact when
+      // hls.js has exhausted its own retries on a transient network failure.
+      // Never reload a manifest, switch a named file or bypass a refusal here.
+      restartLoading(entry, failure) {
+        if (entry !== this.active || entry.disposed || entry.error || entry.video.error || entry.video.ended ||
+            !this.sameViewer() || !entry.hls || failure.type !== 'networkError' ||
+            !['fragLoadError', 'fragLoadTimeOut', 'levelLoadError', 'levelLoadTimeOut'].includes(failure.details)) return false;
+        var status = Number(failure.response && failure.response.code || 0);
+        if (![0, 408, 502, 503, 504].includes(status)) return false;
+        var network = failure.networkDetails;
+        if (network && typeof network.getResponseHeader === 'function') {
+          try { if (network.getResponseHeader('Retry-After') != null) return false; }
+          catch (_) { return false; }
+        }
+        var headers = network && network.headers || failure.response && failure.response.headers;
+        if (headers && (typeof headers.get === 'function' ? headers.get('Retry-After') != null :
+          Object.keys(headers).some(key => key.toLowerCase() === 'retry-after'))) return false;
+        if (entry.reloadTimer != null) return true;
+        var now = Date.now();
+        if (!entry.reloadUntil || now >= entry.reloadUntil) {
+          entry.reloadUntil = now + 45000;
+          entry.reloads = 0;
+        }
+        if (entry.reloads >= 2) return false;
+        var delayMs = entry.reloads++ === 0 ? 250 : 900;
+        entry.reloadTimer = setTimeout(() => {
+          entry.reloadTimer = null;
+          if (entry !== this.active || entry.disposed || entry.error || entry.video.error || entry.video.ended || !this.sameViewer()) return;
+          try {
+            // Use the current playhead, including a seek made during the gap.
+            // skipSeekToStartPosition preserves queued frames and pause state.
+            entry.hls.startLoad(Math.max(0, entry.video.currentTime), true);
+          } catch (_) {
+            entry.error = true;
+            this.schedule(true);
+          }
+        }, delayMs);
+        return true;
+      }
       bind(entry) {
         var video = entry.video;
         ['timeupdate', 'pause', 'volumechange', 'waiting'].forEach((name) => video.addEventListener(name, () => {
@@ -388,12 +430,24 @@
           if (name === 'timeupdate' && !video.seeking && !video.error && !entry.error && video.readyState >= 2 && entry.confirmed !== video.currentTime + entry.offset) { entry.confirmed = video.currentTime + entry.offset; this.waitingAt = 0; if (!this.healthySince) this.healthySince = Date.now(); this.lastTime = this.currentTime(); }
           if (name === 'waiting' && !this.waitingAt) {
             this.waitingAt = Date.now(); this.healthySince = 0;
+            // A short pause can heal on its own. A persistent stall should
+            // not have to wait for the next ten-second ranking poll.
+            clearTimeout(entry.stallTimer);
+            var started = this.waitingAt;
+            entry.stallTimer = setTimeout(() => {
+              if (this.active === entry && this.waitingAt === started && !video.seeking && !video.paused &&
+                  bufferedAhead(video, video.currentTime) < 1 && this.sameViewer()) this.schedule(true);
+            }, 3250);
             console.debug('[Federation] Playback waiting', { bufferedSeconds: Math.round(bufferedAhead(video, video.currentTime) * 10) / 10 });
           }
           this.emit(name);
         }));
         video.addEventListener('playing', () => { if (this.active === entry) { this.waitingAt = 0; if (!this.healthySince) this.healthySince = Date.now(); this.emit('unpause'); } });
-        video.addEventListener('seeking', () => { if (this.active === entry) this.cancelPreparation(); });
+        video.addEventListener('seeking', () => {
+          if (this.active !== entry) return;
+          this.waitingAt = 0; clearTimeout(entry.stallTimer);
+          this.cancelPreparation();
+        });
         video.addEventListener('error', () => { if (this.active === entry) { entry.error = true; this.schedule(true); } });
         video.addEventListener('ended', () => { if (this.active === entry) { this.lastTime = this.currentTime(); this.emit('stopped'); this.cleanup(); } });
       }
@@ -403,7 +457,7 @@
         this.timer = setTimeout(() => this.evaluate().finally(() => this.schedule()), immediate ? 0 : 9000 + Math.random() * 2000);
       }
       async evaluate() {
-        if (!this.enabled || !this.active || this.policy.pinned || this.preparing || this.evaluating || document.fullscreenElement === this.active.video
+        if (!this.enabled || !this.active || this.active.reloadTimer != null || this.policy.pinned || this.preparing || this.evaluating || document.fullscreenElement === this.active.video
           || document.pictureInPictureElement === this.active.video || (this.paused() && !this.active.error)) return;
         var revision = this.revision;
         this.evaluating = true;
@@ -533,6 +587,7 @@
       }
       disposeSource(entry) {
         if (!entry || entry.disposed) return; entry.disposed = true;
+        clearTimeout(entry.stallTimer); clearTimeout(entry.reloadTimer);
         if (entry.hls) entry.hls.destroy();
         entry.video.pause(); entry.video.removeAttribute('src'); entry.video.load(); entry.video.remove(); this.stopEncoding(entry.session, entry.api);
       }

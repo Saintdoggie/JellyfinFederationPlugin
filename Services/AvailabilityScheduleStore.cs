@@ -223,9 +223,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     Directory.CreateDirectory(directory);
                 }
 
-                var tmp = _path + ".tmp";
-                File.WriteAllText(tmp, JsonSerializer.Serialize(_state, JsonOptions));
-                File.Move(tmp, _path, overwrite: true);
+                PrivateState.Save(_path, _state, JsonOptions);
                 _lastWriteUtc = DateTime.UtcNow;
             }
         }

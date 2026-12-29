@@ -118,15 +118,38 @@ namespace Jellyfin.Plugin.Federation.Services.DirectLink
             return new DirectLinkIdentity(created);
         }
 
-        private static void SaveIdentity(string path, string passwordPath, X509Certificate2 certificate, string password)
+        internal static void SaveIdentity(string path, string passwordPath, X509Certificate2 certificate, string password)
         {
-            var temp = path + ".tmp";
-            File.WriteAllBytes(temp, Array.Empty<byte>());
-            RestrictToOwner(temp);
-            File.WriteAllBytes(temp, certificate.Export(X509ContentType.Pkcs12, password));
-            File.WriteAllText(passwordPath, ApiKeyProtector.Protect(password));
-            RestrictToOwner(passwordPath);
-            File.Move(temp, path, overwrite: true);
+            var previous = File.Exists(passwordPath) ? File.ReadAllBytes(passwordPath) : null;
+            var bytes = certificate.Export(X509ContentType.Pkcs12, password);
+            var passwordChanged = false;
+            try
+            {
+                PrivateState.Replace(path, output =>
+                {
+                    output.Write(bytes);
+                    output.Flush();
+                    // Keep the previous plain-text file format for the
+                    // protected value. Both files are private at creation.
+                    var protectedBytes = System.Text.Encoding.UTF8.GetBytes(ApiKeyProtector.Protect(password));
+                    try { PrivateState.Replace(passwordPath, destination => destination.Write(protectedBytes)); }
+                    finally { CryptographicOperations.ZeroMemory(protectedBytes); }
+                    passwordChanged = true;
+                });
+            }
+            catch when (passwordChanged)
+            {
+                // Roll back a failed final certificate rename. Otherwise the
+                // previous private key becomes unreadable on the next boot.
+                if (previous == null) File.Delete(passwordPath);
+                else PrivateState.Replace(passwordPath, destination => destination.Write(previous));
+                throw;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(bytes);
+                if (previous != null) CryptographicOperations.ZeroMemory(previous);
+            }
         }
 
         private static X509Certificate2 Create(string commonName)
@@ -153,13 +176,5 @@ namespace Jellyfin.Plugin.Federation.Services.DirectLink
         internal static X509KeyStorageFlags KeyFlags => RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
             ? X509KeyStorageFlags.Exportable
             : X509KeyStorageFlags.EphemeralKeySet;
-
-        private static void RestrictToOwner(string path)
-        {
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            {
-                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            }
-        }
     }
 }

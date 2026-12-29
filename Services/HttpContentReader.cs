@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Buffers;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
@@ -21,24 +22,40 @@ namespace Jellyfin.Plugin.Federation.Services
                 throw new InvalidDataException("The remote response exceeds the permitted size.");
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             using var source = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            using var buffer = new MemoryStream(Math.Min(maximumBytes, 64 * 1024));
-            var chunk = new byte[32 * 1024];
-            while (true)
+            // A tiny grant response used to allocate a 64 KiB backing store,
+            // a 32 KiB read buffer and a final copy. Read directly into the
+            // bounded result. Do not preallocate a huge untrusted length.
+            var declared = content.Headers.ContentLength;
+            if (declared is >= 0 and <= ControlJsonLimit)
             {
-                var read = await source.ReadAsync(chunk, cancellationToken).ConfigureAwait(false);
-                if (read == 0)
-                {
-                    return buffer.ToArray();
-                }
-
-                if (buffer.Length + read > maximumBytes)
-                {
-                    throw new InvalidDataException("The remote response exceeds the permitted size.");
-                }
-
-                await buffer.WriteAsync(chunk.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                var bytes = new byte[(int)declared.Value];
+                try { await source.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false); }
+                catch (EndOfStreamException ex) { throw new InvalidDataException("Incomplete remote response.", ex); }
+                if (await source.ReadAsync(new byte[1], cancellationToken).ConfigureAwait(false) != 0)
+                    throw new InvalidDataException("Remote response exceeds its advertised length.");
+                return bytes;
             }
+
+            using var buffer = new MemoryStream(Math.Min(maximumBytes, 4096));
+            var chunk = ArrayPool<byte>.Shared.Rent(32 * 1024);
+            try
+            {
+                while (true)
+                {
+                    var read = await source.ReadAsync(chunk, cancellationToken).ConfigureAwait(false);
+                    if (read == 0) break;
+                    if (buffer.Length + read > maximumBytes || buffer.Length + read > declared)
+                        throw new InvalidDataException("The remote response exceeds the permitted size.");
+                    buffer.Write(chunk, 0, read);
+                }
+
+                if (declared.HasValue && buffer.Length != declared)
+                    throw new InvalidDataException("Incomplete remote response.");
+                return buffer.ToArray();
+            }
+            finally { ArrayPool<byte>.Shared.Return(chunk, clearArray: true); }
         }
     }
 

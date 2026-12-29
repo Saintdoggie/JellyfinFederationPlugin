@@ -31,7 +31,9 @@ namespace Jellyfin.Plugin.Federation.Services.DirectLink
         private readonly SocketAddress _peer;
         private readonly SocketAddress _listener;
         private long _dropped;
-        private int _started;
+        private readonly object _lifetime = new();
+        private Thread? _inbound;
+        private Thread? _outbound;
         private int _disposed;
 
         private UdpBridge(Socket outer, Socket inner, IPEndPoint peer, int listenerPort)
@@ -117,25 +119,28 @@ namespace Jellyfin.Plugin.Federation.Services.DirectLink
         /// <summary>Starts copying. Call once the listener is being bound.</summary>
         public void Start()
         {
-            if (Interlocked.Exchange(ref _started, 1) == 1)
+            lock (_lifetime)
             {
-                return;
+                if (_disposed != 0 || _inbound != null) return;
+                _inbound = Run("federation-link-in", () => Pump(_outer, _inner, _peer, _listener));
+                _outbound = Run("federation-link-out", () => Pump(_inner, _outer, _listener, _peer));
             }
-
-            Run("federation-link-in", () => Pump(_outer, _inner, _peer, _listener));
-            Run("federation-link-out", () => Pump(_inner, _outer, _listener, _peer));
         }
 
         /// <inheritdoc />
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) == 1)
+            lock (_lifetime)
             {
-                return;
+                if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+                _outer.Dispose();
+                _inner.Dispose();
+                // A blocking receive can retain the native socket briefly
+                // after Dispose. Let both pumps release it before the next
+                // attempt binds this pairing's fixed port.
+                _inbound?.Join(TimeSpan.FromSeconds(1));
+                _outbound?.Join(TimeSpan.FromSeconds(1));
             }
-
-            _outer.Dispose();
-            _inner.Dispose();
         }
 
         /// <summary>Whether two IPv4 socket addresses name the same address and port.</summary>
@@ -179,8 +184,12 @@ namespace Jellyfin.Plugin.Federation.Services.DirectLink
             socket.Blocking = true;
         }
 
-        private static void Run(string name, ThreadStart body)
-            => new Thread(body) { IsBackground = true, Name = name }.Start();
+        private static Thread Run(string name, ThreadStart body)
+        {
+            var thread = new Thread(body) { IsBackground = true, Name = name };
+            thread.Start();
+            return thread;
+        }
 
         private static bool Passing(SocketError error)
             => error is SocketError.ConnectionReset or SocketError.ConnectionRefused or SocketError.HostUnreachable

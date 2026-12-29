@@ -44,7 +44,7 @@ namespace Jellyfin.Plugin.Federation.Services
         // Same rationale as PlaybackInfoCache above (a client is constructed per
         // call, so this has to be static to survive between them). Keeps one sync
         // cycle from probing the same server once per mapping/source.
-        private static readonly ConcurrentDictionary<string, (DateTime Expires, FederationPeerStatus Status)> PeerStatusCache = new();
+        private static readonly ConcurrentDictionary<string, (DateTime Expires, FederationPeerStatus Status, string Pairing)> PeerStatusCache = new();
         private static readonly TimeSpan PeerStatusCacheTtl = TimeSpan.FromSeconds(30);
 
         // Per-user streaming session tokens (see FederationUserSessionTokenService
@@ -83,6 +83,24 @@ namespace Jellyfin.Plugin.Federation.Services
         // per-remote-user access rules at MINT time: a token minted under user
         // A's rule check must not silently authorize user B.
         private static readonly ConcurrentDictionary<string, (DateTime Expires, string Token, bool LinkedOriginal, string? Revision, string Pairing)> ItemPlaybackTokenCache = new();
+
+        // Sweep lazily so an idle Jellyfin host needs no timer. Remove the
+        // observed value only: a fresh grant can replace an expired one while
+        // another request walks the cache.
+        private static long _nextGrantSweep;
+        private static void SweepExpiredGrants()
+        {
+            var now = DateTime.UtcNow;
+            var next = Volatile.Read(ref _nextGrantSweep);
+            if (next > now.Ticks || Interlocked.CompareExchange(ref _nextGrantSweep,
+                now.AddMinutes(5).Ticks, next) != next) return;
+            foreach (var pair in ItemPlaybackTokenCache)
+                if (pair.Value.Expires <= now) ItemPlaybackTokenCache.TryRemove(pair);
+            foreach (var pair in UserSessionTokenCache)
+                if (pair.Value.Expires <= now) UserSessionTokenCache.TryRemove(pair);
+            foreach (var pair in SessionEndpointUnsupportedCache)
+                if (pair.Value.Until <= now) SessionEndpointUnsupportedCache.TryRemove(pair);
+        }
 
         // An original relayed from a sibling is not evidence about the host's
         // own encoders. Keep that restriction with this viewer's exact grant.
@@ -491,11 +509,16 @@ namespace Jellyfin.Plugin.Federation.Services
         /// version without the endpoint and null when the request failed; neither
         /// may clear the rules already stored.
         /// </summary>
-        public async Task<PeerUserRulesResult?> GetUserRulesAsync(CancellationToken cancellationToken = default)
+        public Task<PeerUserRulesResult?> GetUserRulesAsync(CancellationToken cancellationToken = default)
+            => GetUserRulesAsync(cancellationToken, TimeSpan.FromSeconds(15));
+
+        internal async Task<PeerUserRulesResult?> GetUserRulesAsync(CancellationToken cancellationToken, TimeSpan budget)
         {
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            stop.CancelAfter(budget);
             try
             {
-                using var response = await _httpClient.GetAsync("/Plugins/Federation/Peer/UserRules", cancellationToken).ConfigureAwait(false);
+                using var response = await _httpClient.GetAsync("/Plugins/Federation/Peer/UserRules", stop.Token).ConfigureAwait(false);
                 if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
                 {
                     return PeerUserRulesResult.Unsupported;
@@ -506,8 +529,9 @@ namespace Jellyfin.Plugin.Federation.Services
                     return null;
                 }
 
-                var content = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
+                var content = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, stop.Token).ConfigureAwait(false);
                 var body = JsonSerializer.Deserialize<PeerUserRulesBody>(content, JsonOpts);
+                stop.Token.ThrowIfCancellationRequested();
                 return body?.Rules == null ? null : new PeerUserRulesResult(true, body.Rules, body.AllowDownloads, body.ShareFavorites);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1059,7 +1083,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     _server.Name,
                     playbackInfo?.MediaSources?.Count ?? 0);
 
-                if (!CurrentPairing || slot.Retired) return null;
+                if (cancellationToken.IsCancellationRequested || !CurrentPairing || slot.Retired) return null;
                 if (playbackInfo != null && (playbackInfo.MediaSources?.Count ?? 0) > 0)
                 {
                     slot.Expires = DateTime.UtcNow + PlaybackInfoCacheTtl;
@@ -1224,7 +1248,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             try
             {
-                var response = await _httpClient.GetAsync("/Plugins/Federation/Peer/Libraries", cancellationToken).ConfigureAwait(false);
+                using var response = await _httpClient.GetAsync("/Plugins/Federation/Peer/Libraries", cancellationToken).ConfigureAwait(false);
                 response.EnsureSuccessStatusCode();
 
                 var content = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
@@ -1276,7 +1300,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
                     catch (Exception itemEx)
                     {
-                        _logger.LogError(itemEx, "[Federation] Error parsing library item");
+                        _logger.LogWarning(itemEx, "[Federation] Incomplete library list. No sharing changes inferred.");
+                        return null;
                     }
                 }
 
@@ -1447,6 +1472,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     return default;
                 }
 
+                if (result.ExpiresUtc <= DateTime.UtcNow) return default;
+                SweepExpiredGrants();
                 if (pending == null) return PublishGrant();
                 lock (PendingGrants)
                 {
@@ -1598,7 +1625,9 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 var body = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
                 var batch = JsonSerializer.Deserialize<PlaybackTokenBatchResponse>(body, JsonOpts);
-                if (batch?.Tokens == null || !CurrentPairing)
+                if (batch?.Tokens == null || !CurrentPairing || batch.Tokens.Count > uncached.Count
+                    || !string.Equals(batch.Purpose, nameof(FederationTokenPurpose.Image), StringComparison.OrdinalIgnoreCase)
+                    || batch.ExpiresUtc <= DateTime.UtcNow)
                 {
                     foreach (var id in uncached)
                     {
@@ -1608,24 +1637,21 @@ namespace Jellyfin.Plugin.Federation.Services
                     return result;
                 }
 
+                SweepExpiredGrants();
                 var cachedUntil = batch.ExpiresUtc.HasValue
                     ? batch.ExpiresUtc.Value - ItemTokenExpirySkew
                     : DateTime.UtcNow + ItemTokenDefaultTtl;
-                if (cachedUntil <= DateTime.UtcNow)
-                {
-                    cachedUntil = DateTime.UtcNow + ItemTokenDefaultTtl;
-                }
-
+                // Owners return normalized GUIDs. Keep the caller's spelling
+                // for the result as well as for a later single-poster lookup.
+                static string Canonical(string id) => Guid.TryParse(id, out var guid) ? guid.ToString("N") : id;
+                var requested = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var raw in uncached) requested.TryAdd(Canonical(raw), raw);
                 foreach (var entry in batch.Tokens)
                 {
-                    var id = entry.ItemId;
-                    if (string.IsNullOrWhiteSpace(id))
-                    {
-                        continue;
-                    }
+                    if (string.IsNullOrWhiteSpace(entry?.ItemId) || !requested.Remove(Canonical(entry.ItemId), out var id)) continue;
 
-                    result[id!] = entry.Token;
-                    if (!string.IsNullOrEmpty(entry.Token))
+                    result[id] = entry.Token;
+                    if (!string.IsNullOrEmpty(entry.Token) && cachedUntil > DateTime.UtcNow)
                     {
                         var cacheKey = $"{_binding.ServerId}:{id}:{localActingUserId ?? string.Empty}:{FederationTokenPurpose.Image}";
                         ItemPlaybackTokenCache[cacheKey] = (cachedUntil, entry.Token!, false, null, _binding.Fingerprint);
@@ -2194,21 +2220,66 @@ namespace Jellyfin.Plugin.Federation.Services
         /// 401/403) is <see cref="FederationPeerStatus.Unknown"/>.
         /// </para>
         /// </summary>
-        public async Task<FederationPeerStatus> GetFederationPeerStatusAsync(CancellationToken cancellationToken = default)
+        public Task<FederationPeerStatus> GetFederationPeerStatusAsync(CancellationToken cancellationToken = default)
+            => GetFederationPeerStatusAsync(cancellationToken, TimeSpan.FromSeconds(10));
+
+        // The timeout covers headers AND the small public identity body.
+        // ResponseHeadersRead otherwise ends HttpClient's timeout at headers.
+        internal async Task<FederationPeerStatus> GetFederationPeerStatusAsync(CancellationToken cancellationToken, TimeSpan budget)
         {
             var cacheKey = _binding.ServerId ?? _server.Url;
-            if (PeerStatusCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTime.UtcNow)
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!CurrentPairing) return FederationPeerStatus.Unknown;
+            if (PeerStatusCache.TryGetValue(cacheKey, out var cached) && cached.Pairing == _binding.Fingerprint
+                && cached.Expires > DateTime.UtcNow)
             {
                 return cached.Status;
             }
 
-            var status = await ProbeFederationPeerStatusAsync(cancellationToken).ConfigureAwait(false);
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            stop.CancelAfter(budget);
+            var status = await ProbeFederationPeerStatusAsync(stop.Token).ConfigureAwait(false);
 
             // Cached briefly so a sync covering several mappings/sources on the same
             // server does not re-probe once per source. Short enough that a plugin
             // installed or removed mid-session is still noticed on the next cycle.
-            PeerStatusCache[cacheKey] = (DateTime.UtcNow.Add(PeerStatusCacheTtl), status);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (stop.IsCancellationRequested || !CurrentPairing) return FederationPeerStatus.Unknown;
+            // A second removal check must have fresh evidence. Likewise a
+            // manual retry after an outage should get another chance right away.
+            if (status == FederationPeerStatus.Installed)
+                PeerStatusCache[cacheKey] = (DateTime.UtcNow.Add(PeerStatusCacheTtl), status, _binding.Fingerprint);
             return status;
+        }
+
+        // Used by a single, sequential friend plan only. Failures and
+        // negative evidence must be checked afresh on the next run.
+        internal sealed class PeerCheck
+        {
+            private string? _binding;
+            private FederationPeerStatus _result;
+
+            internal void ConfirmPeer(RemoteServerClient client)
+            {
+                if (!client.CurrentPairing) return;
+                // An authenticated rules or library reply demonstrated that
+                // the plugin is installed, even behind a hidden admin route.
+                _binding = client._binding.Fingerprint;
+                _result = FederationPeerStatus.Installed;
+            }
+
+            internal async Task<FederationPeerStatus> ReadAsync(RemoteServerClient client, CancellationToken token)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!client.CurrentPairing) return FederationPeerStatus.Unknown;
+                if (_binding != null && _binding != client._binding.Fingerprint) return FederationPeerStatus.Unknown;
+                if (_binding == null)
+                {
+                    _result = await client.GetFederationPeerStatusAsync(token).ConfigureAwait(false);
+                    _binding = client._binding.Fingerprint;
+                }
+                return client.CurrentPairing ? _result : FederationPeerStatus.Unknown;
+            }
         }
 
         private async Task<FederationPeerStatus> ProbeFederationPeerStatusAsync(CancellationToken cancellationToken)
@@ -2260,7 +2331,13 @@ namespace Jellyfin.Plugin.Federation.Services
                 using var alive = await _httpClient.GetAsync("/System/Info/Public", cancellationToken).ConfigureAwait(false);
                 if (alive.IsSuccessStatusCode)
                 {
-                    return FederationPeerStatus.NotInstalled;
+                    // A proxy login page can return HTTP 200 for every path.
+                    // Only a real public Jellyfin identity can confirm absence.
+                    var body = await HttpContentReader.ReadBytesAsync(alive.Content, HttpContentReader.ControlJsonLimit, cancellationToken).ConfigureAwait(false);
+                    var info = JsonSerializer.Deserialize<SystemInfo>(body, JsonOpts);
+                    return Guid.TryParse(info?.Id, out var id) && id != Guid.Empty
+                        && Version.TryParse(info!.Version, out _) && !string.IsNullOrWhiteSpace(info.ServerName)
+                        ? FederationPeerStatus.NotInstalled : FederationPeerStatus.Unknown;
                 }
 
                 _logger.LogDebug(

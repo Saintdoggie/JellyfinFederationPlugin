@@ -87,6 +87,8 @@ namespace Jellyfin.Plugin.Federation
         public async Task StartAsync(CancellationToken cancellationToken)
         {
             // Friends are told about changes to this server's own catalog.
+            _changeNotifier.LocalCatalog = _federationManager.Cache;
+            _changeNotifier.LocalMoviesReady = keys => _syncService.RecheckLocalMoviesAsync(keys, _appLifetime.ApplicationStopping);
             _changeNotifier.Start();
             IncomingContentFilterService.UnknownCeilingLogger = msg => _logger.LogWarning("{Message}", msg);
             _logger.LogInformation("Federation Plugin Entry Point started");

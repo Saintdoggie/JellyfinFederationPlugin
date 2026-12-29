@@ -82,7 +82,7 @@ test('onboarding starts at the existing grant and never upgrades selected librar
     const server = { Id: 'peer', Name: 'Friend', SharingRevision: 'opened', ShareAllLibraries: false, SharedLibraryFolderIds: ['films'] };
     Object.assign(window, { q: () => root, pickerLibs: [], pickerUnavailableServerIds: [], localLibrariesCache: [
         { id: 'films', name: 'Films' }, { id: 'shows', name: 'Shows' }
-    ], escapeHtml: String, onboardCurrentId: 'peer', currentConfig: { RemoteServers: [server] },
+    ], escapeHtml: String, onboardCurrentId: 'peer', pickerLoaded:false, onboardRevision:0, libraryRevision:0, librariesDirty:false, savingLibraries:false, pendingLibrarySave:null, dashboardActive:()=>true, currentConfig: { RemoteServers: [server] },
     showNextOnboarding() {}, loadConfiguration() {}, showError: assert.fail });
     window.eval(html.slice(a, b) + '\nwindow.draw = renderOnboarding; window.done = finishOnboarding;');
     window.draw(server);

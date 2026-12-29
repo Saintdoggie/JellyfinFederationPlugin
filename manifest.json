@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "2.0.0.0",
+        "changelog": "A slow second copy can no longer hold up eligible Android starts. The web player can retry a missing segment while queued video plays. Relay retries check the file and requested range, and paired friends reconnect sooner after a network interruption. Large unchanged catalogs need fewer checks. Sync protects saved listings and Continue Watching when a local copy arrives. Basic keeps four switches and Advanced keeps the full controls. Restart Jellyfin after installing. Existing friends and settings carry over. Pairing remains an opt-in Linux beta.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-29T15:23:06Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/2.0.0/Jellyfin.Federation.zip",
+        "checksum": "dd8630c2970e5e1f75c5e6850bf25b13"
+      },
+      {
         "version": "1.8.0.0",
         "changelog": "Pair two supported Linux servers without a domain or port forwarding. Exchange private setup codes, compare the safety number, then choose libraries on each side. Paired video travels over an encrypted server link. Regular friends keep their existing playback routes. Native playback can stop waiting for a stalled second copy, seeks reuse the chosen server and changed files refresh their tracks. Incomplete catalog replies keep saved titles. Failed syncs now point to the affected connection.",
         "targetAbi": "12.0.0.0",
@@ -777,6 +785,14 @@
     "owner": "Angablade",
     "category": "General",
     "versions": [
+      {
+        "version": "2.0.0.0",
+        "changelog": "Optional Plex integration for Federation 2.0.0.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-29T15:23:06Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/2.0.0/Jellyfin.FederationPlex.zip",
+        "checksum": "a6d4132b4ea77c2586368741e41a3a7b"
+      },
       {
         "version": "1.8.0.0",
         "changelog": "Optional Plex integration for Federation 1.8.0.",

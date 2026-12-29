@@ -15,17 +15,19 @@ namespace Jellyfin.Plugin.Federation.Services
     {
         private static readonly object AndroidOriginals = new();
 
+        // Check the exact path without recording a speculative winner.
+        internal static bool AndroidOriginalSupported(HttpRequest request, string? client, string path)
+            => NativeClientCapabilities.UsesAndroidStaticVideo(request, client)
+                && request.Host.HasValue && Uri.TryCreate(path, UriKind.Absolute, out var uri)
+                && string.Equals(uri.Scheme, request.Scheme, StringComparison.OrdinalIgnoreCase)
+                && uri.AbsolutePath.Contains("/Plugins/Federation/DirectStream/", StringComparison.OrdinalIgnoreCase)
+                && !QueryHelpers.ParseQuery(uri.Query).ContainsKey("capMbps");
+
         // Record only a Direct-mode original selected by the provider in this
         // PlaybackInfo request. Leave the server-side HTTP source intact.
         internal static bool TryAndroidOriginal(HttpContext context, string? client, string id, string path)
         {
-            if (!NativeClientCapabilities.UsesAndroidStaticVideo(context.Request, client)
-                || !Guid.TryParse(id, out _) || !context.Request.Host.HasValue
-                || !Uri.TryCreate(path, UriKind.Absolute, out var uri)
-                || !string.Equals(uri.Scheme, context.Request.Scheme, StringComparison.OrdinalIgnoreCase)
-                || !uri.AbsolutePath.Contains("/Plugins/Federation/DirectStream/", StringComparison.OrdinalIgnoreCase)
-                || QueryHelpers.ParseQuery(uri.Query).ContainsKey("capMbps"))
-                return false;
+            if (!Guid.TryParse(id, out _) || !AndroidOriginalSupported(context.Request, client, path)) return false;
 
             if (context.Items[AndroidOriginals] is not Dictionary<string, string> originals)
             {

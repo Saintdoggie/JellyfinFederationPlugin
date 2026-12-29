@@ -553,7 +553,7 @@ namespace Jellyfin.Plugin.Federation.Services
             foreach (var source in mapping.RemoteLibrarySources ?? new List<RemoteLibrarySource>())
             {
                 var key = StatusKey(mapping, source);
-                if (Status.Snapshot().FirstOrDefault(s => string.Equals(s.Key, key, StringComparison.OrdinalIgnoreCase))?.State == FederationSyncStatus.Saving)
+                if (Status.IsSaving(key))
                 {
                     // Match the two files exactly: a partial cache save or a restored older
                     // cache cannot borrow a newer success from the status history.
@@ -633,6 +633,16 @@ namespace Jellyfin.Plugin.Federation.Services
                 await _bandwidthMonitor.RefreshIfDueAsync(server, cancellationToken).ConfigureAwait(false);
                 await _bandwidthMonitor.MeasureLinkIfDueAsync(server, cancellationToken).ConfigureAwait(false);
             })).ConfigureAwait(false);
+        }
+
+        // Use the same lock order as a full sync, without any catalog
+        // download, artwork fetch or reprocessing of unrelated titles.
+        internal async Task<IReadOnlyList<LocalMovieChange>> RecheckLocalMoviesAsync(
+            IReadOnlyCollection<LocalMovieChange> matches, CancellationToken token)
+        {
+            await _syncLock.WaitAsync(token).ConfigureAwait(false);
+            try { return await _persistence.MergeLocalMoviesAsync(matches, token).ConfigureAwait(false); }
+            finally { _syncLock.Release(); }
         }
 
         /// <summary>
@@ -952,12 +962,11 @@ namespace Jellyfin.Plugin.Federation.Services
                     cancellationToken: cancellationToken).ConfigureAwait(false);
 
                 var success = failedSources == 0;
-                var message = success
-                    ? $"Refreshed {totalItems} items across {mappings.Count} mapping(s)"
-                    : $"Refreshed {totalItems} items across {mappings.Count} mapping(s); {failedSources} source(s) failed (cached data preserved)";
+                var message = $"Refreshed {totalItems} {(totalItems == 1 ? "item" : "items")} across {mappings.Count} {(mappings.Count == 1 ? "library" : "libraries")}";
+                if (!success) message += $". {failedSources} {(failedSources == 1 ? "source" : "sources")} failed. Check library status for details";
                 if (_freshFlexSources is { Count: > 0 })
                 {
-                    message += $"; skipped {_freshFlexSources.Count} fresh Flex source(s)";
+                    message += $". Already current, skipped {_freshFlexSources.Count} fresh Flex {(_freshFlexSources.Count == 1 ? "source" : "sources")}";
                 }
 
                 SyncProgressTracker.Complete(operationId, success, message);
@@ -1186,9 +1195,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 await ApplyVisibilityPoliciesAsync(config!, cancellationToken).ConfigureAwait(false);
                 await _cache.SaveAfterSelectedSyncAsync().ConfigureAwait(false);
                 var success = failedSources == 0;
-                var serverMessage = success
-                    ? $"Refreshed {total} items from {server.Name}"
-                    : $"Refreshed {total} items from {server.Name}; {failedSources} source(s) failed (cached data preserved)";
+                var serverMessage = $"Refreshed {total} {(total == 1 ? "item" : "items")} from {server.Name}";
+                if (!success) serverMessage += $". {failedSources} {(failedSources == 1 ? "source" : "sources")} failed. Check library status for details";
                 RecordSyncOutcome(success, serverMessage, total, failedSources);
                 return new SyncResult
                 {
@@ -1313,6 +1321,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 var flexContext = server.Kind == ServerKind.JellyfinAccount ? FlexContext(mapping, server, serverSources, config) : null;
+                var syncBinding = server.Kind == ServerKind.Jellyfin ? new RemoteServerBinding(server) : null;
                 var anyDenied = false;
                 var anySkipped = false;
                 HashSet<Guid>? seenAcrossServer = null;
@@ -1377,14 +1386,28 @@ namespace Jellyfin.Plugin.Federation.Services
                     else seenAcrossServer.UnionWith(result.SeenRemoteItemIds);
                 }
 
+                if (syncBinding != null && !syncBinding.Current(server))
+                {
+                    failedSources++;
+                    foreach (var source in serverSources)
+                        Status.Fail(StatusKey(mapping, source), "This connection changed during sync. Retry with the current friend.");
+                    continue;
+                }
+
                 if (pluginMissing)
                 {
-                    // A confirmed absence means "this server is no longer a
-                    // federation peer", so its items are actively removed rather
-                    // than left stale, same as if the server had been deleted
-                    // outright (see DeleteServer) - regardless of what its other
-                    // sources for this mapping reported.
+                    // One failed friend group, regardless of how many
+                    // folders it contributed. The same removal safeguards
+                    // still apply before any titles leave the catalogue.
+                    failedSources++;
                     var removedForMissingPlugin = PruneSafely(mapping, server, new HashSet<Guid>());
+                    var pending = _cache.GetPendingRemoval(FederationItemCache.RemovalKey(mapping.LocalLibraryName, server.Id));
+                    var outcome = removedForMissingPlugin > 0
+                        ? $"Removed {removedForMissingPlugin} {(removedForMissingPlugin == 1 ? "listing" : "listings")}." : string.Empty;
+                    if (pending?.HeldCount > 0) outcome += " A large removal is awaiting your approval.";
+                    else if (pending?.Missing.Count > 0) outcome += " Missing titles were kept for another check.";
+                    foreach (var source in serverSources)
+                        Status.Fail(StatusKey(mapping, source), $"Federation was not found on {server.Name}. {outcome.Trim()}".TrimEnd());
                     if (removedForMissingPlugin > 0)
                     {
                         _logger.LogInformation(
@@ -1478,7 +1501,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 return revoked;
             }
 
-            var missingNow = _cache.CollectHeldIds(mapping.LocalLibraryName, server.Id, seen);
+            var missingNow = _cache.CollectHeldIds(mapping.LocalLibraryName, server.Id, seen, out var needsRepair);
             var pending = _cache.GetPendingRemoval(key) ?? new PendingRemoval();
             var confirmed = missingNow.Where(pending.Missing.Contains).ToHashSet();
             var firstTime = missingNow.Count - confirmed.Count;
@@ -1489,7 +1512,7 @@ namespace Jellyfin.Plugin.Federation.Services
             int removed;
             if (large && !pending.Approved)
             {
-                removed = _cache.PruneServerSources(mapping.LocalLibraryName, server.Id, held!);
+                removed = needsRepair ? _cache.PruneServerSources(mapping.LocalLibraryName, server.Id, held!) : 0;
                 if (pending.HeldCount == 0)
                 {
                     _logger.LogWarning(
@@ -1510,13 +1533,21 @@ namespace Jellyfin.Plugin.Federation.Services
             else
             {
                 missingNow.ExceptWith(confirmed);
-                var keep = seen;
-                if (missingNow.Count != 0)
+                // A first absence is only a pending removal. With nothing
+                // confirmed and no stale owner, the preceding pass proved
+                // that neither a prune nor a global reverse-index sweep
+                // could remove a title. Do not copy a large seen set either.
+                removed = 0;
+                if (needsRepair || confirmed.Count != 0)
                 {
-                    keep = new HashSet<Guid>(seen);
-                    keep.UnionWith(missingNow);
+                    var keep = seen;
+                    if (missingNow.Count != 0)
+                    {
+                        keep = new HashSet<Guid>(seen);
+                        keep.UnionWith(missingNow);
+                    }
+                    removed = _cache.PruneServerSources(mapping.LocalLibraryName, server.Id, keep);
                 }
-                removed = _cache.PruneServerSources(mapping.LocalLibraryName, server.Id, keep);
                 _cache.SetPendingRemoval(key, missingNow.Count == 0 ? null : new PendingRemoval { Missing = missingNow });
                 if (firstTime > 0)
                 {
@@ -1587,6 +1618,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 return external;
             }
 
+            if (plan.Client != null && !plan.Client.CurrentPairing)
+            {
+                Status.Fail(statusKey, "The server connection changed. Cached titles were kept.");
+                return SourceSyncResult.Failure();
+            }
             if (plan.PluginMissing)
             {
                 return SourceSyncResult.PluginMissingResult();
@@ -2045,7 +2081,8 @@ namespace Jellyfin.Plugin.Federation.Services
             RemoteServer server,
             RemoteLibrarySource source,
             PluginConfiguration config,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            RemoteServerClient.PeerCheck? peerCheck = null)
         {
             var key = StatusKey(mapping, source);
             var plan = new SourcePlan();
@@ -2082,15 +2119,17 @@ namespace Jellyfin.Plugin.Federation.Services
             // the remote is a federation peer rather than just any reachable Jellyfin
             // server. Checked per source so it stays current; the client caches the
             // probe briefly, so this is one round trip per server per cycle.
-            var peerStatus = await client.GetFederationPeerStatusAsync(cancellationToken).ConfigureAwait(false);
+            plan.Client = client;
+            var peerStatus = await (peerCheck ?? new RemoteServerClient.PeerCheck())
+                .ReadAsync(client, cancellationToken).ConfigureAwait(false);
             if (peerStatus == FederationPeerStatus.NotInstalled)
             {
                 _logger.LogWarning(
-                    "[Federation] {Server} does not have the Federation plugin installed; its items in {Mapping} will be removed",
+                    "[Federation] {Server} did not report Federation. Applying the normal removal checks in {Mapping}",
                     server.Name,
                     mapping.LocalLibraryName);
                 plan.PluginMissing = true;
-                Status.Fail(key, $"{server.Name} answered, but Federation isn't installed there any more, so its titles were removed from this library.");
+                Status.Fail(key, $"{server.Name} answered without Federation. Checking whether to retain cached titles.");
                 return plan;
             }
 
@@ -2108,7 +2147,6 @@ namespace Jellyfin.Plugin.Federation.Services
                 return plan;
             }
 
-            plan.Client = client;
             var bytesBefore = client.CatalogBytesReceived;
             IReadOnlySet<Guid> changedSeries = new HashSet<Guid>();
             foreach (var mediaType in MediaTypesFor(mapping))

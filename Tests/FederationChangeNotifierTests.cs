@@ -27,6 +27,47 @@ public sealed class FederationChangeNotifierTests : IDisposable
     public void Dispose() => _plugin.Dispose();
 
     [Fact]
+    public async Task NewLocalMovieRechecksItsExistingCopyOnceEvenWithNoOutgoingShares()
+    {
+        _plugin.Configuration.EnableDedup = true;
+        _plugin.Configuration.LibraryMappings = [
+            new LibraryMapping { LocalLibraryName = "Movies", MediaType = "Movie", Enabled = true },
+            new LibraryMapping { LocalLibraryName = "Disabled", MediaType = "Movie", Enabled = false }];
+        var library = new Mock<ILibraryManager>();
+        var factory = new Mock<IRemoteServerClientFactory>(MockBehavior.Strict);
+        var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+        var providers = new Dictionary<string, string> { ["Imdb"] = "tt9912843" };
+        var movie = new Movie { Id = Guid.NewGuid(), Name = "Local film", ProviderIds = providers,
+            Path = "/media/Local film.mkv", RunTimeTicks = TimeSpan.FromMinutes(12).Ticks };
+        var dto = new MediaBrowser.Model.Dto.BaseItemDto
+        {
+            Id = Guid.NewGuid(), Name = movie.Name, RunTimeTicks = movie.RunTimeTicks, ProviderIds = providers
+        };
+        var copy = cache.UpsertByProviderId("Movies", "imdb", "tt9912843", dto, "a", dto.Id, 0, "Movie");
+        cache.UpsertByProviderId("Disabled", "imdb", "tt9912843", dto, "a", dto.Id, 0, "Movie");
+        var batches = new List<IReadOnlyCollection<LocalMovieChange>>();
+        using var notifier = new FederationChangeNotifier(NullLogger<FederationChangeNotifier>.Instance,
+            library.Object, factory.Object, new FederationPeerAccessService(library.Object))
+        {
+            LocalCatalog = cache,
+            LocalMoviesReady = keys => { batches.Add(keys); return Task.FromResult<IReadOnlyList<LocalMovieChange>>([]); }
+        };
+        notifier.Record(movie, false);
+        notifier.Record(movie, false);
+        await notifier.FlushAsync(default);
+        Assert.Equal(new LocalMovieChange(copy.Key, movie.Id), Assert.Single(Assert.Single(batches)));
+
+        movie.Name = "Local film (Extended Cut)";
+        notifier.Record(movie, false);
+        movie.Name = "Local film";
+        notifier.Record(movie, true);
+        _plugin.Configuration.EnableDedup = false;
+        notifier.Record(movie, false);
+        await notifier.FlushAsync(default);
+        Assert.Single(batches);
+    }
+
+    [Fact]
     public async Task ChangedTitle_TellsOnlyFriendsWhoCanSeeIt_RemovalTellsEveryone_FederatedItemsTellNoOne()
     {
         var movieLibrary = new CollectionFolder { Id = Guid.NewGuid() };

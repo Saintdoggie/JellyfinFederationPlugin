@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Net;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Security.Cryptography;
@@ -143,6 +144,32 @@ public class PairingPacketTests
 public class PairPortTests
 {
     private static Func<int, TimeSpan?> Fast => round => round == 0 ? TimeSpan.Zero : TimeSpan.FromMilliseconds(100);
+
+    [Fact]
+    public async Task ReturningPeerCanReconnectDuringLongBackoff()
+    {
+        var key = RandomNumberGenerator.GetBytes(32);
+        using var a = PairPort.Bind(0, 0);
+        using var b = PairPort.Bind(0, 1);
+        a.SetKey(key, 0);
+        b.SetKey(key, 1);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        var toB = new[] { new IPEndPoint(IPAddress.Loopback, b.Port) };
+        var toA = new[] { new IPEndPoint(IPAddress.Loopback, a.Port) };
+        var sleeping = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = a.PunchAsync(() => toB, n =>
+        {
+            if (n == 0) return TimeSpan.Zero;
+            sleeping.TrySetResult();
+            return TimeSpan.FromSeconds(15);
+        }, stop.Token);
+        await sleeping.Task.WaitAsync(stop.Token);
+        // Drop the first probe so there is no old reply in flight.
+        await b.Socket.ReceiveFromAsync(new byte[2048], SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), stop.Token);
+        var second = b.PunchAsync(() => toA, Fast, stop.Token);
+        Assert.Equal(toB[0], await first);
+        Assert.Equal(toA[0], await second);
+    }
 
     [Fact]
     public async Task BothSides_FindEachOther()

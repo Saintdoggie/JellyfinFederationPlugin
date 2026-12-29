@@ -220,6 +220,7 @@ test('library filters change only the displayed rows and explicit save keeps hid
         ] })
     });
     q('#fedTabLibraries').click();
+    await settle();
     const input = q('#fedPickerSearch');
     const filter = q('#fedPickerFilter');
     const rows = () => [...w.document.querySelectorAll('.fed-librow .fed-library-name')].map(n => n.textContent);
@@ -375,6 +376,7 @@ test('suggested matches preview compatible friend and Flex destinations and pres
         ] })
     });
     q('#fedTabLibraries').click();
+    await settle();
     const preview = () => [...w.document.querySelectorAll('#fedMatchList li')].map(n => n.textContent);
     assert.deepEqual(preview(), ['North <img> · 4K Films→ Cinema', 'Flex 1 · TV-Series→ TV Shows', 'Flex 1 · Movies→ Cinema']);
     assert.equal(q('#fedMatchList img'), null);
@@ -413,6 +415,7 @@ test('ambiguous matches and manual deselections stay untouched when adding other
         ] }] })
     });
     q('#fedTabLibraries').click();
+    await settle();
     const boxes = () => [...w.document.querySelectorAll('.fedPickLib')];
     boxes()[2].click();
     boxes()[2].click();
@@ -658,6 +661,7 @@ async function customLibraryPage(t, onPost) {
     });
     const { q, w } = harness;
     q('#fedTabLibraries').click();
+    await settle();
     async function edit() {
         q('[data-fed-action="browse"]').click();
         await settle();
@@ -1180,4 +1184,159 @@ test('a pairing answer that arrives after leaving Settings is ignored', async t 
     assert.equal(q('#fedPairingAnswerCode').value, '');
     assert.equal(q('#fedPairingAnswerInput').value, '');
     assert.equal(q('#fedPairingSteps').hidden, true);
+});
+
+test('idle session polling slows down, then resumes on visibility and never overlaps or exposes late replies', async t => {
+    let waiting;
+    const { w, q, calls, intervals, changeUser } = await page(t, () => snapshot, {
+        NowWatching: () => new Promise(resolve => { waiting = resolve; })
+    });
+    const timer = intervals.find(i => i.ms === 5000 && i.fn.toString().includes('loadWatching'));
+    const reads = () => calls.filter(c => c.route === 'NowWatching');
+    timer.fn(); timer.fn();
+    assert.equal(reads().length, 1);
+    waiting([]); await settle();
+    timer.fn();
+    assert.equal(reads().length, 1);
+    w.document.dispatchEvent(new w.Event('visibilitychange'));
+    assert.equal(reads().length, 2);
+    waiting([{itemName:'Test movie'}]); await settle();
+    assert.match(q('#fedWatchingList').textContent,/Test movie/);
+    timer.fn();
+    assert.equal(reads().length, 3);
+    changeUser();
+    waiting([{itemName:'other viewer'}]); await settle();
+    assert.doesNotMatch(q('#fedWatchingList').textContent,/other viewer/);
+    assert.equal(q('.content-primary').hidden,true);
+});
+
+test('settings shortcuts navigate without changing a value and pairing can start from Friends', async t => {
+    const {q, calls} = await page(t, () => snapshot);
+    q('#fedTabAdvanced').click();
+    for (const group of ['sync','conversion','network']) {
+        q('#fedSettingsBasic').click();
+        q('[data-fed-action="settings-jump"][data-group="'+group+'"]').click();
+        assert.equal(q('#fedPanelAdvanced').dataset.settingsView,'advanced');
+        assert.ok(q('[data-fed-group="'+group+'"]').open);
+    }
+    q('#fedTabFriends').click();
+    q('#fedNewFriendOpen').click();
+    q('[data-fed-action="pairing-from-friends"]').click();
+    await settle();
+    assert.ok(q('#fedPairingCard').open);
+    assert.ok(q('#fedPanelAdvanced').classList.contains('fed-tabpanel-active'));
+    assert.equal(calls.filter(c => c.options.method === 'POST').length,0);
+});
+
+test('idle dashboard does not contact every friend and overlapping tab visits share one discovery', async t => {
+    let finish;
+    const {q,calls} = await page(t, () => snapshot, {
+        GetRemoteLibraries: () => new Promise(resolve => { finish = resolve; })
+    });
+    const count = () => calls.filter(c => c.route === 'GetRemoteLibraries').length;
+    q('#fedTabLog').click();
+    q('#fedTabAdvanced').click();
+    q('#fedTabFriends').click();
+    await settle();
+    assert.equal(count(),0);
+    q('#fedTabLibraries').click();
+    q('#fedTabFriends').click();
+    q('#fedTabLibraries').click();
+    assert.equal(count(),1);
+    finish({success:true,servers:[{serverId:id,serverName:'one',libraries:[{name:'Local fixture',id:'a',collectionType:'movies'}]}]});
+    await settle();
+    assert.match(q('#fedPickerList').textContent,/Local fixture/);
+    q('#fedTabFriends').click();
+    q('#fedTabLibraries').click();
+    assert.equal(count(),1);
+});
+
+test('a removed friend leaves no stale picks and a new friend cannot silently save an existing draft', async t => {
+    let roster = [friendRow('one','North'), friendRow('two','South')];
+    let sent = [];
+    const {q,w,calls} = await page(t, () => snapshot, {
+        Configuration: options => {
+            if (options.method === 'POST') sent.push(JSON.parse(options.body).LibraryMappings);
+            return {RemoteServers:roster, LibraryMappings:sent.at(-1) || []};
+        },
+        GetRemoteLibraries: () => ({success:true,servers:roster.map(s => ({
+            serverName:s.Name, serverId:s.Id, libraries:[{id:'same',name:s.Name+' Movies',collectionType:'movies'}]
+        }))}),
+        'Servers/one': () => {
+            roster = [roster[1],friendRow('three','New')];
+            return {success:true};
+        }
+    });
+    q('#fedTabLibraries').click();
+    await settle();
+    const picks = () => [...w.document.querySelectorAll('.fedPickLib')];
+    assert.equal(picks().length,2);
+    picks().forEach(box => box.click());
+    q('#fedTabFriends').click();
+    w.confirm = () => true;
+    q('[data-fed-action="manage-friend"][data-i="0"]').click();
+    q('[data-fed-action="remove-friend"][data-i="0"]').click();
+    await settle();
+    assert.equal(calls.filter(c => c.route==='GetRemoteLibraries').length,1);
+    assert.equal(q('#fedOnboardRoot').childElementCount,0);
+    q('#fedTabLibraries').click();
+    assert.equal(picks().length,1);
+    assert.equal(picks()[0].checked,true);
+    assert.match(q('#fedPickerList').textContent,/South Movies/);
+    assert.equal(sent.length,0);
+    q('#fedBtnSave').click();
+    await settle(); await settle();
+    assert.equal(sent.length,1);
+    assert.deepEqual(sent[0].flatMap(m => m.RemoteLibrarySources.map(s => s.ServerId)),['two']);
+    assert.equal(calls.filter(c => c.route==='GetRemoteLibraries').length,2);
+    assert.match(q('#fedOnboardRoot').textContent,/New/);
+});
+
+test('a new friend cannot capture a library edit made during discovery', async t => {
+    let stage = 0, resolve;
+    const posts = [];
+    const {q,w} = await page(t, () => snapshot, {
+        Configuration: options => {
+            if (options.method === 'POST') {
+                posts.push(JSON.parse(options.body));
+                stage++;
+                return {success:true};
+            }
+            return {RemoteServers:[friendRow('one','A'), ...(stage?[friendRow('two','B')]:[])],
+                LibraryMappings:[{LocalLibraryName:'Draft',MediaType:'Movie',RemoteLibrarySources:[]}]};
+        },
+        GetRemoteLibraries: () => new Promise(done => { resolve=done; })
+    });
+    q('#fedChkFastStart').click();
+    await new Promise(done => w.setTimeout(done,600));
+    q('#fedTabLibraries').click();
+    const input = q('.fedMapName');
+    input.value = 'Edited while loading';
+    input.dispatchEvent(new w.Event('input',{bubbles:true}));
+    resolve({success:true,servers:[{serverId:'two',serverName:'B',libraries:[{id:'movies',name:'Films',collectionType:'movies'}]}]});
+    await settle();
+    assert.equal(q('#fedOnboardRoot').childElementCount,0);
+    assert.equal(q('#fedBtnSave').disabled,false);
+    assert.equal(posts.length,1);
+    assert.equal(q('.fedMapName').value,'Edited while loading');
+});
+
+test('a new paired server refreshes the library picker without ordinary onboarding', async t => {
+    let stage = 0;
+    const {q,w,calls} = await page(t, () => snapshot, {
+        Configuration: options => {
+            if (options.method === 'POST') { stage++; return {success:true}; }
+            return {RemoteServers:[friendRow('one','A'), ...(stage?[{...friendRow('paired','B'),Paired:true}]:[])]};
+        },
+        GetRemoteLibraries: () => ({success:true,servers: ['one', ...(stage?['paired']:[])].map(serverId => ({
+            serverId,serverName:serverId,libraries:[{id:'movies',name:serverId+' Movies',collectionType:'movies'}]
+        }))})
+    });
+    q('#fedTabLibraries').click();
+    await settle();
+    q('#fedChkFastStart').click();
+    await new Promise(done => w.setTimeout(done,600));
+    assert.equal(q('#fedOnboardRoot').childElementCount,0);
+    assert.equal(calls.filter(c=>c.route==='GetRemoteLibraries').length,2);
+    assert.match(q('#fedPickerList').textContent,/paired Movies/);
 });

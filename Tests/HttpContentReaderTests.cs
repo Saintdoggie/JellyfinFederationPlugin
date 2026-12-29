@@ -11,6 +11,19 @@ namespace Jellyfin.Plugin.Federation.Tests;
 
 public class HttpContentReaderTests
 {
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(4, 3)]
+    [InlineData(4, 5)]
+    [InlineData(80000, 80001)]
+    [InlineData(80000, 79999)]
+    public async Task InconsistentDeclaredLengthIsNeverAccepted(int declared, int actual)
+    {
+        using var content = new ByteArrayContent(new byte[actual]);
+        content.Headers.ContentLength = declared;
+        await Assert.ThrowsAsync<InvalidDataException>(() => HttpContentReader.ReadBytesAsync(content, 100000, default));
+    }
+
     [Fact]
     public async Task ReadBytes_RejectsDeclaredAndUndeclaredOversizeBodies()
     {

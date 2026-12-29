@@ -122,6 +122,19 @@ public class FederationPluginDetectionTests
     }
 
     [Fact]
+    public async Task ASecondSyncNeedsIndependentEvidenceBeforePruning()
+    {
+        var server = NewServer();
+        var peer = new ScriptedHandler(FederationProbe.NotFound, aliveProbeSucceeds: true);
+        var (sync, cache, mapping, config) = BuildHarness(server, peer);
+        SeedExistingItem(cache, mapping, server.Id);
+        await InvokeRefreshMappingAsync(sync, mapping, config);
+        peer.PublicInfo = "<html>Login required</html>";
+        await InvokeRefreshMappingAsync(sync, mapping, config);
+        Assert.Single(cache.GetEntriesForMapping(mapping.LocalLibraryName));
+    }
+
+    [Fact]
     public async Task RemoteWithFederationPlugin_SyncsNormally()
     {
         var server = NewServer();
@@ -212,6 +225,8 @@ public class FederationPluginDetectionTests
     {
         private readonly FederationProbe _probe;
         private readonly bool _aliveProbeSucceeds;
+        internal string PublicInfo { get; set; } =
+            """{"ServerName":"Library","Id":"034bd5d849cb44feb63626449f52309e","Version":"12.4.0"}""";
 
         public ScriptedHandler(FederationProbe probe, bool aliveProbeSucceeds)
         {
@@ -237,7 +252,11 @@ public class FederationPluginDetectionTests
 
             if (path.Contains("System/Info/Public", StringComparison.OrdinalIgnoreCase))
             {
-                return Respond(_aliveProbeSucceeds ? HttpStatusCode.OK : HttpStatusCode.BadGateway);
+                if (!_aliveProbeSucceeds) return Respond(HttpStatusCode.BadGateway);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(PublicInfo, Encoding.UTF8, "application/json")
+                });
             }
 
             var query = request.RequestUri?.Query ?? string.Empty;

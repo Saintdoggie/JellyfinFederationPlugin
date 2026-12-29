@@ -37,6 +37,12 @@ The two-server fixture covers HEVC with TrueHD and DTS, 4K original-file deliver
 
 ## State right now (2026-12-29, Saintdoggie repository)
 
+Version 2.0.0 keeps the Jellyfin 12 plugin identity, catalog and existing settings. Recheck upgrades using an existing 1.8.0 installation. The optional Plex integrations require matching 2.0.0 packages. Companion stays separate.
+
+For playback changes run scripts/federation_buffer_smoke.py with Playwright Chromium and ffmpeg, plus the owner and receiver tests in FederationStreamHandlerTests. Keep direct playback and the separate paired route distinct. The paired reconnect tests cover a verified peer returning during a long retry delay. Real home router combinations and physical TVs remain unverified.
+
+A valid authenticated rules or library reply establishes peer presence for the current plan. A generic HTTP success cannot confirm that the peer plugin is missing. Keep the progress checkpoint and active viewer checks when a new local movie replaces a virtual listing. The settings picker defers new-friend setup while a library draft is in progress.
+
 Version 1.8.0 adds a separate, off-by-default Linux pairing beta. Only an explicit HybridVersion 2 opt-in and new JFP2 codes can start it. Old PairingOptIn values and unversioned rows stay inactive. See docs/PAIRING.md for the two-way procedure, IP disclosure and the distinction between hybrid setup and the QUIC video transport. Test with two isolated routers and a local STUN responder. Preserve the 1.1.0 and previous-version upgrade checks.
 
 Playback now distinguishes a fresh play from enumeration and resume. Recheck PlaybackRecoveryControllerTests, PlaybackMetadataCacheTests, RelayHeaderTests and SegmentReadAheadTests when changing media sources, limits or read-ahead. An incomplete catalog page must leave saved titles intact. CatalogPageIntegrityTests covers older and indexed friends.

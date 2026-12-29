@@ -1573,18 +1573,19 @@ test('new-friend prompt saves what to share and what to receive', async () => {
 
   const checked = (attrs, on) => ({ checked: on, getAttribute: (k) => attrs[k] });
   const boxes = {
-    '.fedOnbRecv': [checked({ 'data-idx': '0' }, true), checked({ 'data-idx': '1' }, false)],
+    '.fedOnbRecv': [checked({ 'data-library': 'first' }, true), checked({ 'data-library': 'second' }, false)],
     '.fedOnbShare': [checked({ 'data-lib': 'movies', 'data-privacy-revision': 'opened' }, true), checked({ 'data-lib': 'music' }, false)]
   };
   const root = { innerHTML: '<x/>', querySelectorAll: (sel) => boxes[sel] || [] };
   const calls = [];
   const state = { saved: 0, loaded: 0, next: 0 };
-  const pickerLibs = [{ selected: false }, { selected: true }];
+  const pickerLibs = [{ serverId:'srv', libraryId:'first', selected:false }, { serverId:'srv', libraryId:'second', selected:true }];
   const server = { Id: 'srv', Name: 'Friend', ExcludedItemIds: ['x'] };
 
   const api = new Function('q', 'fedFetch', 'readJson', 'showError', 'pickerLibs', 'currentConfig', 'state', `
     var pickerLoaded = true;
-    var onboardCurrentId = 'srv';
+    var onboardCurrentId = 'srv', onboardRevision=0, libraryRevision=0, librariesDirty=false, savingLibraries=false, pendingLibrarySave=null;
+    function dashboardActive() { return true; }
     function saveConfiguration() { state.saved += 1; }
     function saveLibraries() { state.saved += 1; }
     function loadConfiguration() { state.loaded += 1; }
@@ -1625,7 +1626,7 @@ test('config page asks about every new friend instead of silently adopting their
   assert.match(configPage, /id="fedOnboardRoot"/);
   assert.match(configPage, /data-fed-action="onboard-save"/);
   assert.match(configPage, /data-fed-action="onboard-skip"/);
-  assert.match(configPage, /loadLibraryPicker\(function \(\) \{ startOnboarding\(newlyConnectedIds\); \}\)/);
+  assert.match(configPage, /loadLibraryPicker\(function \(\) \{[^]*?startOnboarding\(newlyConnectedIds\);/);
 });
 
 test('accepting a friend does not auto-save when the new friend failed to load', async () => {

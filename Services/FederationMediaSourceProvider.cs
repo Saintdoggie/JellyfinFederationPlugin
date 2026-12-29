@@ -392,7 +392,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 // Let responsive peers compete normally. Only a fully authorized
                 // direct original can end the wait early. Never shorten a browse,
                 // resume, version pick, conversion or mixed-transport negotiation.
-                if (!batch.IsCompleted && candidates.Count > 1 && automatic && !adaptive && nativeOriginalWanted
+                if (!batch.IsCompleted && candidates.Count > 1 && automatic && !adaptive
+                    && (nativeOriginalWanted || (context != null && NativeClientCapabilities.UsesAndroidStaticVideo(context.Request, nativeIdentity.Client)))
                     && profile != null && localUserId.HasValue && item is Video && anchor?.RecoveryIdentity != null
                     && FederationPlaybackProfileFilter.StartBitrateLimit(context) is long limit
                     && candidates.All(c => IsPeerDirect(c.Server) && c.Src.LinkedRevision == null && !c.Server.IsThroughLink))
@@ -412,6 +413,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         if (!ready.IsCompletedSuccessfully || pathTasks[candidate].Result is not { } path
                             || fetchTasks[candidate].Result is not [var file]
                             || !EditionIdentity.Automatic(src, file, true)
+                            || (!nativeOriginalWanted && !NativeClientPlaybackPath.AndroidOriginalSupported(context!.Request, nativeIdentity.Client, path))
                             || !PlayerReach.PlayerCanOpen(path, context?.Connection.RemoteIpAddress)
                             || !FitsDirectStart(server, file, path, profile, limit, authorization?.User?.AudioLanguagePreference))
                             continue;
@@ -431,10 +433,16 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
                 }
 
-                await batch.ConfigureAwait(false);
+                // Some HTTP handlers finish cancellation asynchronously.
+                // Once a direct copy is confirmed, consume only the completed
+                // snapshot. A late sibling may never re-enter this negotiation.
+                if (skipped == null) await batch.ConfigureAwait(false);
+                else _ = ObserveCanceledAlternatesAsync(batch);
                 if (cancellationToken.IsCancellationRequested) return [];
-                var remoteResults = fetchWhenAll.Result;
-                var paths = pathWhenAll.Result;
+                var remoteResults = skipped == null ? fetchWhenAll.Result
+                    : fetchTasks.Select((fetch, i) => skipped[i] ? Array.Empty<MediaSourceInfo>() : fetch.Result).ToArray();
+                var paths = skipped == null ? pathWhenAll.Result
+                    : pathTasks.Select((task, i) => skipped[i] ? null : task.Result).ToArray();
                 // Recheck every returned path after the last await, including the
                 // first one. An interrupted probe never supplies cached fallback.
                 var current = _federationManager.Cache.GetEntryByKey(entry.Key)?.GetSourcesSnapshot();
@@ -877,6 +885,15 @@ namespace Jellyfin.Plugin.Federation.Services
             finally
             {
                 _logger.LogDebug("[Federation] Playback source preparation finished in {ElapsedMs} ms", preparationTimer.Elapsed.TotalMilliseconds);
+            }
+        }
+
+        private async Task ObserveCanceledAlternatesAsync(Task batch)
+        {
+            try { await batch.ConfigureAwait(false); }
+            catch (Exception ex)
+            {
+                _logger.LogDebug("[Federation] Optional playback lookup ended after selection ({Type})", ex.GetType().Name);
             }
         }
 

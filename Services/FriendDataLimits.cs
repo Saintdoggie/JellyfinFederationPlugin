@@ -367,7 +367,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 return;
             }
 
-            // _saveLock keeps two saves from racing each other; the unique temp
+            // _saveLock keeps two saves from racing each other; the exclusive temp
             // name means even an overlapping process can't corrupt this one's file.
             lock (_saveLock)
             {
@@ -383,24 +383,13 @@ namespace Jellyfin.Plugin.Federation.Services
                     snapshot[kv.Key] = kv.Value.Snapshot(now);
                 }
 
-                var json = JsonSerializer.Serialize(snapshot);
-                var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
                 {
-                    File.WriteAllText(tmp, json);
-                    File.Move(tmp, path, overwrite: true);
+                    PrivateState.Save(path, snapshot);
                 }
                 catch (Exception ex)
                 {
                     Volatile.Write(ref _dirty, 1);
-                    try
-                    {
-                        File.Delete(tmp);
-                    }
-                    catch (IOException)
-                    {
-                    }
-
                     _logger?.LogWarning(ex, "[Federation] Could not save the friends' monthly data totals");
                 }
             }

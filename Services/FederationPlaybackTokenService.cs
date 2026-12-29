@@ -27,17 +27,14 @@ namespace Jellyfin.Plugin.Federation.Services
     /// key straight out of dev tools/network tab and use it directly against the
     /// friend's server, far beyond what a single stream should have granted them.
     /// <para>
-    /// Deliberately simple: no revocation UI, no admin visibility, and no
-    /// background sweep timer - each call opportunistically prunes anything
-    /// already expired. A token just naturally expires, or gets superseded by a
-    /// fresh mint the next time the client calls PlaybackInfo.
+    /// Reads check only the requested token. Issuance and persistence retire
+    /// expired tokens from the front of an ordered index. No background scan.
     /// </para>
     /// <para>
     /// Outstanding tokens survive a restart: friends cache them, and a restart
     /// that forgot them refused every play in progress or about to start until
-    /// the friend's cache ran out. Only a SHA-256 of each token is kept, in
-    /// memory and in <c>federation-playback-tokens.json</c>, so the file holds
-    /// nothing that could be used as a token.
+    /// the friend's cache ran out. Only token digests are persisted.
+    /// Reusable plaintext grants exist only in the in-memory scope index.
     /// </para>
     /// </summary>
     public class FederationPlaybackTokenService : IDisposable
@@ -65,7 +62,11 @@ namespace Jellyfin.Plugin.Federation.Services
         private const int MaxNewTokensGlobalPerMinute = 5000;
 
         private readonly ConcurrentDictionary<string, Entry> _tokens = new(StringComparer.Ordinal);
-        private readonly ConcurrentDictionary<string, ScopedToken> _scopeTokens = new(StringComparer.Ordinal);
+        private readonly Dictionary<GrantScope, ScopedToken> _scopeTokens = new();
+        // Only writers touch the two secondary indexes, under _mintGate.
+        private readonly SortedSet<(DateTime Expires, string Key)> _expiry = new(
+            Comparer<(DateTime Expires, string Key)>.Create((a, b) => a.Expires != b.Expires
+                ? a.Expires.CompareTo(b.Expires) : string.CompareOrdinal(a.Key, b.Key)));
         private readonly object _mintGate = new();
         private readonly Dictionary<string, int> _friendMintCounts = new(StringComparer.OrdinalIgnoreCase);
         private DateTime _mintWindowUtc = DateTime.MinValue;
@@ -139,20 +140,32 @@ namespace Jellyfin.Plugin.Federation.Services
             out string? token,
             out TimeSpan retryAfter,
             string? linkedScope = null)
+            => TryIssueWithExpiry(remoteItemId, federationId, purpose, remoteUserId, out token, out retryAfter, out _, linkedScope);
+
+        internal TimeProvider GrantClock { get; set; } = TimeProvider.System;
+
+        internal bool TryIssueWithExpiry(string remoteItemId, string federationId, FederationTokenPurpose purpose,
+            string? remoteUserId, out string? token, out TimeSpan retryAfter, out DateTime expiresUtc, string? linkedScope = null)
         {
+            expiresUtc = default;
             token = null;
             retryAfter = TimeSpan.Zero;
-            Prune();
             var pairing = FriendPrivacyPolicy.Pairing(federationId);
-            var scope = string.Join('\n', pairing ?? string.Empty, federationId, remoteItemId, ((int)purpose).ToString(), remoteUserId ?? string.Empty, linkedScope ?? string.Empty);
-            var now = DateTime.UtcNow;
+            var scope = new GrantScope(pairing, federationId, remoteItemId, purpose, remoteUserId ?? string.Empty, linkedScope);
             lock (_mintGate)
             {
+                var now = GrantClock.GetUtcNow().UtcDateTime;
+                RetireExpired(now);
                 if (_scopeTokens.TryGetValue(scope, out var existing)
                     && existing.ExpiresUtc > now
+                    // Start new plays with a fresh grant inside the receiver's
+                    // five-minute renewal window. Existing URLs keep their own
+                    // expiry and cannot remove the replacement scope on expiry.
+                    && (purpose != FederationTokenPurpose.Playback || existing.ExpiresUtc - now > TimeSpan.FromMinutes(5))
                     && _tokens.ContainsKey(existing.Key))
                 {
                     token = existing.Token;
+                    expiresUtc = existing.ExpiresUtc;
                     return true;
                 }
 
@@ -173,18 +186,15 @@ namespace Jellyfin.Plugin.Federation.Services
                 token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
                 var key = Key(token);
                 var expires = now + GetLifetime(purpose, !string.IsNullOrWhiteSpace(remoteUserId));
-                _tokens[key] = new Entry(remoteItemId, federationId, purpose, remoteUserId, expires, linkedScope, pairing);
+                // Make room before inserting so a short-lived download cannot
+                // immediately evict itself and return an unusable grant.
+                if (_expiry.Count >= MaxStoredTokens) Retire(_expiry.Min.Key);
+                _tokens[key] = new Entry(remoteItemId, federationId, purpose, remoteUserId, expires, linkedScope, pairing, scope);
+                expiresUtc = expires;
+                _expiry.Add((expires, key));
                 _scopeTokens[scope] = new ScopedToken(key, token, expires);
                 _friendMintCounts[federationId] = friendCount + 1;
                 _globalMintCount++;
-
-                if (_tokens.Count > MaxStoredTokens)
-                {
-                    foreach (var old in _tokens.OrderBy(kv => kv.Value.ExpiresUtc).Take(_tokens.Count - MaxStoredTokens))
-                    {
-                        _tokens.TryRemove(old.Key, out _);
-                    }
-                }
             }
 
             ScheduleSave();
@@ -355,7 +365,6 @@ namespace Jellyfin.Plugin.Federation.Services
             federationId = null;
             purpose = FederationTokenPurpose.Playback;
             remoteUserId = null;
-            Prune();
 
             if (string.IsNullOrEmpty(token) || string.IsNullOrEmpty(remoteItemId))
             {
@@ -368,9 +377,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 return false;
             }
 
-            if (entry.ExpiresUtc <= DateTime.UtcNow || entry.Pairing != FriendPrivacyPolicy.Pairing(entry.FederationId))
+            if (entry.ExpiresUtc <= GrantClock.GetUtcNow().UtcDateTime || entry.Pairing != FriendPrivacyPolicy.Pairing(entry.FederationId))
             {
-                _tokens.TryRemove(key, out _);
+                lock (_mintGate) Retire(key);
                 return false;
             }
 
@@ -381,23 +390,17 @@ namespace Jellyfin.Plugin.Federation.Services
             return string.Equals(entry.RemoteItemId, remoteItemId, StringComparison.OrdinalIgnoreCase);
         }
 
-        /// <summary>
-        /// Opportunistically drops expired entries. Called on every Issue/TryValidate
-        /// rather than on a timer - deliberately simple, since this store is already
-        /// bounded by normal usage volume and expired entries are also ignored on load.
-        /// </summary>
-        private void Prune()
+        private void RetireExpired(DateTime now)
         {
-            var now = DateTime.UtcNow;
-            foreach (var key in _tokens.Where(kvp => kvp.Value.ExpiresUtc <= now).Select(kvp => kvp.Key).ToList())
-            {
-                _tokens.TryRemove(key, out _);
-            }
+            while (_expiry.Count != 0 && _expiry.Min.Expires <= now) Retire(_expiry.Min.Key);
+        }
 
-            foreach (var stale in _scopeTokens.Where(kvp => kvp.Value.ExpiresUtc <= now || !_tokens.ContainsKey(kvp.Value.Key)).Select(kvp => kvp.Key).ToList())
-            {
-                _scopeTokens.TryRemove(stale, out _);
-            }
+        private void Retire(string key)
+        {
+            if (!_tokens.TryRemove(key, out var entry)) return;
+            _expiry.Remove((entry.ExpiresUtc, key));
+            if (entry.Scope is GrantScope scope && _scopeTokens.TryGetValue(scope, out var cached) && cached.Key == key)
+                _scopeTokens.Remove(scope);
         }
 
         private static string Key(string token) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
@@ -427,9 +430,13 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 var now = DateTime.UtcNow;
                 var stored = JsonSerializer.Deserialize<List<StoredToken>>(File.ReadAllText(path)) ?? new List<StoredToken>();
-                foreach (var t in stored.Where(t => !string.IsNullOrEmpty(t.Key) && t.ExpiresUtc > now))
+                foreach (var t in stored.Where(t => !string.IsNullOrEmpty(t.Key) && t.ExpiresUtc > now)
+                    .OrderByDescending(t => t.ExpiresUtc))
                 {
-                    _tokens[t.Key] = new Entry(t.RemoteItemId, t.FederationId, t.Purpose, t.RemoteUserId, DateTime.SpecifyKind(t.ExpiresUtc, DateTimeKind.Utc), t.LinkedScope, t.Pairing);
+                    var expires = DateTime.SpecifyKind(t.ExpiresUtc, DateTimeKind.Utc);
+                    if (_tokens.TryAdd(t.Key, new Entry(t.RemoteItemId, t.FederationId, t.Purpose, t.RemoteUserId, expires, t.LinkedScope, t.Pairing, null)))
+                        _expiry.Add((expires, t.Key));
+                    if (_expiry.Count >= MaxStoredTokens) break;
                 }
             }
             catch (Exception)
@@ -464,10 +471,8 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 try
                 {
-                    Prune();
+                    lock (_mintGate) RetireExpired(GrantClock.GetUtcNow().UtcDateTime);
                     var list = _tokens
-                        .OrderByDescending(kv => kv.Value.ExpiresUtc)
-                        .Take(MaxStoredTokens)
                         .Select(kv => new StoredToken
                         {
                             Key = kv.Key,
@@ -480,9 +485,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             ExpiresUtc = kv.Value.ExpiresUtc
                         })
                         .ToList();
-                    var temp = _storePath + ".tmp";
-                    File.WriteAllText(temp, JsonSerializer.Serialize(list));
-                    File.Move(temp, _storePath, overwrite: true);
+                    PrivateState.Save(_storePath, list);
                 }
                 catch (Exception)
                 {
@@ -510,6 +513,8 @@ namespace Jellyfin.Plugin.Federation.Services
             public DateTime ExpiresUtc { get; set; }
         }
 
+        private sealed record GrantScope(string? Pairing, string Friend, string Item, FederationTokenPurpose Purpose, string Viewer, string? Link);
+
         private readonly record struct ScopedToken(string Key, string Token, DateTime ExpiresUtc);
 
         private readonly record struct Entry(
@@ -519,6 +524,7 @@ namespace Jellyfin.Plugin.Federation.Services
             string? RemoteUserId,
             DateTime ExpiresUtc,
             string? LinkedScope,
-            string? Pairing);
+            string? Pairing,
+            GrantScope? Scope);
     }
 }

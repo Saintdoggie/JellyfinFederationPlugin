@@ -181,9 +181,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
             try
             {
-                var temp = _path + ".tmp";
-                File.WriteAllText(temp, JsonSerializer.Serialize(_state, JsonOptions));
-                File.Move(temp, _path, true);
+                PrivateState.Save(_path, _state, JsonOptions);
             }
             catch (Exception)
             {

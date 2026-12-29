@@ -54,6 +54,7 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
         private readonly FederationLibraryManager? _library;
         private readonly MediaBrowser.Controller.IServerApplicationHost? _host;
         private readonly PairedForwarder _forwarder;
+        private readonly FederationAvailabilityService? _availability;
         private readonly ConcurrentDictionary<string, PendingOffer> _offers = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, Runtime> _friends = new(StringComparer.Ordinal);
         private readonly CancellationTokenSource _shutdown = new();
@@ -62,8 +63,10 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
         private int _stopped;
 
         /// <summary>Initializes a new instance of the <see cref="PairingService"/> class.</summary>
-        public PairingService(ILogger<PairingService> logger, FederationLibraryManager? library = null, INetworkManager? network = null, MediaBrowser.Controller.IServerApplicationHost? host = null)
+        public PairingService(ILogger<PairingService> logger, FederationLibraryManager? library = null, INetworkManager? network = null, MediaBrowser.Controller.IServerApplicationHost? host = null,
+            FederationAvailabilityService? availability = null)
         {
+            _availability = availability;
             _logger = logger;
             _host = host;
             _library = library;
@@ -934,7 +937,7 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
             }
         }
 
-        private void OnLinkUp(Runtime runtime, DirectLinkConnection link)
+        private async Task OnLinkUpAsync(Runtime runtime, DirectLinkConnection link)
         {
             var path = link.RemoteEndPoint;
             UpdateFriend(runtime.FriendId, s =>
@@ -951,6 +954,18 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                 return friend == null ? null : (friend.Id, friend.IssuedApiKey, friend.PairSafetyConfirmed && friend.PairPeerConfirmed);
             });
             _ = SendConfirmedAndHelloAsync(friendId, sendConfirmed: true, _shutdown.Token);
+            if (_availability?.IsOffline(friendId) == true
+                && ActiveFriend(friendId) is { PairSafetyConfirmed: true, PairPeerConfirmed: true } current)
+            {
+                using var stop = CancellationTokenSource.CreateLinkedTokenSource(link.Closing, _shutdown.Token);
+                stop.CancelAfter(TimeSpan.FromSeconds(12));
+                try { await _availability.RecheckPairAsync(current, stop.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug("[Federation] Availability check deferred after reconnect ({Type})", ex.GetType().Name);
+                }
+            }
         }
 
         private bool AllowedByJellyfin(IPAddress address)
@@ -1410,10 +1425,10 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                             Link = link;
                             LastConnectedUtc = DateTime.UtcNow;
                             failures = 0;
+                            await _owner.OnLinkUpAsync(this, link).ConfigureAwait(false);
                             State = "connected";
                             Detail = "Connected via " + DirectLink.DirectLinkProtocol.Redact(path);
                             _owner._logger.LogInformation("[Federation] Paired link to {Friend} is up via {Path} ({How})", FriendId, DirectLink.DirectLinkProtocol.Redact(path), how);
-                            _owner.OnLinkUp(this, link);
                             await link.Closed.WaitAsync(cancellationToken).ConfigureAwait(false);
                             _owner._logger.LogInformation("[Federation] Paired link to {Friend} dropped: {Reason}", FriendId, DirectLink.DirectLinkProtocol.RedactText(link.CloseReason));
                             Link = null;

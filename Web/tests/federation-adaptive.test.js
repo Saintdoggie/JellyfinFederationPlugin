@@ -119,3 +119,84 @@ test('startup recovery rejects cleanly when no compatible source remains', async
   assert.ok(player.policy.rejected.b > 0);
   dom.window.close();
 });
+
+test('network recovery keeps the same player and playhead, deduplicates errors and bounds retries', async t => {
+  const { dom } = fixture();
+  t.after(() => dom.window.close());
+  const w = dom.window;
+  const Player = await w.FederationAdaptivePlayer();
+  const player = new Player({});
+  const timers = [], loads = [];
+  w.setTimeout = (callback, delay) => timers.push({ callback, delay });
+  const entry = player.active = { video: { currentTime: 42, paused:true }, hls: { startLoad: (...args) => loads.push(args) } };
+  const error = { type:'networkError', details:'fragLoadError', response:{code:503} };
+  assert.ok(player.restartLoading(entry, error));
+  assert.ok(player.restartLoading(entry, error));
+  assert.equal(timers.length, 1);
+  entry.video.currentTime = 66;
+  timers[0].callback();
+  assert.deepEqual(loads, [[66, true]]);
+  assert.equal(entry.video.paused, true);
+  assert.ok(player.restartLoading(entry, error));
+  assert.ok(timers[1].delay > timers[0].delay);
+  timers[1].callback();
+  assert.equal(player.restartLoading(entry, error), false);
+  assert.equal(loads.length, 2);
+  entry.reloadUntil = 1;
+  assert.ok(player.restartLoading(entry, error));
+  player.active = null;
+  timers[2].callback();
+  assert.equal(loads.length, 2);
+});
+
+test('adaptive recovery refuses access errors and stopped, changed or signed-out sources', async t => {
+  const { dom } = fixture();
+  t.after(() => dom.window.close());
+  const w = dom.window;
+  const Player = await w.FederationAdaptivePlayer();
+  const player = new Player({});
+  let viewer = player.viewer = 'one';
+  player.api = {getCurrentUserId: () => viewer};
+  const entry = player.active = {video:{currentTime:10}, hls:{startLoad: () => assert.fail('late load')}};
+  const event = {type:'networkError',details:'fragLoadError'};
+  for (const code of [400,401,403,404,410,416,429]) assert.equal(player.restartLoading(entry, {...event,response:{code}}), false);
+  assert.equal(player.restartLoading(entry, {...event,response:{code:503,headers:{'retry-after':'25'}}}), false);
+  for (const networkDetails of [
+    {getResponseHeader:name => name === 'Retry-After' ? '30' : null},
+    {headers:new Headers({'Retry-After':'30'})}
+  ]) assert.equal(player.restartLoading(entry, {...event,response:{code:503},networkDetails}), false);
+  assert.equal(player.restartLoading(entry, {...event,details:'manifestLoadError'}), false);
+  assert.equal(player.restartLoading(entry, {...event,type:'mediaError'}), false);
+  assert.equal(player.restartLoading({...entry}, event), false);
+  let run;
+  w.setTimeout = action => { run = action; return 1; };
+  assert.ok(player.restartLoading(entry, event));
+  viewer = 'two';
+  run();
+  assert.equal(player.restartLoading(entry,event), false);
+});
+
+test('healed waits and deliberate seeks cancel the early stall assessment', async t => {
+  const { dom } = fixture();
+  t.after(() => dom.window.close());
+  const w = dom.window;
+  const Player = await w.FederationAdaptivePlayer();
+  const player = new Player({});
+  const video = w.document.createElement('video');
+  Object.defineProperty(video, 'paused', { value:false });
+  const entry = player.active = { video, offset:0 };
+  const timers = new Map();
+  let checks = 0, key = 0;
+  w.setTimeout = fn => { timers.set(++key, fn); return key; };
+  w.clearTimeout = id => timers.delete(id);
+  player.emit = () => {};
+  player.schedule = () => checks++;
+  player.bind(entry);
+  const fire = type => video.dispatchEvent(new w.Event(type));
+  const tick = () => { timers.forEach(fn => fn()); timers.clear(); };
+  fire('waiting'); fire('playing'); tick();
+  fire('waiting'); fire('seeking'); tick();
+  assert.equal(checks,0);
+  fire('waiting'); tick();
+  assert.equal(checks,1);
+});

@@ -369,6 +369,30 @@ public class DirectLinkTests
     }
 
     // ---------- Identity ----------
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FailedIdentityRenameLeavesPreviousPasswordState(bool prior)
+    {
+        var folder = Directory.CreateTempSubdirectory();
+        try
+        {
+            Jellyfin.Plugin.Federation.Services.ApiKeyProtector.Initialize(Path.Combine(folder.FullName, "keys"));
+            using var certificate = DirectLinkIdentity.LoadOrCreate(null, "fixture").Certificate;
+            var destination = Path.Combine(folder.FullName, "blocked.pfx");
+            Directory.CreateDirectory(destination);
+            var sidecar = destination + ".password";
+            if (prior) File.WriteAllText(sidecar, "previous");
+            var error = Record.Exception(() => DirectLinkIdentity.SaveIdentity(destination, sidecar, certificate,
+                Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32))));
+            Assert.True(error is IOException or UnauthorizedAccessException);
+            if (prior) Assert.Equal("previous", File.ReadAllText(sidecar));
+            else Assert.False(File.Exists(sidecar));
+            Assert.Empty(folder.GetFiles("*.tmp"));
+        }
+        finally { folder.Delete(true); }
+    }
+
     [Fact]
     public void Identity_IsPersisted_OwnerOnly_AndRecreatedWhenCorrupt()
     {
@@ -376,7 +400,11 @@ public class DirectLinkTests
         try
         {
             Jellyfin.Plugin.Federation.Services.ApiKeyProtector.Initialize(Path.Combine(dir, "keys"));
+            Directory.CreateDirectory(dir);
+            var prior = Path.Combine(dir, DirectLinkIdentity.FileName + ".tmp");
+            File.WriteAllText(prior, "existing");
             var first = DirectLinkIdentity.LoadOrCreate(dir, "abc");
+            Assert.Equal("existing", File.ReadAllText(prior));
             Assert.True(DirectLinkIdentity.IsFingerprint(first.Fingerprint));
             Assert.True(first.Certificate.HasPrivateKey);
             var again = DirectLinkIdentity.LoadOrCreate(dir, "abc");
@@ -385,6 +413,7 @@ public class DirectLinkTests
             if (!OperatingSystem.IsWindows())
             {
                 Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(file));
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(file + ".password"));
             }
 
             File.WriteAllBytes(file, new byte[] { 1, 2, 3 });

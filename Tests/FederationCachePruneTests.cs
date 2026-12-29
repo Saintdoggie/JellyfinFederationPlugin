@@ -24,6 +24,27 @@ public class FederationCachePruneTests
         return dto;
     }
 
+    [Fact]
+    public void CleanScanStillRepairsMovedAndEmptyRows()
+    {
+        var cache = CreateCache();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var entry = cache.UpsertRaw("Movies", "a", first, MakeItem("first"), 0, "Movie");
+        cache.UpsertRaw("Movies", "a", second, MakeItem("second"), 0, "Movie");
+        var seen = new HashSet<Guid> { first, second };
+        Assert.Empty(cache.CollectHeldIds("Movies", "a", seen, out var repair));
+        Assert.False(repair);
+        entry.AddSource("a", second, 2);
+        Assert.Empty(cache.CollectHeldIds("Movies", "a", seen, out repair));
+        Assert.True(repair);
+        cache.PruneServerSources("Movies", "a", seen);
+        Assert.Single(entry.GetSourcesSnapshot());
+        entry.RemoveSourcesNotIn("a", Array.Empty<Guid>());
+        Assert.Empty(cache.CollectHeldIds("Movies", "a", seen, out repair));
+        Assert.True(repair);
+    }
+
     private static void SeedTwoServers(FederationItemCache cache, Guid providerA, Guid providerB, Guid rawA1, Guid rawA2, Guid rawB1)
     {
         // Shared provider-id entry with one source per server.

@@ -495,7 +495,14 @@ public sealed class PlaybackRecoveryControllerTests : IDisposable
 
     private void NativePlayback(string mode)
     {
-        _auth.Client = mode == "browser" ? "Jellyfin Web" : "Jellyfin Android TV";
+        _auth.Client = mode switch
+        {
+            "browser" => "Jellyfin Web",
+            "phone" or "mixed-scheme" => "Jellyfin Android",
+            _ => "Jellyfin Android TV"
+        };
+        _controller.Request.Scheme = mode == "mixed-scheme" ? "http" : "https";
+        _controller.Request.Host = new HostString("receiver.invalid");
         _plugin.Configuration.SmartSourceSelection = true;
         foreach (var server in _plugin.Configuration.RemoteServers)
         {
@@ -531,6 +538,9 @@ public sealed class PlaybackRecoveryControllerTests : IDisposable
     [InlineData("play", true)]
     [InlineData("grant", true)]
     [InlineData("slow-primary", true)]
+    [InlineData("phone", true)]
+    [InlineData("late", true)]
+    [InlineData("mixed-scheme", false)]
     [InlineData("codec", false)]
     [InlineData("cap", false)]
     [InlineData("devicecap", false)]
@@ -558,6 +568,7 @@ public sealed class PlaybackRecoveryControllerTests : IDisposable
         if (mode == "denied") _peers["origin"].Status = HttpStatusCode.Forbidden;
         var slow = _peers[mode == "slow-primary" ? "origin" : "alternate"];
         slow.DelayGrant = mode == "grant";
+        slow.IgnoreStop = mode == "late";
         slow.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
@@ -569,7 +580,13 @@ public sealed class PlaybackRecoveryControllerTests : IDisposable
                 Assert.True(only.SupportsDirectPlay);
                 Assert.StartsWith(mode == "slow-primary" ? "https://alternate.invalid/" : "https://origin.invalid/", only.Path);
                 Assert.Equal(_movie.Id.ToString("N"), only.Id);
-                await slow.Canceled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                if (mode == "phone")
+                {
+                    NativeClientPlaybackPath.Rewrite(_controller.Request, [only], _movie.Id);
+                    Assert.Contains($"/Videos/{_movie.Id:N}/stream?Static=true", only.Path);
+                }
+                if (mode == "late") Assert.False(slow.Hold.Task.IsCompleted);
+                else await slow.Canceled.Task.WaitAsync(TimeSpan.FromSeconds(2));
             }
             else
             {
@@ -616,6 +633,7 @@ public sealed class PlaybackRecoveryControllerTests : IDisposable
         public Action? During;
         public HttpStatusCode Status = HttpStatusCode.OK;
         public bool DelayGrant;
+        public bool IgnoreStop;
         public TaskCompletionSource? Hold;
         public readonly TaskCompletionSource Waiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly TaskCompletionSource Canceled = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -624,7 +642,7 @@ public sealed class PlaybackRecoveryControllerTests : IDisposable
             if (Hold != null && (request.Method == HttpMethod.Post) == DelayGrant)
             {
                 Waiting.TrySetResult();
-                try { await Hold.Task.WaitAsync(cancellationToken); }
+                try { await Hold.Task.WaitAsync(IgnoreStop ? CancellationToken.None : cancellationToken); }
                 catch (OperationCanceledException) { Canceled.TrySetResult(); throw; }
             }
             return await Respond(request);

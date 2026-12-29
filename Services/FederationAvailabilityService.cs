@@ -236,19 +236,34 @@ namespace Jellyfin.Plugin.Federation.Services
         /// Classifies initially unknown friends before cached items are reconciled.
         /// A first failure gets a confirmation round after the normal grace period.
         /// </summary>
-        public async Task EnsureProbedAsync(CancellationToken cancellationToken)
+        public Task EnsureProbedAsync(CancellationToken cancellationToken)
+            => EnsureProbedAsync(cancellationToken, ConfirmInterval);
+
+        internal async Task EnsureProbedAsync(CancellationToken cancellationToken, TimeSpan confirmationDelay)
         {
             await ProbeAllAsync(cancellationToken, waitForCurrentRound: true).ConfigureAwait(false);
             if (Plugin.Instance?.Configuration?.RemoteServers?.Any(server => server.Enabled
                 && GetAvailability(server.Id)?.Reachability == ServerReachability.Unknown) == true)
             {
-                await Task.Delay(ConfirmInterval, cancellationToken).ConfigureAwait(false);
-                await ProbeAllAsync(cancellationToken, waitForCurrentRound: true).ConfigureAwait(false);
+                await Task.Delay(confirmationDelay, cancellationToken).ConfigureAwait(false);
+                // Only a failed, unclassified peer needs confirmation. Do not
+                // reauthenticate every healthy Flex account and friend as well.
+                await ProbeRoundAsync(cancellationToken, force: true, waitForCurrentRound: true, confirmOnly: true).ConfigureAwait(false);
             }
         }
 
         /// <summary>Probes every enabled server once (only those due unless <paramref name="force"/>), optionally waiting for an ongoing round.</summary>
-        public async Task ProbeAllAsync(CancellationToken cancellationToken = default, bool force = true, bool waitForCurrentRound = false)
+        public Task ProbeAllAsync(CancellationToken cancellationToken = default, bool force = true, bool waitForCurrentRound = false)
+            => ProbeRoundAsync(cancellationToken, force, waitForCurrentRound, confirmOnly: false);
+
+        // A new authenticated QUIC connection can arrive while this friend
+        // is on an eight-minute backoff. Recheck just that peer, through the
+        // normal authorization and freshness checks, before reporting it up.
+        internal Task RecheckPairAsync(RemoteServer server, CancellationToken token)
+            => ProbeRoundAsync(token, force: true, waitForCurrentRound: true, confirmOnly: false, reconnected: server);
+
+        private async Task ProbeRoundAsync(CancellationToken cancellationToken, bool force, bool waitForCurrentRound, bool confirmOnly,
+            RemoteServer? reconnected = null)
         {
             if (waitForCurrentRound)
             {
@@ -263,7 +278,9 @@ namespace Jellyfin.Plugin.Federation.Services
             try
             {
                 var servers = Plugin.Instance?.Configuration?.RemoteServers
-                    ?.Where(s => s.Enabled && (force || !_nextProbe.TryGetValue(s.Id, out var due) || due <= DateTime.UtcNow))
+                    ?.Where(s => s.Enabled && (reconnected == null || ReferenceEquals(s, reconnected))
+                        && (force || !_nextProbe.TryGetValue(s.Id, out var due) || due <= DateTime.UtcNow)
+                        && (!confirmOnly || GetAvailability(s.Id)?.Reachability == ServerReachability.Unknown))
                     .ToList() ?? new List<RemoteServer>();
                 if (servers.Count == 0)
                 {
@@ -276,10 +293,15 @@ namespace Jellyfin.Plugin.Federation.Services
                 using var gate = new SemaphoreSlim(4);
                 var tasks = servers.Select(async server =>
                 {
+                    var stamp = BorrowedViewer.Link(server);
+                    var kind = server.Kind;
+                    bool Current() => server.Kind == kind && server.Enabled
+                        && ReferenceEquals(server, Plugin.Instance?.Configuration?.RemoteServers?.Find(s => s.Id == server.Id))
+                        && stamp == BorrowedViewer.Link(server);
                     await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
                     try
                     {
-                        await ProbeOneAsync(server, cancellationToken).ConfigureAwait(false);
+                        if (Current()) await ProbeOneAsync(server, Current, cancellationToken).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
@@ -288,7 +310,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     catch (Exception ex)
                     {
                         _logger.LogDebug(ex, "[Federation] Availability probe failed for {ServerName}", server.Name);
-                        RecordResult(server, false, "Probe error");
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (Current()) RecordResult(server, false, "Probe error");
                     }
                     finally
                     {
@@ -304,7 +327,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
         }
 
-        private async Task ProbeOneAsync(RemoteServer server, CancellationToken cancellationToken)
+        private async Task ProbeOneAsync(RemoteServer server, Func<bool> current, CancellationToken cancellationToken)
         {
             var probeTime = Stopwatch.StartNew();
             using var timeoutCts = new CancellationTokenSource(ProbeTimeout);
@@ -388,7 +411,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
             }
 
-            RecordResult(server, online, error, online ? probeTime.Elapsed.TotalMilliseconds : null, pluginVersion, pairing);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (current()) RecordResult(server, online, error, online ? probeTime.Elapsed.TotalMilliseconds : null, pluginVersion, pairing);
         }
 
         internal void RecordResult(RemoteServer server, bool online, string? error, double? latencyMs = null, string? pluginVersion = null, string? pairing = null)
@@ -433,7 +457,9 @@ namespace Jellyfin.Plugin.Federation.Services
             var healthyInterval = FlexPrivacy.IsFlex(server) ? TimeSpan.FromMinutes(10) : ProbeInterval;
             var seconds = online ? healthyInterval.TotalSeconds : failuresNow == 1 ? ConfirmInterval.TotalSeconds
                 : Math.Min(480, ProbeInterval.TotalSeconds * Math.Pow(2, Math.Min(failuresNow - 2, 2)));
-            _nextProbe[server.Id] = DateTime.UtcNow.AddSeconds(seconds * (0.9 + Random.Shared.NextDouble() * 0.2));
+            // Do not jitter a confirmation past the next scheduled wake-up.
+            var jitter = !online && failuresNow == 1 ? 1 : 0.9 + Random.Shared.NextDouble() * 0.2;
+            _nextProbe[server.Id] = DateTime.UtcNow.AddSeconds(seconds * jitter);
 
             if (previous != state.Reachability
                 && (state.Reachability == ServerReachability.Offline || state.Reachability == ServerReachability.Online))
@@ -532,6 +558,10 @@ namespace Jellyfin.Plugin.Federation.Services
 
         private bool ShouldStretchIdle()
         {
+            // A predictable outage on one machine must not delay the
+            // two-minute health checks of unrelated online friends.
+            if (Plugin.Instance?.Configuration?.RemoteServers?.Any(s => s.Enabled && !IsOffline(s.Id)) == true)
+                return false;
             var offline = false;
             foreach (var pair in _states)
             {
@@ -564,6 +594,7 @@ namespace Jellyfin.Plugin.Federation.Services
             _states.TryRemove(serverId, out _);
             _consecutiveFailures.TryRemove(serverId, out _);
             _nextProbe.TryRemove(serverId, out _);
+            _redirectWarned.TryRemove(serverId, out _);
             _ranking.Forget(serverId);
             _schedule.Forget(serverId);
         }

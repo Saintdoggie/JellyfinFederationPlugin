@@ -443,9 +443,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
             try
             {
-                var temp = store + ".tmp";
-                File.WriteAllText(temp, System.Text.Json.JsonSerializer.Serialize(paths.OrderBy(p => p, StringComparer.Ordinal).ToList()));
-                File.Move(temp, store, overwrite: true);
+                PrivateState.Save(store, paths.OrderBy(p => p, StringComparer.Ordinal).ToList());
             }
             catch (Exception)
             {

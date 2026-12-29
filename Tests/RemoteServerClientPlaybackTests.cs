@@ -344,6 +344,33 @@ public class RemoteServerClientPlaybackTests
         Assert.Equal("/Plugins/Federation/PlaybackToken", handler.LastRequestedPath);
     }
 
+    [Theory]
+    [InlineData("valid")]
+    [InlineData("unrequested")]
+    [InlineData("expired")]
+    [InlineData("wrong purpose")]
+    [InlineData("short")]
+    public async Task OnlyRequestedLiveImageGrantsAreReusable(string mode)
+    {
+        var requested = Guid.NewGuid();
+        var returned = mode == "unrequested" ? Guid.NewGuid() : requested;
+        var expires = DateTime.UtcNow.AddMinutes(mode == "expired" ? -1 : mode == "short" ? 1 : 60);
+        var reply = JsonSerializer.Serialize(new
+        {
+            purpose = mode == "wrong purpose" ? "Playback" : "Image", expiresUtc = expires,
+            tokens = new[] { new { itemId = returned.ToString("N"), token = "image" } }
+        });
+        using var handler = new FakeHttpMessageHandler(playbackTokenJson: reply);
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("https://images.invalid") };
+        var server = new RemoteServer { Id = Guid.NewGuid().ToString("N"), Url = "https://images.invalid", Enabled = true };
+        using var client = new RemoteServerClient(server, NullLogger.Instance, http);
+        var result = await client.GetImageTokensAsync([requested.ToString()]);
+        Assert.Equal(mode is "short" or "valid" ? "image" : null, result[requested.ToString()]);
+        Assert.Single(result);
+        await client.GetImageTokensAsync([requested.ToString()]);
+        Assert.Equal(mode == "valid" ? 1 : 2, handler.PlaybackTokenCallCount);
+    }
+
     [Fact]
     public async Task GetImageTokensAsync_BatchesOneCall_AndCachesForSingleItemPath()
     {

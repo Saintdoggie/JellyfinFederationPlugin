@@ -106,15 +106,19 @@ public partial class FederationSyncService
         {
             _logger.LogDebug(ex, "[Federation] Bandwidth measurement unavailable for {Server}", server.Name);
         }
+        var check = new RemoteServerClient.PeerCheck();
         HashSet<string>? shared = null;
         if (server.Kind == ServerKind.Jellyfin && !string.IsNullOrEmpty(server.ApiKey))
         {
             var before = server.FriendUserAccessRules;
             PeerUserRulesResult? rules = null;
+            RemoteServerClient? rulesClient = null;
             try
             {
-                var client = _clientFactory.GetClient(server);
-                if (client != null) rules = await client.GetUserRulesAsync(token).ConfigureAwait(false);
+                rulesClient = _clientFactory.GetClient(server);
+                if (rulesClient != null) rules = await rulesClient.GetUserRulesAsync(token).ConfigureAwait(false);
+                if (rules is { Supported: true } && rulesClient?.CurrentPairing == true)
+                    check.ConfirmPeer(rulesClient);
             }
             catch (Exception ex) when (!token.IsCancellationRequested)
             {
@@ -128,7 +132,7 @@ public partial class FederationSyncService
             {
                 lock (plugin.SharingLock)
                 {
-                    if (ReferenceEquals(server.FriendUserAccessRules, before)
+                    if (rulesClient?.CurrentPairing == true && ReferenceEquals(server.FriendUserAccessRules, before)
                         && plugin.Configuration.RemoteServers?.Contains(server) == true
                         && ApplyFriendRules(server, rules))
                         plugin.SaveConfiguration();
@@ -139,8 +143,16 @@ public partial class FederationSyncService
             try
             {
                 var client = _clientFactory.GetClient(server);
-                var libraries = client == null ? null : await client.GetLibrariesAsync(token).ConfigureAwait(false);
-                shared = libraries?.Select(l => NormalizeLibraryId(l.Id.ToString())).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                deadline.CancelAfter(TimeSpan.FromSeconds(15));
+                var libraries = client == null ? null : await client.GetLibrariesAsync(deadline.Token).ConfigureAwait(false);
+                if (libraries != null && client?.CurrentPairing == true && !deadline.IsCancellationRequested)
+                {
+                    check.ConfirmPeer(client);
+                    // Rows without a usable ID are never evidence of revocation.
+                    if (libraries.All(l => l.Id != Guid.Empty))
+                        shared = libraries.Select(l => NormalizeLibraryId(l.Id.ToString())).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                }
             }
             catch (Exception ex) when (!token.IsCancellationRequested)
             {
@@ -158,7 +170,7 @@ public partial class FederationSyncService
                 var key = StatusKey(mapping, source);
                 try
                 {
-                    plans[key] = await PlanSourceAsync(mapping, server, source, config, token).ConfigureAwait(false);
+                    plans[key] = await PlanSourceAsync(mapping, server, source, config, token, check).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested)
                 {

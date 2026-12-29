@@ -46,7 +46,13 @@ def smoke():
             page.route('**/BrowseLocalItems?*', small_page)
             page.evaluate("() => { window.IntersectionObserver = class { observe() {} disconnect() {} }; }")
             fb.go(page, base, '#/configurationpage?name=Jellyfin%20Federation')
-            page.locator('#fedTabCatalog').click()
+            # Phones use the compact section picker. The desktop tab
+            # remains in the DOM but cannot be clicked at this width.
+            picker = page.locator('#fedSectionPicker')
+            if picker.is_visible():
+                picker.select_option('catalog')
+            else:
+                page.locator('#fedTabCatalog').click()
             cards = page.locator('#fedCatalogGrid .fed-catalog-card')
             cards.first.wait_for()
             loaded = page.locator('[data-fed-action="catalog-select-loaded"]')

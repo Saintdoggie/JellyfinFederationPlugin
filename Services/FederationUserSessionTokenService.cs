@@ -73,7 +73,8 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             federationId = null;
             remoteUserId = null;
-            Prune();
+            // Validate the requested session here. Issue and Save reclaim
+            // expired rows without scanning every session for each read.
 
             if (string.IsNullOrEmpty(token) || !_tokens.TryGetValue(Key(token), out var entry))
             {
@@ -129,9 +130,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             ExpiresUtc = kv.Value.ExpiresUtc
                         })
                         .ToList();
-                    var temp = _storePath + ".tmp";
-                    File.WriteAllText(temp, JsonSerializer.Serialize(list));
-                    File.Move(temp, _storePath, overwrite: true);
+                    PrivateState.Save(_storePath, list);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
                 {

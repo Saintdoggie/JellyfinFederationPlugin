@@ -28,6 +28,16 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
 
         private static readonly TimeSpan Linger = TimeSpan.FromMilliseconds(1200);
 
+        // Both ends must receive their own acknowledgement before leaving
+        // UDP discovery for QUIC. A returning peer can otherwise spend its
+        // entire 1.2-second listening window inside our 15-second sleep.
+        private sealed class Wake : IDisposable
+        {
+            internal readonly SemaphoreSlim Signal = new(0, 1);
+            internal volatile IPEndPoint[]? Sleeping;
+            public void Dispose() => Signal.Dispose();
+        }
+
         private readonly Socket _socket;
         private byte _ownRole;
         private readonly Func<DateTimeOffset> _now;
@@ -138,8 +148,9 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             IPEndPoint? path = null;
             var acked = new TaskCompletionSource<IPEndPoint>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var probing = Task.Run(() => ProbeLoopAsync(targets, schedule, acked.Task, stop.Token), CancellationToken.None);
-            var receiving = Task.Run(() => ReceiveLoopAsync(acked, stop.Token), CancellationToken.None);
+            using var wake = new Wake();
+            var probing = Task.Run(() => ProbeLoopAsync(targets, schedule, acked.Task, wake, stop.Token), CancellationToken.None);
+            var receiving = Task.Run(() => ReceiveLoopAsync(acked, wake, stop.Token), CancellationToken.None);
             try
             {
                 path = await acked.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -158,10 +169,11 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
             return path;
         }
 
-        private async Task ProbeLoopAsync(Func<IReadOnlyList<IPEndPoint>> targets, Func<int, TimeSpan?> schedule, Task found, CancellationToken cancellationToken)
+        private async Task ProbeLoopAsync(Func<IReadOnlyList<IPEndPoint>> targets, Func<int, TimeSpan?> schedule, Task found, Wake wake, CancellationToken cancellationToken)
         {
             try
             {
+                IPEndPoint[] previous = [];
                 for (var round = 0; !found.IsCompleted; round++)
                 {
                     var wait = schedule(round);
@@ -170,17 +182,25 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                         await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
                     }
 
-                    if (wait > TimeSpan.Zero)
+                    if (wait > Linger)
+                    {
+                        wake.Sleeping = previous;
+                        try { await wake.Signal.WaitAsync(wait.Value, cancellationToken).ConfigureAwait(false); }
+                        finally { wake.Sleeping = null; }
+                    }
+                    else if (wait > TimeSpan.Zero)
                     {
                         await Task.Delay(wait.Value, cancellationToken).ConfigureAwait(false);
                     }
 
+                    if (found.IsCompleted) return;
                     if (_punchKey == null || _pairTag == null)
                     {
                         continue;
                     }
 
-                    foreach (var target in targets())
+                    previous = targets().ToArray();
+                    foreach (var target in previous)
                     {
                         lock (_probed)
                         {
@@ -202,12 +222,13 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
             }
         }
 
-        private async Task ReceiveLoopAsync(TaskCompletionSource<IPEndPoint> acked, CancellationToken cancellationToken)
+        private async Task ReceiveLoopAsync(TaskCompletionSource<IPEndPoint> acked, Wake wake, CancellationToken cancellationToken)
         {
             var buffer = new byte[2048];
             var budgets = new Dictionary<IPAddress, int>();
             var window = Stopwatch.StartNew();
             var globalUsed = 0;
+            var lastWake = 0L;
             try
             {
                 while (!cancellationToken.IsCancellationRequested)
@@ -273,6 +294,16 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                         // The ack carries a nonce made from the probe's, so it answers only that probe.
                         var answer = AckNonce(PairPunchPacket.Nonce(packet));
                         await SendAsync(PairPunchPacket.Build(PairPunchPacket.Ack, _ownRole, tag, key, _now(), answer), from, cancellationToken).ConfigureAwait(false);
+                        // Only a verified probe from an exact endpoint we
+                        // already dialled can expedite an existing retry.
+                        // No new destinations and no restart of expired offers.
+                        if (!acked.Task.IsCompleted && wake.Sleeping is { } allowed && allowed.Contains(from)
+                            && (lastWake == 0 || Stopwatch.GetElapsedTime(lastWake) >= TimeSpan.FromSeconds(1))
+                            && wake.Signal.CurrentCount == 0)
+                        {
+                            lastWake = Stopwatch.GetTimestamp();
+                            wake.Signal.Release();
+                        }
                     }
                     else if (type == PairPunchPacket.Ack && WasExpected(PairPunchPacket.Nonce(packet), from))
                     {

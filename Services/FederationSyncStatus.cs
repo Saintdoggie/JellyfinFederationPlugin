@@ -26,6 +26,7 @@ namespace Jellyfin.Plugin.Federation.Services
         private static readonly JsonSerializerOptions FileJson = new() { WriteIndented = false };
 
         private readonly object _sync = new();
+        private readonly object _save = new();
         private readonly ConcurrentDictionary<string, LibrarySyncState> _libraries = new(StringComparer.OrdinalIgnoreCase);
         private string? _filePath;
         private bool _pending;
@@ -250,6 +251,13 @@ namespace Jellyfin.Plugin.Federation.Services
             lock (_sync) return (_runId, Running, StartedUtc, FinishedUtc, Snapshot());
         }
 
+        // Completion runs once per source. Do not clone and sort every
+        // library each time a single source finishes.
+        internal bool IsSaving(string key)
+        {
+            lock (_sync) return _libraries.TryGetValue(key, out var state) && state.State == Saving;
+        }
+
         public IReadOnlyList<LibrarySyncState> Snapshot()
         {
             lock (_sync)
@@ -271,9 +279,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
             try
             {
-                var tempPath = _filePath + ".tmp";
-                File.WriteAllText(tempPath, JsonSerializer.Serialize(Snapshot(), FileJson));
-                File.Move(tempPath, _filePath, true);
+                lock (_save) PrivateState.Save(_filePath, Snapshot(), FileJson);
             }
             catch (Exception)
             {

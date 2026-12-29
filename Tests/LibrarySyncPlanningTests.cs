@@ -64,6 +64,10 @@ public sealed class LibrarySyncPlanningTests : IDisposable
         internal int IndexRequests;
         internal int DetailRequests;
         internal bool Offline;
+        internal Guid? SharedLibrary;
+        internal int ConfigChecks;
+        internal bool MissingLibraryList;
+        internal bool MissingRules;
 
         internal async Task WaitAsync(CancellationToken token)
         {
@@ -80,6 +84,20 @@ public sealed class LibrarySyncPlanningTests : IDisposable
             if (url.AbsolutePath.EndsWith("/" + block, StringComparison.Ordinal) || (index && block == "Index"))
                 await WaitAsync(token);
 
+            if (SharedLibrary.HasValue)
+            {
+                if (MissingRules && url.AbsolutePath.EndsWith("/UserRules", StringComparison.Ordinal))
+                    return new(HttpStatusCode.NotFound);
+                if (url.AbsolutePath.EndsWith("/Libraries", StringComparison.Ordinal))
+                    return MissingLibraryList ? new(HttpStatusCode.ServiceUnavailable) : Ok(new { Items = new[] { new { Id = SharedLibrary, Name = "Library" } } });
+                if (url.AbsolutePath.EndsWith("/Config", StringComparison.Ordinal))
+                {
+                    ConfigChecks++;
+                    return new(HttpStatusCode.NotFound);
+                }
+                if (url.AbsolutePath.EndsWith("/Public", StringComparison.Ordinal))
+                    return Ok(new { ServerName = "Alive", Version = "12.4.0", Id = Guid.NewGuid() });
+            }
             if (Offline && index) return new(HttpStatusCode.ServiceUnavailable);
             if (url.AbsolutePath.EndsWith("/UserRules", StringComparison.Ordinal))
                 return Ok(new { Rules = Array.Empty<object>() });
@@ -121,6 +139,51 @@ public sealed class LibrarySyncPlanningTests : IDisposable
         foreach (var server in servers)
             map.RemoteLibrarySources.Add(new() { ServerId = server.Id, RemoteLibraryId = "library", RemoteLibraryName = name });
         _plugin.Configuration.LibraryMappings.Add(map);
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task AuthenticatedPeerRepliesTakePrecedenceOverHiddenAdminRoutes(bool noList, bool noRules)
+    {
+        var peer = new Peer("none") { SharedLibrary = Guid.NewGuid(), MissingLibraryList = noList, MissingRules = noRules };
+        var server = AddPeer(peer, "hidden-admin");
+        Map("Movies", server);
+        _plugin.Configuration.LibraryMappings.Single().RemoteLibrarySources.Single().RemoteLibraryId = peer.SharedLibrary.Value.ToString("N");
+        for (var i = 0; i < 3; i++)
+        {
+            var result = await _sync.SyncAllAsync(default);
+            Assert.True(result.Success, result.Message);
+            Assert.True(_cache.HoldsRemoteItem("Movies", server.Id, peer.Movie));
+        }
+        Assert.Equal(0, peer.ConfigChecks);
+        Assert.Equal(3, peer.IndexRequests);
+        Assert.Equal(1, peer.DetailRequests);
+    }
+
+    [Fact]
+    public async Task MissingPluginCountsOncePerGroupAndReportsActualRemovalOutcome()
+    {
+        var peer = new Peer("none") { SharedLibrary = Guid.NewGuid(), MissingLibraryList = true, MissingRules = true };
+        var server = AddPeer(peer, "missing");
+        Map("Movies", server);
+        _plugin.Configuration.LibraryMappings.Single().RemoteLibrarySources.Add(
+            new() { ServerId = server.Id, RemoteLibraryId = "two", RemoteLibraryName = "Two" });
+        _cache.UpsertRaw("Movies", server.Id, peer.Movie, new BaseItemDto { Id = peer.Movie, Name = "Old" }, 0, "Movie");
+        for (int round = 0; round < 2; round++)
+        {
+            var result = await _sync.SyncAllAsync(default);
+            Assert.False(result.Success);
+            Assert.Equal(1, result.FailedSources);
+            Assert.Equal(round == 0, _cache.HoldsRemoteItem("Movies", server.Id, peer.Movie));
+            Assert.All(_sync.Status.Snapshot(), s =>
+            {
+                Assert.Equal(FederationSyncStatus.Failed, s.State);
+                Assert.Contains(round == 0 ? "kept for another check" : "Removed 1 listing", s.Error);
+            });
+        }
+        Assert.Equal(2, peer.ConfigChecks);
     }
 
     [Theory]

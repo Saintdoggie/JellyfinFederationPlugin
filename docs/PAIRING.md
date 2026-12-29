@@ -1,6 +1,6 @@
 # Pair without a domain
 
-Two friends can connect their Jellyfin servers by exchanging two private codes. Each person chooses what to share. The **1.8.0 beta** needs Linux, Jellyfin 12, a working QUIC provider and [.NET support for ML-KEM](https://learn.microsoft.com/en-us/dotnet/standard/security/cross-platform-cryptography#ml-kem) on **both** servers. On Linux this requires OpenSSL 3.5 or newer. Check availability in the plugin before changing anything.
+Two friends can connect their Jellyfin servers by exchanging two private codes. Each person chooses what to share. The **pairing beta**, available since 1.8.0, needs Linux, Jellyfin 12, a working QUIC provider and [.NET support for ML-KEM](https://learn.microsoft.com/en-us/dotnet/standard/security/cross-platform-cryptography#ml-kem) on **both** servers. On Linux this requires OpenSSL 3.5 or newer. Check availability in the plugin before changing anything.
 
 ## Who should use this
 
@@ -27,7 +27,7 @@ The plugin defaults to off. A saved opt-in or code from the older experiment can
 
 - **Unavailable** means the server lacks the required platform, ML-KEM or QUIC support. Upgrade the affected host or use a normal address-based friendship. There is no automatic switch to an older exchange.
 - **Connecting** means both ways through the routers have yet to work. The servers use public STUN services to learn their UDP addresses, then contact each other directly. No third party receives the movie or brokers the codes. STUN providers see the public address. A code can include both public and private IP addresses. Never post codes, confirmations or screenshots of them in an issue.
-- A firewall that blocks outbound UDP or two routers with incompatible mappings can prevent a link. A brief outage can recover by itself. If both addresses change, a new exchange may be necessary. A successful link on one network does not predict another.
+- A firewall that blocks outbound UDP or two routers with incompatible mappings can prevent a link. A brief outage can recover by itself. From 2.0.0 a verified message from a previously contacted friend can bring the next retry forward. Updating both servers gives each side that behavior. If both addresses change, a new exchange may be necessary. A successful link on one network does not predict another.
 - **Connected but no movies** usually means the two confirmations, sharing choices or imports are incomplete. Check all three before recreating a friendship.
 
 ## What the new exchange protects

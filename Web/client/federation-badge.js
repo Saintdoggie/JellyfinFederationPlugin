@@ -821,19 +821,21 @@
       // jellyfin-web's own mediaInfoItem class, so it gets the same spacing,
       // colour and font as the year/runtime entries around it in any theme.
       // Inline svg sized off the surrounding font so it stays proportional.
-      '.federation-version-count{display:inline-block;font-size:.82em;line-height:1.5;white-space:nowrap;margin-inline-start:.6em;color:var(--fed-text);background:var(--fed-hover);border:1px solid var(--fed-border);border-radius:var(--fed-radius-pill);padding:.08em .65em;}',
+      // Detail pages can paint a dark backdrop even under the light
+      // theme. Use the foreground and background tested together on art.
+      '.federation-version-count{display:inline-block;font-size:.82em;line-height:1.5;white-space:nowrap;margin-inline-start:.6em;color:var(--fed-osd-text);background:var(--fed-osd-surface);border:1px solid var(--fed-osd-border);border-radius:var(--fed-radius-pill);padding:.08em .65em;}',
       '.federation-copy-summary{display:none;}',
       '.trackSelections [data-federation-copy-picker="1"]{padding-inline-end:1.9em;text-overflow:ellipsis;}',
       '@media(max-width:38em){.federation-version-count{display:none;}',
-      '.federation-copy-summary{display:block;box-sizing:border-box;max-width:100%;overflow-wrap:anywhere;background:var(--fed-hover);border-inline-start:2px solid var(--fed-accent-strong);color:var(--fed-text);border-radius:var(--fed-radius);padding:.55em .8em;margin:.4em 0 .8em;font-size:.86em;line-height:1.45;}',
-      '.federation-copy-summary small{display:block;font-size:.95em;color:var(--fed-text-muted);}}',
+      '.federation-copy-summary{display:block;box-sizing:border-box;max-width:100%;overflow-wrap:anywhere;background:var(--fed-osd-surface);border-inline-start:2px solid var(--fed-osd-accent);color:var(--fed-osd-text);border-radius:var(--fed-radius);padding:.55em .8em;margin:.4em 0 .8em;font-size:.86em;line-height:1.45;}',
+      '.federation-copy-summary small{display:block;font-size:.95em;color:var(--fed-osd-text-muted);}}',
       '.selectVideoContainer>.federation-version-count{display:none;}',
       '.federation-source-tag{display:inline-flex;align-items:center;gap:.3em;vertical-align:middle;}',
       '.federation-source-tag svg{display:block;width:1em;height:1em;flex-shrink:0;opacity:.85;}',
       '.federation-download-ring svg{display:block;}',
       '.federation-editions{display:flex;flex-wrap:wrap;align-items:center;gap:.55em;padding-block:.75em;font-size:.94em;}',
-      '.federation-editions a{border:1px solid var(--fed-border);border-radius:var(--fed-radius-pill);padding:.45em .85em;background:var(--fed-hover);color:var(--fed-text);text-decoration:none;}',
-      '.federation-editions a:focus-visible,.federation-editions a:hover{outline:2px solid var(--fed-accent-strong);outline-offset:2px;}',
+      '.federation-editions a{border:1px solid var(--fed-osd-border);border-radius:var(--fed-radius-pill);padding:.45em .85em;background:var(--fed-osd-surface);color:var(--fed-osd-text);text-decoration:none;}',
+      '.federation-editions a:focus-visible,.federation-editions a:hover{outline:2px solid var(--fed-osd-accent);outline-offset:2px;}',
       '.federation-doctor{line-height:1.45;margin:.5em 0 .9em;padding:.65em .9em;border-inline-start:2px solid var(--fed-osd-accent);background:var(--fed-osd-surface);color:var(--fed-osd-text);overflow-wrap:anywhere;}',
       '.federation-route{display:flex;align-items:stretch;gap:.4em;flex-wrap:wrap;margin:.5em 0 .8em;color:var(--fed-osd-text);font-variant-numeric:tabular-nums;}',
       '.federation-route-stop{flex:1 1 5em;min-width:0;display:flex;flex-direction:column;justify-content:center;gap:.24em;padding:.6em;border-radius:.55em;border:1px solid var(--fed-osd-border);background:var(--fed-osd-surface);overflow-wrap:anywhere;}',

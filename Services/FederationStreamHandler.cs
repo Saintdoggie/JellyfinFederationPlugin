@@ -555,8 +555,17 @@ namespace Jellyfin.Plugin.Federation.Services
                 // Source selection and the native transcode request enforce the
                 // bitrate ceiling. Pacing the original bytes here only starves
                 // ffmpeg when the source needs conversion.
+                // A receiver can absorb a short peer interruption while its
+                // player is consuming queued data. Only long original media
+                // transfers qualify. Local transcodes and downloads stay lean.
+                var receiving = !bool.TryParse(request.Query["download"].FirstOrDefault(), out var downloading) || !downloading;
+                var reserveKind = receiving ? (isAudio ? OriginalMediaKind.Audio : OriginalMediaKind.Video) : (OriginalMediaKind?)null;
+                var selectedFile = entry?.GetSourcesSnapshot().FirstOrDefault(s => s.ServerId == activeServerId
+                    && Guid.TryParse(activeItemId, out var id) && s.RemoteItemId == id);
+                var rate = selectedFile == null ? 0 : (int)Math.Clamp(SourceBitrate(selectedFile), 0, int.MaxValue);
                 var upstreamStatus = await RelayAsync(url, request, response, cancellationToken, capMbps: null,
-                    observationServerId: activeServerId, playback: playback, viewer: viewer).ConfigureAwait(false);
+                    observationServerId: activeServerId, playback: playback, viewer: viewer,
+                    receiverMedia: reserveKind, mediaBitrate: rate).ConfigureAwait(false);
 
                 // An ordinary friend may have lost an item grant on restart.
                 // Never renew a rejected linked grant inside an existing stream:
@@ -602,7 +611,8 @@ namespace Jellyfin.Plugin.Federation.Services
                         remoteItemId,
                         server.Name);
                     await RelayAsync(url, request, response, cancellationToken, capMbps: null,
-                        observationServerId: activeServerId, playback: playback, viewer: viewer).ConfigureAwait(false);
+                        observationServerId: activeServerId, playback: playback, viewer: viewer,
+                        receiverMedia: reserveKind, mediaBitrate: rate).ConfigureAwait(false);
                 }
             }
             catch (PlaybackCache.RevokedException revoked)
@@ -647,8 +657,8 @@ namespace Jellyfin.Plugin.Federation.Services
 
         internal Task<int?> HandleOriginalMediaGatewayAsync(string url, HttpRequest request,
             HttpResponse response, CancellationToken token, string relayKey, int? mediaBitrate = null, OriginalMediaKind kind = OriginalMediaKind.Video,
-            PlaybackCacheProtocol.Owner? owner = null)
-            => RelayAsync(url, request, response, token, internalRelayKey: relayKey, originalMedia: kind, mediaBitrate: mediaBitrate, owner: owner);
+            PlaybackCacheProtocol.Owner? owner = null, string? fileStamp = null, Func<string?>? currentStamp = null)
+            => RelayAsync(url, request, response, token, internalRelayKey: relayKey, originalMedia: kind, mediaBitrate: mediaBitrate, owner: owner, fileStamp: fileStamp, currentStamp: currentStamp);
 
         /// <summary>
         /// Shared relay core used by both <see cref="HandleProxyAsync"/> (Proxy mode,
@@ -727,7 +737,7 @@ namespace Jellyfin.Plugin.Federation.Services
             CancellationToken cancellationToken,
             int? capMbps = null,
             string? internalRelayKey = null, string? observationServerId = null, OriginalMediaKind? originalMedia = null, int? mediaBitrate = null,
-            PlaybackCacheProtocol.Owner? owner = null, PlaybackCache.Scope? playback = null, ProxyViewerGuard? viewer = null)
+            PlaybackCacheProtocol.Owner? owner = null, PlaybackCache.Scope? playback = null, ProxyViewerGuard? viewer = null, OriginalMediaKind? receiverMedia = null, string? fileStamp = null, Func<string?>? currentStamp = null)
         {
             var flex = FlexPrivacy.FindUpstream(url, Plugin.Instance?.Configuration?.RemoteServers);
             var privateFlex = flex != null;
@@ -781,6 +791,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 var observedReadTime = TimeSpan.Zero;
                 PlaybackCache.ResumeGuard? resumeGuard = null;
                 var lastSlowReadLog = TimeSpan.MinValue;
+                var continuity = new RelayContinuity();
+                var recoverMedia = originalMedia.HasValue || receiverMedia.HasValue;
 
                 while (true)
                 {
@@ -814,6 +826,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         }
 
                         viewer?.Check();
+                        if (headersSent && recoverMedia) continuity.Prepare(remoteReq);
                         resumeGuard?.Prepare(remoteReq);
                         if (owner != null && !owner.Authorized()) throw new PlaybackCache.RevokedException();
                         playback?.Check();
@@ -837,6 +850,15 @@ namespace Jellyfin.Plugin.Federation.Services
 
                         if (!remoteResp.IsSuccessStatusCode && remoteResp.StatusCode != System.Net.HttpStatusCode.PartialContent)
                         {
+                            // A reconnecting peer may briefly report a gateway
+                            // outage. Never retry explicit refusals, throttling,
+                            // redirects or responses with a retry policy.
+                            if (recoverMedia && firstByteWritten && consecutiveFailures < MaxAttempts - 1
+                                && (int)remoteResp.StatusCode is 502 or 503 or 504
+                                && !remoteResp.Headers.Contains("Retry-After")
+                                && !remoteResp.Headers.Contains(FriendDataLimits.RefusalHeader))
+                                throw new IOException("Temporary media gateway outage");
+
                             // "bytes=0-" asks for the whole file, so a plain request
                             // is an equivalent answer. ffprobe sends exactly that,
                             // and an upstream that refused it with 416 left a song
@@ -909,7 +931,26 @@ namespace Jellyfin.Plugin.Federation.Services
                             return (int)remoteResp.StatusCode;
                         }
 
+                        if (recoverMedia && !RelayContinuity.ValidPartial(remoteResp, remoteReq))
+                        {
+                            if (headersSent || response.HasStarted) response.HttpContext.Abort();
+                            else response.StatusCode = cache == null ? StatusCodes.Status502BadGateway : StatusCodes.Status503ServiceUnavailable;
+                            return null;
+                        }
                         resumeGuard?.Confirm(remoteReq, remoteResp);
+                        // This is a new file open even when it happened on the
+                        // owner itself. Revalidate the original selection after
+                        // upstream headers and before delivering another byte.
+                        if (headersSent && fileStamp != null && currentStamp != null && currentStamp() != fileStamp)
+                        {
+                            response.HttpContext.Abort();
+                            return null;
+                        }
+                        if (headersSent && recoverMedia && !continuity.Matches(remoteResp, rangeStart))
+                        {
+                            response.HttpContext.Abort();
+                            return null;
+                        }
                         if (headersSent && owner != null && !owner.Authorized()) throw new PlaybackCache.RevokedException();
                         // The first reply fixed the range advertised to the player.
                         // A bounded request can still be at byte zero after a failed
@@ -980,6 +1021,9 @@ namespace Jellyfin.Plugin.Federation.Services
                                 rangeEnd = null;
                             }
 
+                            if (recoverMedia) continuity.Capture(remoteResp);
+                            if (originalMedia != null && RelayContinuity.Stamp(remoteResp, fileStamp) is { } stamp)
+                                response.Headers[RelayContinuity.StampHeader] = stamp;
                             headersSent = true;
                         }
 
@@ -987,9 +1031,16 @@ namespace Jellyfin.Plugin.Federation.Services
 
                         await using var remoteStream = await remoteResp.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
                         var expectedAttemptBytes = remoteResp.Content.Headers.ContentLength;
+                        if (recoverMedia && remoteResp.Content.Headers.ContentRange is { From: long start, To: long end })
+                            expectedAttemptBytes = end - start + 1;
                         await using var readAhead = originalMedia is { } kind
                             ? OriginalMediaReadAhead.TryStart(remoteStream, expectedAttemptBytes, cancellationToken, mediaBitrate, kind)
-                            : null;
+                            : receiverMedia is { } incoming && cache?.Reading != true && !capBytesPerSecond.HasValue
+                                && remoteResp.Content.Headers.ContentEncoding.Count == 0
+                                && remoteResp.Content.Headers.ContentType?.MediaType is { } type
+                                && (type.StartsWith("video/", StringComparison.OrdinalIgnoreCase) || type.StartsWith("audio/", StringComparison.OrdinalIgnoreCase))
+                                ? OriginalMediaReadAhead.TryStart(remoteStream, expectedAttemptBytes, cancellationToken, mediaBitrate, incoming, receiving: true)
+                                : null;
                         var input = readAhead?.Reader ?? remoteStream;
                         long attemptBytesRead = 0;
                         buffer ??= ArrayPool<byte>.Shared.Rent(bufferSize);
@@ -1002,7 +1053,9 @@ namespace Jellyfin.Plugin.Federation.Services
                             {
                                 var count = cache?.Reading == true
                                     ? await cache.ReadAsync(input, target.AsMemory(0, bufferSize), idleCts.Token).ConfigureAwait(false)
-                                    : await input.ReadAsync(target.AsMemory(0, bufferSize), idleCts.Token).ConfigureAwait(false);
+                                    : readAhead != null
+                                        ? await readAhead.ReadAsync(target.AsMemory(0, bufferSize), idleCts.Token).ConfigureAwait(false)
+                                        : await input.ReadAsync(target.AsMemory(0, bufferSize), idleCts.Token).ConfigureAwait(false);
                                 return (count, Stopwatch.GetElapsedTime(beforeRead));
                             }
                             catch (Exception ex) when (ex is not PlaybackCache.RevokedException && !token.IsCancellationRequested)
@@ -1016,7 +1069,9 @@ namespace Jellyfin.Plugin.Federation.Services
                         while (true)
                         {
                             var (read, readTime) = nextChunk;
-                            observedReadTime += readTime;
+                            // Pipe delivery measures the player's consumption,
+                            // not the network. Count only actual upstream reads.
+                            if (readAhead == null) observedReadTime += readTime;
                             // A read can recover before the 20-second retry timer
                             // yet still drain a 4K player's buffer. Distinguish an
                             // upstream data gap from downstream backpressure; only
@@ -1047,18 +1102,23 @@ namespace Jellyfin.Plugin.Federation.Services
                                     throw new IOException("Upstream response ended before its declared Content-Length");
                                 }
 
-                                if (observationServerId != null) _ranking.ObserveTransfer(observationServerId, observedBytes, observedReadTime);
+                                if (observationServerId != null && observedBytes > 0) _ranking.ObserveTransfer(observationServerId, observedBytes, observedReadTime);
                                 return null;
                             }
 
                             // Check at consumption, after slow reads or downstream
                             // backpressure, even on ordinary and resumed responses.
                             viewer?.CheckIfDue();
+                            if (recoverMedia && !continuity.CanWrite(rangeStart, read))
+                            {
+                                response.HttpContext.Abort();
+                                return null;
+                            }
                             attemptBytesRead += read;
-                            observedBytes += read;
+                            if (readAhead == null) observedBytes += read;
                             if (observedReadTime.TotalSeconds >= 5)
                             {
-                                if (observationServerId != null) _ranking.ObserveTransfer(observationServerId, observedBytes, observedReadTime);
+                                if (observationServerId != null && observedBytes > 0) _ranking.ObserveTransfer(observationServerId, observedBytes, observedReadTime);
                                 observedBytes = 0; observedReadTime = TimeSpan.Zero;
                             }
 
@@ -1170,6 +1230,11 @@ namespace Jellyfin.Plugin.Federation.Services
                             consecutiveFailures,
                             MaxAttempts,
                             ex.GetType().Name);
+                        // Immediate retries can exhaust every attempt during a
+                        // sub-second outage. Keep the original budget and only
+                        // space fast failures once playback is underway.
+                        if (recoverMedia && firstByteWritten && ex is IOException or HttpRequestException)
+                            await Task.Delay(consecutiveFailures == 1 ? 125 : 625, cancellationToken).ConfigureAwait(false);
                     }
                 }
             }
@@ -1227,7 +1292,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     "[Federation] Error relaying stream from {UpstreamHost} ({ErrorType})",
                     upstreamLabel,
                     ex.GetType().Name);
-                if (!response.HasStarted)
+                if (!firstByteWritten && !response.HasStarted)
                 {
                     response.StatusCode = StatusCodes.Status500InternalServerError;
                 }

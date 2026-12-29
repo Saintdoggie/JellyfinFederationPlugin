@@ -1863,7 +1863,7 @@ public class FederationStreamHandlerTests : IDisposable
 
             var resp = new HttpResponseMessage(start == 0 ? HttpStatusCode.OK : HttpStatusCode.PartialContent)
             {
-                Content = new StallAfterOneChunkContent(data, totalLength, isFinal)
+                Content = new StallAfterOneChunkContent(data, totalLength - start, isFinal)
             };
             if (start > 0)
             {
@@ -1967,6 +1967,213 @@ public class FederationStreamHandlerTests : IDisposable
 
             public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         }
+    }
+
+    [Fact]
+    public async Task ReceiverFeedsThePlayerThroughAnUpstreamPauseOnOneConnection()
+    {
+        var data = new byte[2 * OriginalMediaReadAhead.MinimumBytes];
+        new Random(88).NextBytes(data);
+        const int pauseAt = 896 * 1024;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var downstream = new DrainReserveStream(paused.Task, pauseAt, drained);
+        var calls = 0;
+        FederationStreamHandler.HttpClientOverride = new HttpClient(new FakeHandler(_ =>
+        {
+            calls++;
+            var content = new StreamContent(new PausedSource(data, pauseAt, paused, drained.Task));
+            content.Headers.ContentLength = data.Length;
+            content.Headers.ContentType = new("video/mp4");
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+        }));
+        var (request, response, _) = MakeContext(null);
+        response.Body = downstream;
+        await _handler.HandleProxyAsync("serverA", Guid.NewGuid().ToString("N"), request, response, deadline.Token);
+        Assert.True(drained.Task.IsCompletedSuccessfully);
+        Assert.Equal(1, calls);
+        Assert.Equal(data, downstream.ToArray());
+    }
+
+    [Theory]
+    [InlineData("recover", 3)]
+    [InlineData("new-version", 2)]
+    [InlineData("new-length", 2)]
+    [InlineData("denied", 2)]
+    [InlineData("throttled", 2)]
+    [InlineData("retry-after", 2)]
+    [InlineData("disconnected", 1)]
+    public async Task BriefOutageKeepsTheExactPositionAndIdentity(string mode, int attempts)
+    {
+        var data = new byte[2 * OriginalMediaReadAhead.MinimumBytes];
+        new Random(6).NextBytes(data);
+        const int cut = 331777;
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var calls = 0;
+        string? range = null, validator = null;
+        var outage = new Stopwatch();
+        FederationStreamHandler.HttpClientOverride = new HttpClient(new FakeHandler(request =>
+        {
+            if (++calls == 1)
+            {
+                var first = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new PartialThenFailContent(data[..cut], data.Length)
+                };
+                first.Content.Headers.ContentType = new("video/mp4");
+                first.Headers.ETag = new("\"original\"");
+                if (mode == "disconnected") cancel.CancelAfter(50);
+                outage.Start();
+                return first;
+            }
+            range = request.Headers.Range?.ToString();
+            validator = request.Headers.IfRange?.EntityTag?.Tag;
+            if (mode == "denied") return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            if (mode == "throttled") return new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+            if (mode == "retry-after" || (mode == "recover" && calls == 2))
+            {
+                var down = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                if (mode == "retry-after") down.Headers.RetryAfter = new(TimeSpan.FromSeconds(20));
+                return down;
+            }
+            var resumed = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent(data[cut..]) };
+            resumed.Headers.ETag = new(mode == "new-version" ? "\"other\"" : "\"original\"");
+            resumed.Content.Headers.ContentType = new("video/mp4");
+            var length = data.Length + (mode == "new-length" ? 1 : 0);
+            resumed.Content.Headers.ContentRange = new(cut, length - 1, length);
+            return resumed;
+        }));
+        var (request, response, body) = MakeContext(null);
+        var lifetime = new SpyRequestLifetimeFeature();
+        response.HttpContext.Features.Set<IHttpRequestLifetimeFeature>(lifetime);
+        await _handler.HandleProxyAsync("serverA", Guid.NewGuid().ToString("N"), request, response, cancel.Token);
+        Assert.Equal(attempts, calls);
+        if (attempts > 1)
+        {
+            Assert.Equal($"bytes={cut}-", range);
+            Assert.Equal("\"original\"", validator);
+        }
+        if (mode == "recover")
+        {
+            Assert.True(outage.ElapsedMilliseconds >= 650);
+            Assert.Equal(data, body.ToArray());
+            Assert.False(lifetime.AbortCalled);
+        }
+        else
+        {
+            Assert.True(lifetime.AbortCalled);
+            Assert.Equal(data[..(int)body.Length], body.ToArray());
+            Assert.True(body.Length <= cut);
+        }
+    }
+
+    [Theory]
+    [InlineData("original", true)]
+    [InlineData("other", false)]
+    [InlineData(null, false)]
+    public async Task OwnerRetryRechecksTheSelectedFileBeforeAppendingBytes(string? current, bool allowed)
+    {
+        var attempts = 0;
+        FederationStreamHandler.HttpClientOverride = new HttpClient(new FakeHandler(_ =>
+        {
+            if (++attempts == 1) return new HttpResponseMessage(HttpStatusCode.OK)
+                { Content = new PartialThenFailContent([1, 2], 4) };
+            var rest = new ByteArrayContent([3, 4]);
+            rest.Headers.ContentRange = new(2, 3, 4);
+            return new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = rest };
+        }));
+        var (request, response, body) = MakeContext(null);
+        request.Method = "GET";
+        var lifetime = new SpyRequestLifetimeFeature();
+        response.HttpContext.Features.Set<IHttpRequestLifetimeFeature>(lifetime);
+        await _handler.HandleOriginalMediaGatewayAsync("http://localhost/item", request, response,
+            default, "test", fileStamp: "original", currentStamp: () => current);
+        Assert.Equal(2, attempts);
+        Assert.Equal(!allowed, lifetime.AbortCalled);
+        Assert.Equal(allowed ? new byte[] { 1, 2, 3, 4 } : [1, 2], body.ToArray());
+    }
+
+    // Exercise both actual relay loops. The first owner reply is cut after
+    // three bytes on the simulated network, then the receiver must resume.
+    private sealed class InterruptedBridge(FederationStreamHandler relay, bool replace, bool nativeTag) : HttpMessageHandler
+    {
+        internal int Calls;
+        internal string? Stamp;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (request.RequestUri!.Host == "localhost")
+            {
+                var retry = request.Headers.Range != null;
+                var native = new HttpResponseMessage(retry ? HttpStatusCode.PartialContent : HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(!retry ? [1, 2, 3, 4, 5, 6] : replace ? [40, 50, 60] : [4, 5, 6])
+                };
+                if (nativeTag) native.Headers.ETag = new(retry && replace ? "\"version-b\"" : "\"version-a\"");
+                native.Content.Headers.ContentType = new("video/mp4");
+                if (retry) native.Content.Headers.ContentRange = new(3, 5, 6);
+                return native;
+            }
+
+            var (input, output, bytes) = MakeContext(request.Headers.Range?.ToString());
+            input.Method = "GET";
+            Calls++;
+            await relay.HandleOriginalMediaGatewayAsync("http://localhost/Videos/movie/stream", input, output,
+                token, "test", fileStamp: nativeTag ? null : Calls > 1 && replace ? "revision-b" : "revision-a");
+            var identity = output.Headers[RelayContinuity.StampHeader].ToString();
+            Stamp ??= identity;
+            var wire = new HttpResponseMessage((HttpStatusCode)output.StatusCode)
+            {
+                Content = new StreamContent(new MemoryStream(Calls == 1 ? bytes.ToArray()[..3] : bytes.ToArray()))
+            };
+            wire.Headers.Add(RelayContinuity.StampHeader, identity);
+            wire.Content.Headers.ContentLength = output.ContentLength;
+            wire.Content.Headers.ContentType = new("video/mp4");
+            if (Calls > 1) wire.Content.Headers.ContentRange = new(3, 5, 6);
+            return wire;
+        }
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public async Task ResumedProxyNeverJoinsSameSizeReplacementsAcrossOwnerGateway(bool replace, bool nativeTag)
+    {
+        var hop = new InterruptedBridge(_handler, replace, nativeTag);
+        using var client = new HttpClient(hop);
+        FederationStreamHandler.HttpClientOverride = client;
+        var (request, response, body) = MakeContext(null);
+        var lifetime = new SpyRequestLifetimeFeature();
+        response.HttpContext.Features.Set<IHttpRequestLifetimeFeature>(lifetime);
+        await _handler.HandleProxyAsync("serverA", Guid.NewGuid().ToString("N"), request, response, default);
+        Assert.Equal(2, hop.Calls);
+        Assert.True(PlaybackCacheProtocol.Hex(hop.Stamp));
+        Assert.False(response.Headers.ContainsKey(RelayContinuity.StampHeader));
+        Assert.Equal(replace, lifetime.AbortCalled);
+        Assert.Equal(replace ? new byte[] { 1, 2, 3 } : [1, 2, 3, 4, 5, 6], body.ToArray());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChunkedPartialResponseMustCompleteItsDeclaredRange(bool malformed)
+    {
+        var calls = 0;
+        FederationStreamHandler.HttpClientOverride = new HttpClient(new FakeHandler(req =>
+        {
+            calls++;
+            var content = new StreamContent(new MemoryStream(calls == 1 ? [1, 2] : [3, 4, 5]));
+            content.Headers.ContentLength = null;
+            content.Headers.ContentRange = new(calls > 1 ? 12 : malformed ? 11 : 10, 14, 50);
+            return new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = content };
+        }));
+        var (request, response, body) = MakeContext("bytes=10-14");
+        await _handler.HandleProxyAsync("serverA", Guid.NewGuid().ToString("N"), request, response, default);
+        Assert.Equal(malformed ? 502 : 206, response.StatusCode);
+        Assert.Equal(malformed ? 1 : 2, calls);
+        Assert.Equal(malformed ? Array.Empty<byte>() : [1, 2, 3, 4, 5], body.ToArray());
     }
 
     private sealed class FakeHandler : HttpMessageHandler

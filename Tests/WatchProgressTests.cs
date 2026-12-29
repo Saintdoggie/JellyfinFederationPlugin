@@ -284,7 +284,7 @@ public sealed class WatchProgressTests : IDisposable
         Assert.True(State(_one, _friend).Played);
     }
 
-    private (FederationItemPersistenceService Persistence, FederationSyncService Sync, FederationLibraryManager Manager) Pipeline(WatchProgressService progress)
+    private (FederationItemPersistenceService Persistence, FederationSyncService Sync, FederationLibraryManager Manager) Pipeline(WatchProgressService progress, MediaBrowser.Controller.Session.ISessionManager? sessions = null)
     {
         var root = new Mock<Folder>();
         var folder = new Mock<Folder> { CallBase = true };
@@ -299,7 +299,7 @@ public sealed class WatchProgressTests : IDisposable
         var manager = new FederationLibraryManager(_library.Object, NullLogger<FederationLibraryManager>.Instance,
             factory, _cache, monitor, Mock.Of<IMediaStreamRepository>());
         var persistence = new FederationItemPersistenceService(_library.Object, NullLogger<FederationItemPersistenceService>.Instance,
-            manager, Mock.Of<IItemPersistenceService>(), progress: progress);
+            manager, Mock.Of<IItemPersistenceService>(), progress: progress, sessions: sessions);
         var sync = new FederationSyncService(NullLogger<FederationSyncService>.Instance, manager, factory, _cache,
             persistence, monitor, Mock.Of<IServiceProvider>(), new ExternalCatalogRegistry([]));
         return (persistence, sync, manager);
@@ -323,6 +323,80 @@ public sealed class WatchProgressTests : IDisposable
         Assert.False(await persistence.TryReconcileMappingAsync(mapping, default, false, false, true));
         _library.Verify(l => l.DeleteItem(It.IsAny<BaseItem>(), It.IsAny<DeleteOptions>()), Times.Never);
         Assert.Equal("broken", File.ReadAllText(Journal));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LocalScanDefersActiveMovieAndNeverReconcilesTheWholeLibrary(bool changeCut)
+    {
+        using var progress = Service();
+        var sessions = new Mock<MediaBrowser.Controller.Session.ISessionManager>();
+        var session = new MediaBrowser.Controller.Session.SessionInfo(sessions.Object, NullLogger.Instance)
+            { UserId = _one.Id, NowPlayingItem = new BaseItemDto { Id = _friend.Id } };
+        sessions.SetupGet(s => s.Sessions).Returns(new[] { session });
+        var (_, sync, _) = Pipeline(progress, sessions.Object);
+        _plugin.Configuration.EnableDedup = true;
+        _plugin.Configuration.DedupProviderIds = ["Tmdb"];
+        _local.Path = Path.Combine(_folder, "movie.mkv");
+        _items.Add(_friend);
+        State(_one, _friend).PlaybackPositionTicks = 456;
+        var pending = await sync.RecheckLocalMoviesAsync([new(_entry.Key, _local.Id)], default);
+        Assert.Single(pending);
+        _library.Verify(l => l.DeleteItem(It.IsAny<BaseItem>(), It.IsAny<DeleteOptions>()), Times.Never);
+        session.NowPlayingItem = null;
+        if (changeCut) _local.Name = "Synthetic Movie (Extended Cut)";
+        else State(_one, _friend).PlaybackPositionTicks = 789;
+        _library.Setup(l => l.DeleteItem(_friend, It.Is<DeleteOptions>(o => !o.DeleteFileLocation))).Callback(() =>
+        {
+            Assert.True(File.Exists(Journal));
+            _items.Remove(_friend);
+        });
+        Assert.Empty(await sync.RecheckLocalMoviesAsync(pending, default));
+        _library.Verify(l => l.GetUserRootFolder(), Times.Never);
+        _library.Verify(l => l.GetItemList(It.IsAny<InternalItemsQuery>()), Times.Never);
+        _library.Verify(l => l.DeleteItem(_friend, It.Is<DeleteOptions>(o => !o.DeleteFileLocation)), changeCut ? Times.Never : Times.Once);
+        _library.Verify(l => l.DeleteItem(_local, It.IsAny<DeleteOptions>()), Times.Never);
+        if (!changeCut)
+        {
+            progress.Recover(default);
+            Assert.Equal(789, State(_one, _local).PlaybackPositionTicks);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PlaybackStartingDuringCheckpointDefersOnlyDuplicates(bool removeForAccess)
+    {
+        using var progress = Service();
+        var sessions = new Mock<MediaBrowser.Controller.Session.ISessionManager>();
+        var session = new MediaBrowser.Controller.Session.SessionInfo(sessions.Object, NullLogger.Instance) { UserId = _one.Id };
+        sessions.SetupGet(s => s.Sessions).Returns(new[] { session });
+        var (persistence, _, _) = Pipeline(progress, sessions.Object);
+        _plugin.Configuration.EnableDedup = true;
+        _plugin.Configuration.DedupProviderIds = ["Tmdb"];
+        _local.Path = Path.Combine(_folder, "movie.mkv");
+        _items.Add(_friend);
+        if (removeForAccess) _plugin.Configuration.HiddenFederatedItemIds.Add(_entry.Key);
+        _data.Setup(d => d.GetUserDataBatch(It.IsAny<IReadOnlyList<BaseItem>>(), It.IsAny<User>()))
+            .Returns((IReadOnlyList<BaseItem> items, User u) =>
+            {
+                session.NowPlayingItem = new BaseItemDto { Id = _friend.Id };
+                return items.ToDictionary(i => i.Id, i => State(u, i));
+            });
+        var previous = BaseItem.MediaSourceManager;
+        try
+        {
+            var streams = new Mock<IMediaSourceManager>();
+            streams.Setup(m => m.GetMediaStreams(It.IsAny<Guid>())).Returns(Array.Empty<MediaStream>());
+            BaseItem.MediaSourceManager = streams.Object;
+            Assert.True(await persistence.TryReconcileMappingAsync(_plugin.Configuration.LibraryMappings.Single(), default, false, false, false));
+        }
+        finally { BaseItem.MediaSourceManager = previous; }
+        Assert.NotNull(session.NowPlayingItem);
+        _library.Verify(l => l.DeleteItem(_friend, It.Is<DeleteOptions>(o => !o.DeleteFileLocation)),
+            removeForAccess ? Times.Once : Times.Never);
     }
 
     [Fact]

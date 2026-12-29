@@ -20,7 +20,7 @@ namespace Jellyfin.Plugin.Federation.Services
     /// cache entries are gone. Runs per mapping under the mapping's provisioned
     /// library folder.
     /// </summary>
-    public class FederationItemPersistenceService
+    public partial class FederationItemPersistenceService
     {
         /// <summary>
         /// The item kinds local-dedup compares against - everything this plugin can
@@ -63,8 +63,10 @@ namespace Jellyfin.Plugin.Federation.Services
             FederationArtworkService? artworkService = null,
             FederationVisibilityService? visibility = null,
             WatchProgressService? progress = null,
-            IDbContextFactory<JellyfinDbContext>? database = null)
+            IDbContextFactory<JellyfinDbContext>? database = null,
+            MediaBrowser.Controller.Session.ISessionManager? sessions = null)
         {
+            _sessions = sessions;
             _database = database;
             _libraryManager = libraryManager;
             _itemPersistence = itemPersistence;
@@ -537,9 +539,17 @@ namespace Jellyfin.Plugin.Federation.Services
                 // left pointing at a deleted parent. Items on temporarily offline
                 // servers are deliberately NOT removed here (see offlineServerIds
                 // above); only items whose servers were disabled are.
+                // Defer a local duplicate while a player still resolves its
+                // virtual id. Never defer a removal for an access change.
+                var playing = _sessions?.Sessions.Select(s => s.NowPlayingItem?.Id)
+                    .OfType<Guid>().ToHashSet();
+                bool CanDefer(BaseItem item, string key) => item is MediaBrowser.Controller.Entities.Movies.Movie
+                    && !forcedRecreateKeys.Contains(key)
+                    && IsEntryValid(_federationManager.Cache.GetEntryByKey(key), [], localProviderIds, hiddenKeys, removedServerIds);
                 var toDelete = existing
                     .Where(x => !IsEntryValid(_federationManager.Cache.GetEntryByKey(x.Key!), dedupKeys, localProviderIds, hiddenKeys, removedServerIds)
                         || episodes.Covered(x.Key!) || forcedRecreateKeys.Contains(x.Key!))
+                    .Where(x => playing?.Contains(x.Item.Id) != true || !CanDefer(x.Item, x.Key!))
                     .Select(x => x.Item)
                     .ToList();
                 var hideExisting = hideOffline
@@ -565,9 +575,15 @@ namespace Jellyfin.Plugin.Federation.Services
                 // Do not reinterpret mixed timelines as safe after ClearMapping
                 // has stripped their evidence. The pre-clear snapshot is authoritative.
                 if (!checkpointedBeforeClear && toDelete.Count > 0 && _progress?.Checkpoint(toDelete, cancellationToken) == false) return false;
+                var deletedIds = new HashSet<Guid>();
                 foreach (var stale in toDelete)
                 {
+                    if (stale is MediaBrowser.Controller.Entities.Movies.Movie
+                        && _sessions?.Sessions.Any(s => s.NowPlayingItem?.Id == stale.Id) == true
+                        && FederationLibraryManager.GetFederationKey(stale) is { } key && CanDefer(stale, key))
+                        continue;
                     _libraryManager.DeleteItem(stale, new DeleteOptions { DeleteFileLocation = false });
+                    deletedIds.Add(stale.Id);
                 }
 
                 // Reconciliation creates and deletes but has never updated an item in
@@ -584,7 +600,6 @@ namespace Jellyfin.Plugin.Federation.Services
                 // earlier migration reached for) specifically because deleting an item
                 // discards its watch progress, and there is no reason to lose a resume
                 // point over a URL change.
-                var deletedIds = new HashSet<Guid>(toDelete.Select(d => d.Id));
                 var restamped = new List<BaseItem>();
                 var existingSeasonIds = existing.Where(x => !deletedIds.Contains(x.Item.Id)
                         && x.Item is MediaBrowser.Controller.Entities.TV.Episode { IsVirtualItem: false }
@@ -980,7 +995,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     "[Federation] Reconciled library {Name}: {Created} item(s) created, {Deleted} removed, {Total} total",
                     mapping.LocalLibraryName,
                     toCreate.Count,
-                    toDelete.Count,
+                    deletedIds.Count,
                     desired.Count);
 
                 await EnsureArtistsAsync(desired, cancellationToken).ConfigureAwait(false);

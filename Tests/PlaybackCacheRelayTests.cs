@@ -357,15 +357,20 @@ public sealed class PlaybackCacheRelayTests : IDisposable
     {
         _plugin.Configuration.PlaybackCacheMiB = 0;
         var reads = 0;
-        _onAnswer = reply => reply.Content = new StreamContent(new DelayedBody(_content[100..2001], () =>
+        _onAnswer = reply =>
         {
-            if (++reads == 51)
+            var range = reply.Content.Headers.ContentRange;
+            reply.Content = new StreamContent(new DelayedBody(_content[100..2001], () =>
             {
-                _time.Now += TimeSpan.FromSeconds(6).Ticks;
-                _server.FriendUserAccessRules.Add(new RemoteUserAccessRule
-                    { RemoteUserId = _user.Id.ToString("N"), Mode = RemoteUserAccessMode.Blocked });
-            }
-        }, 10));
+                if (++reads == 51)
+                {
+                    _time.Now += TimeSpan.FromSeconds(6).Ticks;
+                    _server.FriendUserAccessRules.Add(new RemoteUserAccessRule
+                        { RemoteUserId = _user.Id.ToString("N"), Mode = RemoteUserAccessMode.Blocked });
+                }
+            }, 10));
+            reply.Content.Headers.ContentRange = range;
+        };
         var result = await Play(Chunk);
         Assert.Equal(_content[100..600], ((MemoryStream)result.Response.Body).ToArray());
         Assert.Equal(1, _requests);

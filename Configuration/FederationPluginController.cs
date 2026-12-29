@@ -3835,7 +3835,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 });
             }
 
-            if (!_playbackTokens.TryIssue(itemGuid.ToString("N"), caller.FederationId, purpose, remoteUserId, out var token, out var mintRetryAfter, linked?.Scope))
+            if (!_playbackTokens.TryIssueWithExpiry(itemGuid.ToString("N"), caller.FederationId, purpose, remoteUserId, out var token, out var mintRetryAfter, out var expiresUtc, linked?.Scope))
             {
                 var retrySeconds = Math.Max(1, (int)Math.Ceiling(mintRetryAfter.TotalSeconds));
                 Response.Headers.RetryAfter = retrySeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -3846,7 +3846,7 @@ namespace Jellyfin.Plugin.Federation.Api
             {
                 // This capability opens only the checked original or artwork,
                 // never the native conversion gateway or the download routes.
-                return Ok(new { token, expiresUtc = DateTime.UtcNow.Add(FederationPlaybackTokenService.GetLifetime(purpose, viewerBound)),
+                return Ok(new { token, expiresUtc,
                     purpose = purpose.ToString(), linkedOriginal = true, linkedRevision = linked.Revision, remoteTranscode = false });
             }
 
@@ -3855,7 +3855,7 @@ namespace Jellyfin.Plugin.Federation.Api
             return Ok(new
             {
                 token,
-                expiresUtc = DateTime.UtcNow.Add(FederationPlaybackTokenService.GetLifetime(purpose, viewerBound)),
+                expiresUtc,
                 purpose = purpose.ToString(),
 
                 // Tells the friend DirectStream?download=true names the file
@@ -3919,7 +3919,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 return BadRequest(new { error = "Invalid item id" });
             }
 
-            var expiresUtc = DateTime.UtcNow.Add(FederationPlaybackTokenService.GetLifetime(FederationTokenPurpose.Image));
+            DateTime? expiresUtc = null;
             var lease = new FriendPrivacyLease(caller);
             var tokens = new List<object>(distinct.Count);
             foreach (var rawId in distinct)
@@ -3932,11 +3932,14 @@ namespace Jellyfin.Plugin.Federation.Api
                     continue;
                 }
 
-                if (!_playbackTokens.TryIssue(itemGuid.ToString("N"), caller.FederationId, FederationTokenPurpose.Image, remoteUserId, out var token, out _, linked?.Scope))
+                if (!_playbackTokens.TryIssueWithExpiry(itemGuid.ToString("N"), caller.FederationId, FederationTokenPurpose.Image, remoteUserId, out var token, out _, out var expiry, linked?.Scope))
                 {
                     return StatusCode(StatusCodes.Status429TooManyRequests, new { error = "Too many new image tokens. Try again later." });
                 }
 
+                // Older clients use one expiry for the entire page, including
+                // grants already issued during an earlier visit.
+                if (expiresUtc == null || expiry < expiresUtc) expiresUtc = expiry;
                 tokens.Add(new { itemId = itemGuid.ToString("N"), token });
             }
 
@@ -4204,23 +4207,31 @@ namespace Jellyfin.Plugin.Federation.Api
             var loopbackUrl = FederationLibraryManager.BuildDirectGatewayLoopbackUrl(localUrl, itemGuid, audio, appliedCap, maxHeight, mediaSourceId);
             ObserveBorrowedOriginal(limited, itemGuid, token, limitRemoteUserId, download, appliedCap, mediaSourceId);
 
+            var original = !download && appliedCap is not > 0 ? OriginalFileInfo(itemGuid, mediaSourceId, token) : default;
             await RelayWithDataLimitAsync(limited, cancellationToken, ct =>
                 !download && appliedCap is not > 0
                     ? _streamHandler.HandleOriginalMediaGatewayAsync(loopbackUrl, Request, Response, ct, internalRelayKey,
-                        OriginalFileBitrate(itemGuid, mediaSourceId), audio ? OriginalMediaKind.Audio : OriginalMediaKind.Video, cacheOwner)
+                        original.Bitrate, audio ? OriginalMediaKind.Audio : OriginalMediaKind.Video, cacheOwner, original.Stamp,
+                        () => OriginalFileInfo(itemGuid, mediaSourceId, token).Stamp)
                     : _streamHandler.HandleDirectGatewayAsync(loopbackUrl, Request, Response, ct, internalRelayKey),
                 Authorized).ConfigureAwait(false);
             return new EmptyResult();
         }
 
-        private int? OriginalFileBitrate(Guid itemId, string? mediaSourceId)
+        private (int? Bitrate, string? Stamp) OriginalFileInfo(Guid itemId, string? mediaSourceId, string grant)
         {
             // A selected alternate edition has its own Jellyfin item and bitrate.
             // Non-library media-source IDs use the upload-only estimate.
             if (!string.IsNullOrWhiteSpace(mediaSourceId) && !Guid.TryParse(mediaSourceId, out itemId))
-                return null;
+                return default;
 
-            return _libraryManager.GetItemById(itemId)?.TotalBitrate;
+            var file = _libraryManager.GetItemById(itemId);
+            if (file == null || file.Id != itemId) return default;
+            // Scope the opaque change signal to this grant and the exact
+            // selected file. No filename, grant or persistent ID is disclosed.
+            var stamp = file.DateModified == default || file.Size is not > 0 ? null
+                : PlaybackCacheProtocol.Digest(FormattableString.Invariant($"{grant}\n{itemId:N}\n{file.Path}\n{file.Size}\n{file.DateModified.Ticks}"));
+            return (file.TotalBitrate, stamp);
         }
 
         /// <summary>

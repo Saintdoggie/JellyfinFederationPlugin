@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Jellyfin.Plugin.Federation.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
+using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using Microsoft.Extensions.Logging;
@@ -34,6 +35,9 @@ namespace Jellyfin.Plugin.Federation.Services
         private readonly object _sync = new();
         private readonly HashSet<Guid> _changed = new();
         private bool _removedOrMany;
+        private readonly HashSet<LocalMovieChange> _movieKeys = new();
+        internal FederationItemCache? LocalCatalog { get; set; }
+        internal Func<IReadOnlyCollection<LocalMovieChange>, Task<IReadOnlyList<LocalMovieChange>>>? LocalMoviesReady { get; set; }
         private DateTime? _firstChangeUtc;
         private Timer? _timer;
         private bool _started;
@@ -98,8 +102,17 @@ namespace Jellyfin.Plugin.Federation.Services
                 return;
             }
 
+            // Capture only matching catalogue keys. A library scan can publish
+            // a new local movie before its metadata is complete. Reuse this
+            // notifier's quiet period instead of running a sync per update.
+            var keys = !removed && item is Movie movie && LocalCatalog is { } cache
+                && Plugin.Instance?.Configuration is { EnableDedup: true } config
+                ? MatchingMovies(movie, cache, config) : null;
             lock (_sync)
             {
+                if (keys != null)
+                    foreach (var key in keys)
+                        if (_movieKeys.Count < MaxTrackedChanges) _movieKeys.Add(new(key, item!.Id));
                 if (removed || _changed.Count >= MaxTrackedChanges)
                 {
                     _removedOrMany = true;
@@ -119,6 +132,26 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 _timer?.Change(due > now ? due - now : TimeSpan.Zero, Timeout.InfiniteTimeSpan);
             }
+        }
+
+        private static List<string>? MatchingMovies(Movie movie, FederationItemCache cache, PluginConfiguration config)
+        {
+            if (movie.ProviderIds == null || movie.IsVirtualItem || string.IsNullOrEmpty(movie.Path)
+                || config.DedupProviderIds == null || config.LibraryMappings == null) return null;
+            List<string>? matches = null;
+            foreach (var provider in config.DedupProviderIds)
+            {
+                if (!FederationLibraryManager.TryGetProviderId(movie.ProviderIds, provider, out var id)
+                    || string.IsNullOrWhiteSpace(id)) continue;
+                foreach (var mapping in config.LibraryMappings)
+                {
+                    if (!mapping.Enabled || mapping.MediaType != "Movie") continue;
+                    var key = FederationItemCache.BuildProviderKey(mapping.LocalLibraryName, provider, id);
+                    if (cache.FindMovie(key, EditionIdentity.LocalTitle(movie), movie.RunTimeTicks, static _ => false) is { } entry)
+                        (matches ??= new()).Add(entry.Key);
+                }
+            }
+            return matches;
         }
 
         private static bool IsShareableCatalogItem(BaseItem? item)
@@ -143,16 +176,50 @@ namespace Jellyfin.Plugin.Federation.Services
         internal async Task<int> FlushAsync(CancellationToken cancellationToken)
         {
             List<Guid> changed;
+            LocalMovieChange[] localMatches;
             bool removedOrMany;
             lock (_sync)
             {
                 changed = _changed.ToList();
+                localMatches = _movieKeys.ToArray();
+                _movieKeys.Clear();
                 removedOrMany = _removedOrMany;
                 _changed.Clear();
                 _removedOrMany = false;
                 _firstChangeUtc = null;
             }
 
+            // An active viewer or a busy sync must not delay notices to
+            // friends. Dispatch independently, observing both operations.
+            var local = localMatches.Length == 0 || LocalMoviesReady == null
+                ? Task.CompletedTask : Task.Run(() => RecheckAsync(localMatches));
+            try { return await NotifyAsync(changed, removedOrMany, cancellationToken).ConfigureAwait(false); }
+            finally { await local.ConfigureAwait(false); }
+        }
+
+        private async Task RecheckAsync(LocalMovieChange[] matches)
+        {
+            try
+            {
+                if (LocalMoviesReady is not { } ready) return;
+                var deferred = await ready(matches).ConfigureAwait(false);
+                if (deferred.Count == 0) return;
+                lock (_sync)
+                {
+                    if (!_started) return;
+                    foreach (var match in deferred)
+                        if (_movieKeys.Count < MaxTrackedChanges) _movieKeys.Add(match);
+                    if (_firstChangeUtc == null) _timer?.Change(TimeSpan.FromSeconds(30), Timeout.InfiniteTimeSpan);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "[Federation] Local duplicate check deferred to the next library sync");
+            }
+        }
+
+        private async Task<int> NotifyAsync(List<Guid> changed, bool removedOrMany, CancellationToken cancellationToken)
+        {
             if (changed.Count == 0 && !removedOrMany)
             {
                 return 0;

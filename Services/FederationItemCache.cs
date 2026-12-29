@@ -702,13 +702,19 @@ namespace Jellyfin.Plugin.Federation.Services
 
         /// <summary>Every remote item id this mapping holds from one friend.</summary>
         public HashSet<Guid> RemoteIdsHeldFor(string mappingName, string serverId)
-            => CollectHeldIds(mappingName, serverId, null);
+            => CollectHeldIds(mappingName, serverId, null, out _);
 
         // For an ordinary refresh retain only the exceptions. A second pass
         // for the exact denominator is needed only on a potential mass removal.
-        internal HashSet<Guid> CollectHeldIds(string mappingName, string serverId, HashSet<Guid>? except)
+        internal HashSet<Guid> CollectHeldIds(string mappingName, string serverId, HashSet<Guid>? except, out bool needsRepair)
         {
             var ids = new HashSet<Guid>();
+            needsRepair = false;
+            // Membership alone is insufficient. A seen ID may have moved
+            // to another key after a merge or a change of edition.
+            bool Moved(string key, Guid id) => _remoteIndex.TryGetValue((serverId, id), out var owner)
+                && !string.Equals(owner, key, StringComparison.OrdinalIgnoreCase);
+            Func<string, Guid, bool>? changed = except == null ? null : Moved;
             foreach (var (_, entry) in _entries)
             {
                 if (!entry.MappingName.Equals(mappingName, StringComparison.OrdinalIgnoreCase))
@@ -716,7 +722,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     continue;
                 }
 
-                entry.CollectRemoteIds(serverId, ids, except);
+                needsRepair |= entry.CollectRemoteIds(serverId, ids, except, changed);
             }
 
             return ids;
@@ -1413,13 +1419,18 @@ namespace Jellyfin.Plugin.Federation.Services
             }
         }
 
-        internal void CollectRemoteIds(string serverId, HashSet<Guid> ids, HashSet<Guid>? except)
+        internal bool CollectRemoteIds(string serverId, HashSet<Guid> ids, HashSet<Guid>? except, Func<string, Guid, bool>? moved)
         {
             lock (_sync)
             {
+                var repair = Sources.Count == 0;
                 foreach (var source in Sources)
-                    if (source.ServerId == serverId && except?.Contains(source.RemoteItemId) != true)
-                        ids.Add(source.RemoteItemId);
+                {
+                    if (source.ServerId != serverId) continue;
+                    if (except?.Contains(source.RemoteItemId) != true) ids.Add(source.RemoteItemId);
+                    if (moved != null && moved(Key, source.RemoteItemId)) repair = true;
+                }
+                return repair;
             }
         }
 
