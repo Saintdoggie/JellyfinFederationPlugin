@@ -75,7 +75,10 @@ namespace Jellyfin.Plugin.Federation.Tasks
                 var result = await _syncService.SyncAutomaticallyAsync(cancellationToken).ConfigureAwait(false);
                 progress?.Report(90);
 
-                await _strmExport.ExportAsync(cancellationToken).ConfigureAwait(false);
+                // Failed or already-running refreshes cannot vouch for a
+                // complete catalog. Keep the existing export intact.
+                if (result.Success && result.OperationId != null)
+                    await _strmExport.ExportAsync(cancellationToken).ConfigureAwait(false);
                 progress?.Report(100);
 
                 if (result.Success)

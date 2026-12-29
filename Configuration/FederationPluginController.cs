@@ -5029,6 +5029,10 @@ namespace Jellyfin.Plugin.Federation.Api
                 return Unauthorized();
             }
 
+            // An unreadable local guard must not look like an authoritative
+            // empty library and cause friends to remove their existing rows.
+            if (!DownloadedFileRegistry.Available) return StatusCode(503);
+
             // index=true answers with [id, hash] pairs instead of items, so a
             // friend can download only what changed; ids= then fetches those
             // titles. Both always use the compact form the hash describes.
@@ -6125,6 +6129,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 totalServers = config?.RemoteServers?.Count ?? 0,
                 activeServers = config?.RemoteServers?.Count(s => s.Enabled) ?? 0,
                 federatedItems = _federationManager.Cache.Count,
+                downloadRecordsAvailable = DownloadedFileRegistry.Available,
                 pluginVersion,
 
                 // Never refreshed comes back as DateTime.MinValue, not null - null it

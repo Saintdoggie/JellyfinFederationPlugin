@@ -91,7 +91,25 @@ public sealed class WatchProgressService : BackgroundService
 
     private void OnChanged(object? sender, ItemChangeEventArgs e)
     {
-        if (e.Item is Video) Schedule();
+        if (e.Item is not Video video) return;
+        // Ignore unrelated scans. Only a video with usable provider IDs
+        // can take part in recovery. Full startup and periodic repair remain.
+        WatchProviders? ids;
+        try { ids = WatchProviders.From(video.ProviderIds); }
+        catch (InvalidOperationException)
+        {
+            // Metadata changed during enumeration. Let the worker re-read it.
+            Schedule();
+            return;
+        }
+        if (ids == null) return;
+        lock (_gate)
+        {
+            if (_fullScan) return;
+            _changed.UnionWith(ids.Keys());
+            if (_changed.Count > 4096) _fullScan = true;
+        }
+        Signal();
     }
 
     internal void Schedule()
@@ -166,7 +184,7 @@ public sealed class WatchProgressService : BackgroundService
                 // A stop/progress event may arrive after the user has started a
                 // different session or marked the title unplayed on another copy.
                 if (e.SaveReason is UserDataSaveReason.PlaybackStart or UserDataSaveReason.PlaybackProgress or UserDataSaveReason.PlaybackFinished
-                    && !state.Empty && _journal.Rows.Any(r => r.User == e.UserId && identity.Matches(r.Identity)
+                    && !state.Empty && _journal.RelatedRows(identity.Ids, e.UserId).Any(r => identity.Matches(r.Identity)
                         && (r.State.Empty ? r.Observed >= (state.LastPlayed ?? DateTime.MinValue) : r.State.LastPlayed > state.LastPlayed))) return;
                 // Jellyfin does not timestamp an unwatch. Retain the empty state as
                 // an explicit event, not as absence of a record. Ignore late signals.
@@ -188,7 +206,7 @@ public sealed class WatchProgressService : BackgroundService
 
     private bool Related(WatchProgressIdentity identity, Guid user)
     {
-        if (_journal.Rows.Any(r => r.User == user && identity.Matches(r.Identity))) return true;
+        if (_journal.RelatedRows(identity.Ids, user).Any(r => identity.Matches(r.Identity))) return true;
         var config = Plugin.Instance?.Configuration;
         // Sync keys use the spelling in DedupProviderIds (lower-case by
         // default); episodes use a season hash, so also look up the series.
@@ -328,13 +346,24 @@ public sealed class WatchProgressService : BackgroundService
     {
         RememberSplits(token);
         var generations = _generations.ToArray().ToDictionary();
-        WatchRecord[] rows;
-        // Only narrow the Jellyfin lookup. A returned title may have additional
-        // provider ids linking to a newer or conflicting history in the journal.
-        lock (_gate) rows = _journal.Rows.ToArray();
-        var index = rows.SelectMany(r => r.Identity.Ids.Keys().Select(k => (Key: k, Row: r))).ToLookup(x => x.Key, x => x.Row);
+        // A full repair takes one immutable snapshot. Heartbeats and item
+        // changes query only the relevant keys, then look up every provider
+        // on each returned title so a newer reset on another ID still wins.
+        ILookup<(string, string), WatchRecord>? index = null;
+        IEnumerable<(string Name, string Value)> keys;
+        if (changed == null)
+        {
+            WatchRecord[] rows;
+            lock (_gate) rows = _journal.Rows.ToArray();
+            index = rows.SelectMany(r => r.Identity.Ids.Keys().Select(k => (Key: k, Row: r))).ToLookup(x => x.Key, x => x.Row);
+            keys = index.Select(group => group.Key);
+        }
+        else
+        {
+            lock (_gate) keys = changed.Where(_journal.HasTrustedRow).ToArray();
+        }
         var seen = new HashSet<Guid>();
-        foreach (var group in index.Select(g => g.Key).Where(k => changed == null || changed.Contains(k)).Chunk(128))
+        foreach (var group in keys.Chunk(128))
         {
             token.ThrowIfCancellationRequested();
             var candidates = _library.GetItemList(new InternalItemsQuery
@@ -348,8 +377,13 @@ public sealed class WatchProgressService : BackgroundService
                 if (!seen.Add(item.Id) || Identify(item) is not { } identity) continue;
                 var friendCopy = FederationLibraryManager.GetFederationKey(item) != null
                     || FederationLibraryManager.GetFederationDownloadedFrom(item) != null;
-                var matches = identity.Ids.Keys().SelectMany(k => index[k]).Distinct()
-                    .Where(r => identity.Matches(r.Identity));
+                IEnumerable<WatchRecord> related;
+                if (index == null)
+                {
+                    lock (_gate) related = _journal.RelatedRows(identity.Ids).ToArray();
+                }
+                else related = identity.Ids.Keys().SelectMany(k => index[k]).Distinct();
+                var matches = related.Where(r => identity.Matches(r.Identity));
                 foreach (var viewer in matches.GroupBy(r => r.User))
                 {
                     // Require a federation link, but compare ALL that viewer's

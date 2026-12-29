@@ -562,6 +562,112 @@ public class RemoteTranscodeHandoffTests
         Assert.Equal(1, attempts);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task PlaylistLinkSharesOneDeadlineWithAddressAndHonoursRefusal(bool refuse, bool cancel)
+    {
+        using var plugin = new RealPluginInstance();
+        using var stop = new CancellationTokenSource();
+        using var link = new System.Net.Http.HttpClient(new SilentPlaylistLink(refuse, cancel ? stop : null));
+        var calls = 0;
+        var filter = new FederationRemoteTranscodeFilter(null!, null!, null!, null!, null!, null!, new RemoteTranscodeHandoffs(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<FederationRemoteTranscodeFilter>.Instance)
+        {
+            LinkClientOverride = _ => link,
+            PlaylistLinkWait = TimeSpan.FromMilliseconds(35),
+            Send = (request, token) =>
+            {
+                calls++;
+                return Task.FromResult(new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new System.Net.Http.StringContent("#EXTM3U\n#EXT-X-ENDLIST\n")
+                });
+            }
+        };
+        var handoff = new FederationRemoteTranscodeFilter.Handoff(
+            "https://owner.example/Plugins/Federation/Peer/Play/token/videos/0123456789abcdef0123456789abcdef/main.m3u8",
+            "owner", "Owner", Guid.NewGuid(), Source.ToString("N"), "https://owner.example",
+            RemoteMediaKind.HlsVariant, "https://receiver.example", false) { Origin = RegisterOwner(plugin) };
+        var fetch = filter.FetchAsync(handoff, true, "/relay", stop.Token);
+        if (cancel) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fetch);
+        else Assert.Equal(refuse ? 403 : 200, (await fetch.WaitAsync(TimeSpan.FromSeconds(2))).Status);
+        Assert.Equal(cancel || refuse ? 0 : 1, calls);
+    }
+
+    [Theory]
+    [InlineData("starting", 200, 2)]
+    [InlineData("busy", 503, 3)]
+    [InlineData("retry-after", 503, 1)]
+    [InlineData("refused", 503, 1)]
+    [InlineData("denied", 403, 1)]
+    [InlineData("limit", 429, 1)]
+    [InlineData("cancelled", 0, 1)]
+    [InlineData("removed", 409, 1)]
+    public async Task OnlyTransientMasterStartupRetriesWithinTheOriginalSession(string scenario, int expected, int attempts)
+    {
+        using var plugin = new RealPluginInstance();
+        using var stop = new CancellationTokenSource();
+        var calls = new List<Uri>();
+        var filter = new FederationRemoteTranscodeFilter(null!, null!, null!, null!, null!, null!, new RemoteTranscodeHandoffs(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<FederationRemoteTranscodeFilter>.Instance)
+        {
+            Send = (request, _) =>
+            {
+                calls.Add(request.RequestUri!);
+                var status = scenario switch
+                {
+                    "denied" => 403, "limit" => 429, "starting" when calls.Count > 1 => 200, _ => 503
+                };
+                var reply = new System.Net.Http.HttpResponseMessage((System.Net.HttpStatusCode)status)
+                    { Content = new System.Net.Http.StringContent("#EXTM3U\n#EXT-X-ENDLIST\n") };
+                if (scenario == "retry-after") reply.Headers.RetryAfter = new(TimeSpan.FromSeconds(60));
+                if (scenario == "refused") reply.Headers.TryAddWithoutValidation(FriendDataLimits.RefusalHeader, "data");
+                if (scenario == "cancelled") stop.Cancel();
+                if (scenario == "removed") plugin.Configuration.RemoteServers.Clear();
+                return Task.FromResult(reply);
+            }
+        };
+        var handoff = new FederationRemoteTranscodeFilter.Handoff(
+            "https://owner.example/Plugins/Federation/Peer/Play/token/videos/0123456789abcdef0123456789abcdef/master.m3u8?PlaySessionId=test",
+            "owner", "Owner", Guid.NewGuid(), Source.ToString("N"), "https://owner.example",
+            RemoteMediaKind.HlsMaster, "https://receiver.example", false) { Origin = RegisterOwner(plugin) };
+        var result = filter.FetchAsync(handoff, true, "/relay", stop.Token);
+        if (scenario == "cancelled") await Assert.ThrowsAnyAsync<OperationCanceledException>(() => result);
+        else Assert.Equal(expected, (await result).Status);
+        Assert.Equal(attempts, calls.Count);
+        Assert.Single(calls.Distinct());
+    }
+
+    [Fact]
+    public void ReturningToHigherQualityUsesFreshEncoderFilesAndRetriesReuseThem()
+    {
+        var gateway = new FederationRemoteTranscodeGateway(
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<FederationRemoteTranscodeGateway>.Instance);
+        var item = Guid.NewGuid();
+        Assert.Null(gateway.SegmentAgent(item, null, "play", null));
+        var low = gateway.SegmentAgent(item, null, "play", 2);
+        Assert.Equal(low, gateway.SegmentAgent(item, null, "play", 2));
+        var high = gateway.SegmentAgent(item, null, "play", null);
+        Assert.NotNull(high);
+        Assert.NotEqual(low, high);
+        Assert.Equal(high, gateway.SegmentAgent(item, null, "play", null));
+        Assert.NotEqual(low, gateway.SegmentAgent(item, null, "play", 2));
+        Assert.Null(gateway.SegmentAgent(item, null, "another", null));
+        Assert.Null(gateway.SegmentAgent(item, Guid.NewGuid(), "play", null));
+    }
+
+    private sealed class SilentPlaylistLink(bool refuse, CancellationTokenSource? stop) : System.Net.Http.HttpMessageHandler
+    {
+        protected override async Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request, CancellationToken token)
+        {
+            stop?.Cancel();
+            if (!refuse) await Task.Delay(Timeout.Infinite, token);
+            return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.Forbidden);
+        }
+    }
+
     private sealed class FailingLinkHandler : System.Net.Http.HttpMessageHandler
     {
         protected override Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request, CancellationToken cancellationToken)

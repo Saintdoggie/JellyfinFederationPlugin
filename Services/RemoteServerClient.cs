@@ -1324,13 +1324,13 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             try
             {
-                var response = await _httpClient.GetAsync("/Plugins/Federation/Friends/List", cancellationToken).ConfigureAwait(false);
+                using var response = await _httpClient.GetAsync("/Plugins/Federation/Friends/List", HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
                     return null;
                 }
 
-                var content = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
+                var content = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.ControlJsonLimit, cancellationToken).ConfigureAwait(false);
                 var result = JsonSerializer.Deserialize<FriendsListResponse>(content, JsonOpts);
                 // Only an explicit "no" or a real list means "nothing here"; a reply
                 // missing both fields is garbled, not an answer.
@@ -2665,6 +2665,16 @@ namespace Jellyfin.Plugin.Federation.Services
                 try
                 {
                     var parsed = JsonSerializer.Deserialize<List<MediaSourceInfo>>(mediaSources.GetRawText(), JsonOpts);
+                    if (parsed is [{ MediaStreams.Count: > 0 } single]
+                        && (!itemElement.TryGetProperty("MediaStreams", out var top) || top.ValueKind != JsonValueKind.Array || top.GetArrayLength() == 0))
+                    {
+                        item.MediaStreams = single.MediaStreams.Where(stream => stream != null).ToArray();
+                        foreach (var stream in item.MediaStreams)
+                        {
+                            FederationLibraryManager.RedactStreamPath(stream);
+                            stream.DeliveryUrl = null;
+                        }
+                    }
                     // Only retain file information. Upstream paths, required HTTP
                     // headers and playback URLs can contain a friend's credentials.
                     item.MediaSources = parsed?.Select(source => new MediaSourceInfo
@@ -2691,7 +2701,8 @@ namespace Jellyfin.Plugin.Federation.Services
             // same response (Fields=MediaStreams is requested alongside MediaSources
             // above) - persisting it here (see FederationLibraryManager.MaterializeItem)
             // removes the probe from the hot path entirely for the common case.
-            if (itemElement.TryGetProperty("MediaStreams", out var streamsProp) && streamsProp.ValueKind == JsonValueKind.Array)
+            if (itemElement.TryGetProperty("MediaStreams", out var streamsProp) && streamsProp.ValueKind == JsonValueKind.Array
+                && (streamsProp.GetArrayLength() > 0 || item.MediaStreams == null))
             {
                 try
                 {

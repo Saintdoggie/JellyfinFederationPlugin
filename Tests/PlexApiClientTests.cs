@@ -19,6 +19,62 @@ namespace Jellyfin.Plugin.Federation.Tests;
 /// </summary>
 public class PlexApiClientTests
 {
+    [Theory]
+    [InlineData("repeat")]
+    [InlineData("empty")]
+    [InlineData("wrong-offset")]
+    [InlineData("changed-count")]
+    [InlineData("wrong-size")]
+    [InlineData("ok")]
+    public async Task ShortPlexPagesMustContinueAndCoverTheDeclaredTotal(string mode)
+    {
+        var handler = new ShortPages(mode);
+        var client = BuildClient(handler);
+        var read = client.GetSectionItemsAsync(new PlexSection("1", "Movies", "movie"), default);
+        if (mode == "ok")
+            Assert.Equal(new[] { "1", "2" }, (await read).Select(s => s.NativeId));
+        else
+            await Assert.ThrowsAsync<InvalidOperationException>(() => read);
+        Assert.Equal(2, handler.Pages);
+    }
+
+    private sealed class ShortPages(string mode) : HttpMessageHandler
+    {
+        internal int Pages;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (request.RequestUri!.AbsolutePath.StartsWith("/library/metadata/", StringComparison.Ordinal))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            var start = Pages++;
+            if (start > 1) throw new InvalidOperationException();
+            Assert.Contains("X-Plex-Container-Start=" + start, request.RequestUri.Query);
+            var scenario = start == 0 ? "ok" : mode;
+            var page = new
+            {
+                totalSize = scenario == "changed-count" ? 3 : 2,
+                offset = scenario == "wrong-offset" ? 0 : start,
+                size = scenario == "empty" ? 0 : scenario == "wrong-size" ? 2 : 1,
+                Metadata = scenario == "empty" ? Array.Empty<object>() :
+                    new object[] { new { ratingKey = scenario == "repeat" ? "1" : (1 + start).ToString(), title = "Film", type = "movie" } }
+            };
+            var body = System.Text.Json.JsonSerializer.Serialize(new { MediaContainer = page });
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) });
+        }
+    }
+
+    [Fact]
+    public async Task PlaybackPreflightNeedsARealPartOnTheExactPlexItem()
+    {
+        const string detail = """
+            {"MediaContainer":{"Metadata":[{"ratingKey":"7","Media":[{"id":"summary","container":"mp4"}]},
+            {"ratingKey":"8","Media":[{"container":"mkv","Part":[{"key":"/library/parts/8/file.mkv"}]}]}]}}
+            """;
+        var client = BuildClient(new ScriptedPlexHandler(detail));
+        Assert.Null(await client.GetPlayableSourceAsync("7", default));
+        Assert.Null(await client.GetPlayableSourceAsync("9", default));
+        Assert.Equal("mkv", (await client.GetPlayableSourceAsync("8", default))!.Container);
+    }
+
     [Fact]
     public async Task MediaVersionWithoutAFile_CannotDescribeTheLaterPlayablePart()
     {

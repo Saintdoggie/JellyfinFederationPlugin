@@ -73,6 +73,36 @@ namespace Jellyfin.Plugin.Federation.Services
             "Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified", "Content-Disposition"
         };
 
+        // Jellyfin can leave the last partially written segment of a
+        // stopped level on disk. When a viewer returns to a level, give
+        // its encoder fresh output names without creating a new play session.
+        private readonly System.Collections.Generic.Dictionary<(Guid Item, Guid? User, string Session),
+            (int Level, string? Agent, DateTime Seen)> _levels = new();
+
+        internal string? SegmentAgent(Guid item, Guid? user, string? session, int? rung)
+        {
+            var normal = rung.HasValue ? HlsQualityLadder.RungUserAgent(null, rung.Value) : null;
+            if (session is not { Length: > 0 and <= 128 }) return normal;
+            var key = (item, user, session);
+            var now = DateTime.UtcNow;
+            lock (_levels)
+            {
+                var level = rung ?? 0;
+                if (_levels.TryGetValue(key, out var prior))
+                {
+                    if (prior.Level == level) normal = prior.Agent;
+                    else normal = HlsQualityLadder.RungUserAgent("FederationSwitch/" + Guid.NewGuid().ToString("N"), level);
+                }
+                else if (_levels.Count >= 1024)
+                {
+                    foreach (var stale in _levels.OrderBy(kv => kv.Value.Seen).Take(128).ToArray())
+                        _levels.Remove(stale.Key);
+                }
+                _levels[key] = (level, normal, now);
+                return normal;
+            }
+        }
+
         private readonly ILogger<FederationRemoteTranscodeGateway> _logger;
 
         /// <summary>
@@ -171,7 +201,10 @@ namespace Jellyfin.Plugin.Federation.Services
 
             // A lower quality level: Jellyfin hashes the User-Agent into the
             // conversion's output path, so this keeps each level in its own files.
-            var rungAgent = HlsQualityLadder.RungOf(request.Query) is { } rung ? HlsQualityLadder.RungUserAgent(null, rung) : null;
+            var rung = HlsQualityLadder.RungOf(request.Query);
+            var rungAgent = path.Kind == RemoteMediaKind.HlsSegment && !isHead && !copyOnly
+                ? SegmentAgent(path.ItemId, internalUserId, RemoteMediaPath.QueryValue(request.Query, "PlaySessionId"), rung)
+                : rung.HasValue ? HlsQualityLadder.RungUserAgent(null, rung.Value) : null;
 
             if (path.Kind == RemoteMediaKind.HlsSegment && !isHead && !request.Headers.ContainsKey("Range"))
             {
@@ -332,7 +365,10 @@ namespace Jellyfin.Plugin.Federation.Services
         /// Null when the segment is too large to hold in memory.
         /// </summary>
         private Task<SharedSegment?> GetSharedSegmentAsync(string url, string internalRelayKey, string? userAgent)
-            => GetSharedSegmentAsync(url, () => FetchSegmentAsync(url, internalRelayKey, userAgent));
+        {
+            var key = userAgent == null ? url : url + "\n" + userAgent;
+            return GetSharedSegmentAsync(key, () => FetchSegmentAsync(url, internalRelayKey, userAgent, key));
+        }
 
         internal Task<SharedSegment?> GetSharedSegmentAsync(string url, Func<Task<SharedSegment?>> fetch)
         {
@@ -394,7 +430,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 ? entry.Fetch.Value.Result?.Body.LongLength ?? 0
                 : 0;
 
-        private async Task<SharedSegment?> FetchSegmentAsync(string url, string internalRelayKey, string? userAgent)
+        private async Task<SharedSegment?> FetchSegmentAsync(string url, string internalRelayKey, string? userAgent, string cacheKey)
         {
             await Task.Yield();
             try
@@ -412,13 +448,13 @@ namespace Jellyfin.Plugin.Federation.Services
                 var contentType = upstream.Content.Headers.ContentType?.ToString();
                 if (!upstream.IsSuccessStatusCode)
                 {
-                    Forget(url);
+                    Forget(cacheKey);
                     return new SharedSegment((int)upstream.StatusCode, contentType, Array.Empty<byte>());
                 }
 
                 if (upstream.Content.Headers.ContentLength > MaxSharedSegmentBytes)
                 {
-                    Forget(url);
+                    Forget(cacheKey);
                     return null;
                 }
 
@@ -430,7 +466,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 {
                     if (buffer.Length + read > MaxSharedSegmentBytes)
                     {
-                        Forget(url);
+                        Forget(cacheKey);
                         return null;
                     }
 
@@ -441,7 +477,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
             catch (Exception ex)
             {
-                Forget(url);
+                Forget(cacheKey);
                 _logger.LogWarning("[Federation] Remote transcode: this server's Jellyfin did not deliver a segment for a friend: {Error}", ex.GetType().Name);
                 return new SharedSegment(StatusCodes.Status502BadGateway, null, Array.Empty<byte>());
             }

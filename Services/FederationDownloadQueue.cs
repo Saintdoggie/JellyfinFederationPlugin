@@ -75,6 +75,11 @@ namespace Jellyfin.Plugin.Federation.Services
 
         public string? PauseReason { get; set; }
 
+        // A finished transfer can wait for storage to become writable.
+        public long? ValidatedLength { get; set; }
+
+        public long? ValidatedWriteTicks { get; set; }
+
         [JsonIgnore]
         public DateTime LastPersistUtc { get; set; }
     }

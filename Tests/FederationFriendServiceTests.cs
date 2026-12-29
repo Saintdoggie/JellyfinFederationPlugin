@@ -1563,6 +1563,40 @@ public class FederationFriendServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task DiscoveryIgnoresSlowRepliesAndDropsSuggestionsAfterReconfiguration()
+    {
+        var slow = new RemoteServer { Id = "slow", Url = "https://slow.example", Enabled = true };
+        var healthy = new RemoteServer { Id = "ok", Url = "https://healthy.example", Enabled = true };
+        _plugin.Configuration.RemoteServers = [slow, healthy];
+        var stalled = new SlowDiscovery();
+        UseFakeHttp(_ => Json(HttpStatusCode.OK, new { allowsIntroductions = true, friends = new[]
+        {
+            new { name = "One", url = "https://one.example" }, new { name = "One", url = "https://one.example/" }
+        } }));
+        _clientFactory.Setup(f => f.GetClient(slow)).Returns(new RemoteServerClient(slow, NullLogger.Instance,
+            new HttpClient(stalled) { BaseAddress = new Uri(slow.Url) }));
+        _service.DiscoveryTimeout = TimeSpan.FromMilliseconds(500);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        Assert.Equal(1, await _service.RefreshDiscoveredServersAsync(stop.Token));
+        Assert.True(stalled.Cancelled);
+        Assert.Single(_service.SearchDiscoveredServers(null));
+        healthy.ApiKey = FederationTokenAuth.GenerateToken();
+        Assert.Empty(_service.SearchDiscoveredServers(null));
+        Assert.Empty(_plugin.Configuration.OutgoingFriendRequests);
+    }
+
+    private sealed class SlowDiscovery : HttpMessageHandler
+    {
+        internal bool Cancelled;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            try { await Task.Delay(Timeout.Infinite, token); }
+            finally { Cancelled = token.IsCancellationRequested; }
+            throw new InvalidOperationException();
+        }
+    }
+
+    [Fact]
     public async Task RefreshDiscoveredServersAsync_DropsWhatAFriendNoLongerLists_AndOrphans()
     {
         var friend = new RemoteServer { Id = "dd-b", Url = "http://dd-b.example", Name = "DDB", Enabled = true };

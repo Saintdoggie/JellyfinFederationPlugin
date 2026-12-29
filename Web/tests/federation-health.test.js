@@ -1340,3 +1340,35 @@ test('a new paired server refreshes the library picker without ordinary onboardi
     assert.equal(calls.filter(c=>c.route==='GetRemoteLibraries').length,2);
     assert.match(q('#fedPickerList').textContent,/paired Movies/);
 });
+
+test('Link my servers opens the correct row and applies the returned code without a refresh', async t => {
+    let started = false;
+    const { q, calls } = await page(t, () => snapshot, {
+        'Link/Status': () => started ? [{ friendId: id, code: '123456', codeSecondsLeft: 15, secondsLeft: 90 }] : [],
+        ['Link/' + id + '/Start']: () => { started = true; return { success: true, message: 'Started' }; }
+    });
+    q('[data-fed-action="link-panel"]').click();
+    await settle();
+    assert.equal(started, false);
+    const start = q('[data-fed-action="link-start"]');
+    start.click(); start.click();
+    await settle();
+    assert.equal(calls.filter(x => x.route.endsWith('/Start')).length, 1);
+    assert.equal(q('.fed-link-code').textContent, '123 456');
+    assert.ok(q('.fed-link-input'));
+    assert.equal(q('.fed-link-input').hasAttribute('is'), false);
+});
+
+test('discovery waits for explicit review and never sends an invitation on selection', async t => {
+    const { q, calls } = await page(t, () => snapshot, {
+        'Discovery/Refresh': () => ({count:1}),
+        'Discovery/Search': () => [{name:'New server',url:'https://new.invalid'}]
+    });
+    q('#fedNewFriendOpen').click();
+    q('[data-fed-action="discovery-open"]').click();
+    await settle();
+    assert.equal(calls.filter(x => x.route === 'Discovery/Refresh').length, 1);
+    q('[data-fed-action="discovery-add-friend"]').click();
+    assert.equal(q('#fedFriendUrl').value, 'https://new.invalid');
+    assert.equal(calls.filter(x => x.route === 'Friends/Send').length, 0);
+});

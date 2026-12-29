@@ -1366,7 +1366,8 @@ namespace Jellyfin.Plugin.Federation.Services
         /// downloaded copies carry <see cref="FederationDownloadedFromProviderId"/>.
         /// </summary>
         public static bool IsIneligibleForOutgoingShare(BaseItem? item)
-            => item == null || IsIneligibleForOutgoingShare(item.ProviderIds);
+            => item == null || IsIneligibleForOutgoingShare(item.ProviderIds)
+                || !DownloadedFileRegistry.Available || FederationDownloadService.IsDownloadedFilePath(item.Path);
 
         /// <inheritdoc cref="IsIneligibleForOutgoingShare(BaseItem?)"/>
         public static bool IsIneligibleForOutgoingShare(IReadOnlyDictionary<string, string>? providerIds)

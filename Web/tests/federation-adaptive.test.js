@@ -200,3 +200,45 @@ test('healed waits and deliberate seeks cancel the early stall assessment', asyn
   fire('waiting'); tick();
   assert.equal(checks,1);
 });
+
+test('source lookups cancel a stalled JSON body on deadline and cleanup', async t => {
+  const { dom } = fixture(); t.after(() => dom.window.close());
+  const w = dom.window;
+  const Player = await w.FederationAdaptivePlayer();
+  const player = new Player({});
+  player.item = { Id: 'movie' };
+  player.api = { getUrl: s => s, deviceId: () => 'device', accessToken: () => 'fixture' };
+  let fire, started;
+  w.setTimeout = (fn, ms) => { assert.equal(ms, 4000); fire = fn; return 1; };
+  w.fetch = async (_, { signal }) => ({ ok: true, status: 200, json: () =>
+    new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(new Error('cancelled')));
+      started();
+    }) });
+  for (const mode of ['timeout', 'cleanup']) {
+    const reading = new Promise(resolve => { started = resolve; });
+    const lookup = player.sources();
+    await reading;
+    if (mode === 'timeout') fire(); else player.cleanup();
+    await assert.rejects(lookup, /cancelled/);
+    assert.equal(player.pending.size, 0);
+  }
+});
+
+test('a late failure from the previous play cannot tear down the next player', async t => {
+  const { dom } = fixture(); t.after(() => dom.window.close());
+  const Player = await dom.window.FederationAdaptivePlayer();
+  const player = new Player({});
+  let rejectPrevious;
+  player.startPlayback = async function (id) {
+    if (id === 'old') return new Promise((_, reject) => { rejectPrevious = reject; });
+    this.surface = dom.window.document.createElement('div');
+  };
+  const old = player.play('old');
+  await player.play('new');
+  const current = player.surface;
+  rejectPrevious(new Error('old'));
+  await assert.rejects(old, /old/);
+  assert.equal(player.surface, current);
+  player.cleanup();
+});

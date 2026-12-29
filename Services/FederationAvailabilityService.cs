@@ -88,6 +88,11 @@ namespace Jellyfin.Plugin.Federation.Services
         private readonly AdaptiveSourceRanking _ranking;
         private readonly ConcurrentDictionary<string, DateTime> _nextProbe = new(StringComparer.OrdinalIgnoreCase);
         private readonly SemaphoreSlim _probeGate = new(1, 1);
+        // A newly authenticated pair should not wait behind a full round
+        // of unrelated offline hosts. Keep this path independently bounded.
+        private readonly SemaphoreSlim _reconnectGate = new(2, 2);
+        private sealed class ProbeOrder { internal long Generation; }
+        private readonly System.Runtime.CompilerServices.ConditionalWeakTable<RemoteServer, ProbeOrder> _order = new();
         private CancellationTokenSource? _cts;
         private Task? _loop;
         private readonly object _notificationGate = new();
@@ -189,6 +194,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             _probeGate.Dispose();
+            _reconnectGate.Dispose();
         }
 
         private async Task LoopAsync(CancellationToken cancellationToken)
@@ -265,11 +271,12 @@ namespace Jellyfin.Plugin.Federation.Services
         private async Task ProbeRoundAsync(CancellationToken cancellationToken, bool force, bool waitForCurrentRound, bool confirmOnly,
             RemoteServer? reconnected = null)
         {
+            var round = reconnected == null ? _probeGate : _reconnectGate;
             if (waitForCurrentRound)
             {
-                await _probeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                await round.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
-            else if (!await _probeGate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
+            else if (!await round.WaitAsync(0, cancellationToken).ConfigureAwait(false))
             {
                 _logger.LogDebug("[Federation] Availability probe already running; skipping this round");
                 return;
@@ -298,10 +305,25 @@ namespace Jellyfin.Plugin.Federation.Services
                     bool Current() => server.Kind == kind && server.Enabled
                         && ReferenceEquals(server, Plugin.Instance?.Configuration?.RemoteServers?.Find(s => s.Id == server.Id))
                         && stamp == BorrowedViewer.Link(server);
+                    // Assign before waiting for a batch slot. A slow result from
+                    // before a reconnect must not mark the recovered peer down.
+                    var order = _order.GetValue(server, static _ => new ProbeOrder());
+                    long generation;
+                    lock (order) generation = ++order.Generation;
+                    void Publish(bool online, string? error, double? latency, string? version, string? pairing)
+                    {
+                        lock (order)
+                        {
+                            if (generation == order.Generation && Current() && !cancellationToken.IsCancellationRequested)
+                                RecordResult(server, online, error, latency, version, pairing);
+                        }
+                    }
+
                     await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
                     try
                     {
-                        if (Current()) await ProbeOneAsync(server, Current, cancellationToken).ConfigureAwait(false);
+                        if (Current() && generation == Volatile.Read(ref order.Generation))
+                            await ProbeOneAsync(server, Publish, cancellationToken).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
@@ -311,7 +333,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     {
                         _logger.LogDebug(ex, "[Federation] Availability probe failed for {ServerName}", server.Name);
                         cancellationToken.ThrowIfCancellationRequested();
-                        if (Current()) RecordResult(server, false, "Probe error");
+                        Publish(false, "Probe error", null, null, null);
                     }
                     finally
                     {
@@ -323,11 +345,11 @@ namespace Jellyfin.Plugin.Federation.Services
             }
             finally
             {
-                _probeGate.Release();
+                round.Release();
             }
         }
 
-        private async Task ProbeOneAsync(RemoteServer server, Func<bool> current, CancellationToken cancellationToken)
+        private async Task ProbeOneAsync(RemoteServer server, Action<bool, string?, double?, string?, string?> publish, CancellationToken cancellationToken)
         {
             var probeTime = Stopwatch.StartNew();
             using var timeoutCts = new CancellationTokenSource(ProbeTimeout);
@@ -412,7 +434,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            if (current()) RecordResult(server, online, error, online ? probeTime.Elapsed.TotalMilliseconds : null, pluginVersion, pairing);
+            publish(online, error, online ? probeTime.Elapsed.TotalMilliseconds : null, pluginVersion, pairing);
         }
 
         internal void RecordResult(RemoteServer server, bool online, string? error, double? latencyMs = null, string? pluginVersion = null, string? pairing = null)

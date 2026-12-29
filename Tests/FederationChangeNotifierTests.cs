@@ -291,6 +291,46 @@ public sealed class FederationChangeNotifierTests : IDisposable
         return new FederationSyncService(NullLogger<FederationSyncService>.Instance, manager, factory.Object, cache, persistence, bandwidth, new Mock<IServiceProvider>().Object, new ExternalCatalogRegistry(Array.Empty<IExternalCatalogProvider>()));
     }
 
+    [Fact]
+    public async Task SilentFriendDoesNotDelayOtherNoticesAndHasABoundedWait()
+    {
+        var library = new Mock<ILibraryManager>();
+        var factory = new Mock<IRemoteServerClientFactory>();
+        var fast = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slow = new SilentNotice();
+        foreach (var name in new[] { "slow", "fast" })
+        {
+            var friend = new RemoteServer { Id = name, Name = name, Url = "http://" + name + ".invalid",
+                ApiKey = "k", Enabled = true, Kind = ServerKind.Jellyfin, ShareAllLibraries = true };
+            _plugin.Configuration.RemoteServers.Add(friend);
+            HttpMessageHandler handler = name == "slow" ? slow : new NoticeHandler(() => fast.TrySetResult());
+            factory.Setup(f => f.GetClient(friend)).Returns(new RemoteServerClient(friend, NullLogger.Instance,
+                new HttpClient(handler) { BaseAddress = new Uri(friend.Url) }));
+        }
+
+        using var notifier = new FederationChangeNotifier(NullLogger<FederationChangeNotifier>.Instance,
+            library.Object, factory.Object, new FederationPeerAccessService(library.Object))
+            { NoticeTimeout = TimeSpan.FromMilliseconds(500) };
+        notifier.Record(new Movie { Id = Guid.NewGuid() }, removed: true);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        var sending = notifier.FlushAsync(timeout.Token);
+        await fast.Task.WaitAsync(timeout.Token);
+        Assert.False(slow.Stopped.Task.IsCompleted);
+        Assert.Equal(1, await sending);
+        Assert.True(slow.Stopped.Task.IsCompleted);
+    }
+
+    private sealed class SilentNotice : HttpMessageHandler
+    {
+        internal readonly TaskCompletionSource Stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            try { await Task.Delay(Timeout.Infinite, token); }
+            finally { Stopped.TrySetResult(); }
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+    }
+
     private sealed class NoticeHandler : HttpMessageHandler
     {
         private readonly Action _onNotice;

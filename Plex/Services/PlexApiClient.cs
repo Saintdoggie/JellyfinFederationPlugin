@@ -172,63 +172,66 @@ namespace Jellyfin.Plugin.Federation.Services
         private async Task<List<ExternalItem>> GetTypedAsync(string sectionKey, int plexType, CancellationToken cancellationToken)
         {
             var items = new List<ExternalItem>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            int? total = null;
             var start = 0;
+            static InvalidOperationException Incomplete() => new("Plex returned an incomplete catalog. Cached items have been kept.");
 
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-
                 var path = string.Create(
                     CultureInfo.InvariantCulture,
                     $"/library/sections/{sectionKey}/all?type={plexType}&includeGuids=1&X-Plex-Container-Start={start}&X-Plex-Container-Size={PageSize}");
 
-                var doc = await GetJsonAsync(path, cancellationToken).ConfigureAwait(false);
-                if (doc == null)
+                using var doc = await GetJsonAsync(path, cancellationToken).ConfigureAwait(false);
+                if (doc == null || doc.RootElement.ValueKind != JsonValueKind.Object
+                    || !doc.RootElement.TryGetProperty("MediaContainer", out var container)
+                    || container.ValueKind != JsonValueKind.Object) throw Incomplete();
+
+                if (container.TryGetProperty("totalSize", out _))
                 {
-                    throw new InvalidOperationException("Plex catalog could not be read completely. Cached items have been kept.");
+                    var count = GetInt(container, "totalSize");
+                    if (count is null or < 0 || (total.HasValue && count != total)) throw Incomplete();
+                    total = count;
+                }
+                if (container.TryGetProperty("offset", out _) && GetInt(container, "offset") != start) throw Incomplete();
+
+                if (!container.TryGetProperty("Metadata", out var metadata))
+                {
+                    if (GetInt(container, "size") == 0 && (!total.HasValue || total == start)) break;
+                    throw Incomplete();
+                }
+                if (metadata.ValueKind != JsonValueKind.Array) throw Incomplete();
+                var pageCount = metadata.GetArrayLength();
+                if ((container.TryGetProperty("size", out _) && GetInt(container, "size") != pageCount)
+                    || pageCount > int.MaxValue - start || start + pageCount > total
+                    || (pageCount == 0 && start < total)) throw Incomplete();
+
+                // Some servers cap pages below the requested size. Continue at
+                // the actual offset and reject repeated or overlapping pages.
+                var rows = metadata.EnumerateArray().ToArray();
+                foreach (var row in rows)
+                {
+                    if (row.ValueKind != JsonValueKind.Object || GetString(row, "ratingKey") is not { Length: > 0 } key
+                        || !seen.Add(key)) throw Incomplete();
                 }
 
-                var pageCount = 0;
-                using (doc)
-                {
-                    if (!doc.RootElement.TryGetProperty("MediaContainer", out var container))
+                // Bound detail work per section. Preserve server order even if
+                // codec and track details finish in a different order.
+                var results = new ExternalItem?[pageCount];
+                await Parallel.ForEachAsync(Enumerable.Range(0, pageCount),
+                    new ParallelOptions { CancellationToken = cancellationToken, MaxDegreeOfParallelism = 3 },
+                    async (i, token) =>
                     {
-                        throw new InvalidOperationException("Plex returned an invalid catalog. Cached items have been kept.");
-                    }
+                        var dto = await ToDtoAsync(rows[i], token).ConfigureAwait(false);
+                        if (dto != null) results[i] = new ExternalItem(dto, GetString(rows[i], "ratingKey")!);
+                    }).ConfigureAwait(false);
+                foreach (var result in results)
+                    if (result != null) items.Add(result);
 
-                    if (!container.TryGetProperty("Metadata", out var metadata))
-                    {
-                        if (container.TryGetProperty("size", out var size) && size.TryGetInt32(out var count) && count == 0)
-                        {
-                            break;
-                        }
-
-                        throw new InvalidOperationException("Plex returned an incomplete catalog. Cached items have been kept.");
-                    }
-
-                    if (metadata.ValueKind != JsonValueKind.Array)
-                    {
-                        throw new InvalidOperationException("Plex returned an invalid catalog. Cached items have been kept.");
-                    }
-
-                    foreach (var m in metadata.EnumerateArray())
-                    {
-                        pageCount++;
-                        var ratingKey = GetString(m, "ratingKey");
-                        var dto = await ToDtoAsync(m, cancellationToken).ConfigureAwait(false);
-                        if (dto != null && ratingKey != null)
-                        {
-                            items.Add(new ExternalItem(dto, ratingKey));
-                        }
-                    }
-                }
-
-                if (pageCount < PageSize)
-                {
-                    break;
-                }
-
-                start += PageSize;
+                start += pageCount;
+                if (total.HasValue ? start == total : pageCount < PageSize) break;
             }
 
             return items;
@@ -960,7 +963,13 @@ namespace Jellyfin.Plugin.Federation.Services
         /// its media information could not be read, allowing catalog sync to
         /// fall back to the section listing.
         /// </summary>
-        public async Task<MediaSourceInfo?> GetMediaSourceAsync(string ratingKey, CancellationToken cancellationToken)
+        public Task<MediaSourceInfo?> GetMediaSourceAsync(string ratingKey, CancellationToken cancellationToken)
+            => ReadSourceAsync(ratingKey, false, cancellationToken);
+
+        internal Task<MediaSourceInfo?> GetPlayableSourceAsync(string ratingKey, CancellationToken cancellationToken)
+            => ReadSourceAsync(ratingKey, true, cancellationToken);
+
+        private async Task<MediaSourceInfo?> ReadSourceAsync(string ratingKey, bool requirePart, CancellationToken cancellationToken)
         {
             using var doc = await GetJsonAsync($"/library/metadata/{ratingKey}", cancellationToken).ConfigureAwait(false);
             if (doc == null || !doc.RootElement.TryGetProperty("MediaContainer", out var container)
@@ -969,7 +978,9 @@ namespace Jellyfin.Plugin.Federation.Services
 
             foreach (var item in metadata.EnumerateArray())
             {
-                if (GetString(item, "ratingKey") == ratingKey) return ReadMediaSource(item);
+                if (GetString(item, "ratingKey") != ratingKey) continue;
+                if (requirePart && string.IsNullOrWhiteSpace(FirstPartKey(item))) return null;
+                return ReadMediaSource(item);
             }
             return null;
         }

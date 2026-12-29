@@ -5,6 +5,30 @@ the rules), then this file (what is going on now), then `TODO.md` (every open it
 newest release first). Keep this file current: update "State right now" whenever a
 release goes out or a piece of work stops half way.
 
+## 2.1.0 · Playback and connections
+
+The [active work list](docs/PLAYBACK-PLAN.md) prioritizes native playback,
+accurate catalog artwork and easier sharing. See DIRECT-PLAY.md for buffer
+and network constraints. Approximate names may only choose art. Keep them
+out of deduplication, watch history, playback grants and edition selection.
+
+The Saintdoggie 2.1.0 release follows 2.0.0 and keeps the Jellyfin 12 catalog. See [playback notes](DIRECT-PLAY.md) for the current
+selection and retry behavior. Storage changes propagate failed final saves
+to sync health. A queued sharing change waits for the current scan. The
+optional Plex adapter checks page progress, limits concurrent detail reads
+to three per section and validates playable parts during source selection.
+Companion is separate and unchanged.
+
+The server download path now journals a valid staged download before moving
+it. Keep the original path list and its .origins file together. An unreadable
+registry blocks outgoing catalog publication until it can be read again.
+Old queued quality replacements remain paused. Watch progress uses an
+in-memory index for targeted recovery. Keep the existing cross-provider
+reset checks, split fences and complete startup and periodic repair passes.
+Friend notices use four concurrent sends at most with separate deadlines.
+The sharing editor serializes updates by friend and resolves saved exclusion
+labels when a panel opens.
+
 ## 0.0.240 native Moonfin compatibility agent
 
 Moonfin 3.1.1 deliberately sends a Mozilla-compatible user agent on native API requests. Recognize that exact agent together with a known native Moonfin client and no browser Origin. The TrueHD two-server fixture now uses the real agent. Browser-origin requests retain their previous treatment.

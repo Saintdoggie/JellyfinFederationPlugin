@@ -57,7 +57,10 @@ namespace Jellyfin.Plugin.Federation.Services
         /// What a browser on <paramref name="playerOrigin"/> would refuse from this
         /// friend: null fields mean nothing found (or the probe could not tell).
         /// </summary>
-        public sealed record Report(string? ConvertedProblem, string? DirectPlayProblem);
+        public sealed record Report(string? ConvertedProblem, string? DirectPlayProblem)
+        {
+            internal bool Complete { get; init; }
+        }
 
         /// <summary>
         /// The cached (or a fresh) check of <paramref name="server"/> at
@@ -68,25 +71,51 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             var key = server.Id + "|" + peerBase + "|" + playerOrigin;
             var now = UtcNow();
-            if (Cache.TryGetValue(key, out var cached) && cached.Until > now)
+            if (Cache.TryGetValue(key, out var cached) && cached.Until > now) return cached.Check;
+            var pending = new TaskCompletionSource<Report>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var slot = (Until: now + ProbeTimeout + ProbeTimeout, Check: pending.Task);
+            // Claim the slot before sending. A client opening multiple streams
+            // at once must not launch parallel sets of identical checks.
+            while (true)
             {
-                return cached.Check;
+                if (Cache.TryAdd(key, slot)) break;
+                if (!Cache.TryGetValue(key, out cached)) continue;
+                if (cached.Until > now) return cached.Check;
+                if (Cache.TryUpdate(key, slot, cached)) break;
             }
+            _ = CompleteAsync();
+            return pending.Task;
 
-            var check = RunAsync(server, peerBase, playerOrigin, logger);
-            // Until the probe answers, callers share it; once done the entry gets its real lifetime.
-            Cache[key] = (now + ProbeTimeout + ProbeTimeout, check);
-            _ = check.ContinueWith(
-                t =>
+            async Task CompleteAsync()
+            {
+                Report report;
+                try { report = await RunAsync(server, peerBase, playerOrigin, logger).ConfigureAwait(false); }
+                catch (Exception) { report = new Report(null, null); }
+                var clean = report.Complete && report.ConvertedProblem == null && report.DirectPlayProblem == null;
+                if (Cache.TryUpdate(key, (UtcNow() + (clean ? CleanFor : ProblemFor), slot.Check), slot))
                 {
-                    var clean = t.Result.ConvertedProblem == null && t.Result.DirectPlayProblem == null;
-                    Cache[key] = (UtcNow() + (clean ? CleanFor : ProblemFor), t);
-                },
-                CancellationToken.None,
-                TaskContinuationOptions.OnlyOnRanToCompletion,
-                TaskScheduler.Default);
-            return check;
+                    if (report.Complete || report.ConvertedProblem != null)
+                        LogChange(server, "converted", report.ConvertedProblem, "its titles that need converting are converted on this server", logger);
+                    if (report.Complete || report.DirectPlayProblem != null)
+                        LogChange(server, "direct", report.DirectPlayProblem, "browsers cannot direct-play its titles (switching this friend to Proxy works around it)", logger);
+                }
+                pending.TrySetResult(report);
+            }
         }
+
+        // Source selection may consult a known problem, but never waits on a
+        // diagnostic request or sends one just to rank an extra copy.
+        internal static bool KnownPlaybackProblem(RemoteServer server, string peerBase, string playerOrigin)
+            => Cache.TryGetValue(server.Id + "|" + peerBase + "|" + playerOrigin, out var entry)
+                && entry.Until > UtcNow() && entry.Check.IsCompletedSuccessfully
+                && (entry.Check.Result.DirectPlayProblem != null || entry.Check.Result.ConvertedProblem != null);
+
+        // During a link failure a redirect must not repeat a known
+        // browser incompatibility. Never initiate probes from a relay GET.
+        internal static bool KnownConversionProblem(RemoteServer server, string peerBase, string playerOrigin)
+            => Cache.TryGetValue(server.Id + "|" + peerBase + "|" + playerOrigin, out var entry)
+                && entry.Until > UtcNow() && entry.Check.IsCompletedSuccessfully
+                && entry.Check.Result.ConvertedProblem != null;
 
         /// <summary>
         /// The problem converted video from this friend would hit right now, or
@@ -95,8 +124,8 @@ namespace Jellyfin.Plugin.Federation.Services
         public static async Task<string?> ConvertedProblemAsync(RemoteServer server, string peerBase, string playerOrigin, ILogger? logger)
         {
             var check = CheckAsync(server, peerBase, playerOrigin, logger);
-            var done = await Task.WhenAny(check, Task.Delay(ProbeTimeout + ProbeTimeout)).ConfigureAwait(false);
-            return done == check ? check.Result.ConvertedProblem : null;
+            try { return (await check.WaitAsync(ProbeTimeout + ProbeTimeout).ConfigureAwait(false)).ConvertedProblem; }
+            catch (TimeoutException) { return null; }
         }
 
         /// <summary>
@@ -226,8 +255,6 @@ namespace Jellyfin.Plugin.Federation.Services
                 report = new Report(null, null);
             }
 
-            LogChange(server, "converted", report.ConvertedProblem, "its titles that need converting are converted on this server", logger);
-            LogChange(server, "direct", report.DirectPlayProblem, "browsers cannot direct-play its titles (switching this friend to Proxy works around it)", logger);
             return report;
         }
 
@@ -250,7 +277,14 @@ namespace Jellyfin.Plugin.Federation.Services
             var publicInfoTask = HeadersAsync(HttpMethod.Get, peerBase + "/System/Info/Public", playerOrigin, preflight: false, cancellationToken);
             var preflightTask = HeadersAsync(HttpMethod.Options, gateway, playerOrigin, preflight: true, cancellationToken);
             var directStreamTask = HeadersAsync(HttpMethod.Get, $"{peerBase}/Plugins/Federation/DirectStream/{ProbeItem}?token=header-check", playerOrigin, preflight: false, cancellationToken);
-            await Task.WhenAll(gatewayGetTask, publicInfoTask, preflightTask, directStreamTask).ConfigureAwait(false);
+            // Check our own configured web page alongside the peer. Never
+            // fetch a user-supplied Origin or build a URL from a Host header.
+            var checkPage = string.Equals(playerOrigin, OwnOrigin(), StringComparison.OrdinalIgnoreCase);
+            var pageTask = checkPage
+                ? HeadersAsync(HttpMethod.Get, playerOrigin + "/web/index.html", null, preflight: false, cancellationToken)
+                : Task.FromResult<HttpResponseMessage?>(null);
+            await Task.WhenAll(gatewayGetTask, publicInfoTask, preflightTask, directStreamTask, pageTask).ConfigureAwait(false);
+            using var page = await pageTask.ConfigureAwait(false);
             using var gatewayGet = await gatewayGetTask.ConfigureAwait(false);
             using var publicInfo = await publicInfoTask.ConfigureAwait(false);
             using var preflight = await preflightTask.ConfigureAwait(false);
@@ -281,33 +315,31 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
             }
 
-            // This server's own web page: what its reverse proxy tells the browser
-            // it may load. Only probed on the configured public address.
-            if (string.Equals(playerOrigin, OwnOrigin(), StringComparison.OrdinalIgnoreCase))
+            if (page != null)
             {
-                using var page = await HeadersAsync(HttpMethod.Get, playerOrigin + "/web/index.html", null, preflight: false, cancellationToken).ConfigureAwait(false);
-                if (page != null)
+                var csp = Values(page, "Content-Security-Policy");
+                if (!CspAllows(csp, "connect-src", gateway, playerOrigin))
                 {
-                    var csp = Values(page, "Content-Security-Policy");
-                    if (!CspAllows(csp, "connect-src", gateway, playerOrigin))
-                    {
-                        converted.Add("this server's own Content-Security-Policy (connect-src) does not allow the friend's origin");
-                    }
+                    converted.Add("this server's own Content-Security-Policy (connect-src) does not allow the friend's origin");
+                }
 
-                    if (!CspAllows(csp, "media-src", gateway, playerOrigin))
-                    {
-                        direct.Add("this server's own Content-Security-Policy (media-src) does not allow the friend's origin");
-                    }
+                if (!CspAllows(csp, "media-src", gateway, playerOrigin))
+                {
+                    direct.Add("this server's own Content-Security-Policy (media-src) does not allow the friend's origin");
+                }
 
-                    if (Values(page, "Cross-Origin-Embedder-Policy").Any(v => v.Trim().StartsWith("require-corp", StringComparison.OrdinalIgnoreCase))
-                        && !(directStream != null && Values(directStream, "Cross-Origin-Resource-Policy").Any(v => v.Trim().Equals("cross-origin", StringComparison.OrdinalIgnoreCase))))
-                    {
-                        direct.Add("this server's own Cross-Origin-Embedder-Policy: require-corp blocks it: remove it, or use credentialless");
-                    }
+                if (Values(page, "Cross-Origin-Embedder-Policy").Any(v => v.Trim().StartsWith("require-corp", StringComparison.OrdinalIgnoreCase))
+                    && !(directStream != null && Values(directStream, "Cross-Origin-Resource-Policy").Any(v => v.Trim().Equals("cross-origin", StringComparison.OrdinalIgnoreCase))))
+                {
+                    direct.Add("this server's own Cross-Origin-Embedder-Policy: require-corp blocks it: remove it, or use credentialless");
                 }
             }
 
-            return new Report(converted.Count > 0 ? string.Join("; ", converted) : null, direct.Count > 0 ? string.Join("; ", direct) : null);
+            return new Report(converted.Count > 0 ? string.Join("; ", converted) : null, direct.Count > 0 ? string.Join("; ", direct) : null)
+            {
+                Complete = gatewayGet != null && publicInfo?.IsSuccessStatusCode == true && preflight != null
+                    && directStream != null && (!checkPage || page?.IsSuccessStatusCode == true)
+            };
         }
 
         private static async Task<HttpResponseMessage?> HeadersAsync(HttpMethod method, string url, string? origin, bool preflight, CancellationToken cancellationToken)

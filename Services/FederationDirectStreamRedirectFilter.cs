@@ -199,11 +199,14 @@ namespace Jellyfin.Plugin.Federation.Services
                 return (null, null);
             }
 
-            var sources = await _mediaSources.GetPlaybackMediaSources(item, user, false, false, context.HttpContext.RequestAborted).ConfigureAwait(false);
-            var requested = context.ActionArguments.TryGetValue("mediaSourceId", out var id) ? id as string : null;
-            var source = string.IsNullOrEmpty(requested)
+            var sources = _mediaSources is FederationMediaSourceManager manager
+                && Guid.TryParse(requestedSource, out var selected) && selected == itemId
+                && FederationLibraryManager.GetFederationKey(item) != null
+                ? await manager.GetSelectedSourcesAsync(item, user, requestedSource!, false, context.HttpContext.RequestAborted).ConfigureAwait(false)
+                : await _mediaSources.GetPlaybackMediaSources(item, user, false, false, context.HttpContext.RequestAborted).ConfigureAwait(false);
+            var source = string.IsNullOrEmpty(requestedSource)
                 ? sources.FirstOrDefault()
-                : sources.FirstOrDefault(s => string.Equals(s.Id, requested, StringComparison.OrdinalIgnoreCase));
+                : sources.FirstOrDefault(s => string.Equals(s.Id, requestedSource, StringComparison.OrdinalIgnoreCase));
             var target = RedirectTarget(source, RequestScheme(context.HttpContext.Request), context.HttpContext.Connection.RemoteIpAddress);
             return (target, ObservedRoute(source, target));
         }

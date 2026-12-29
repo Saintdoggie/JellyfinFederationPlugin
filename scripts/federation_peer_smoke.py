@@ -56,7 +56,12 @@ def viewer_activity(source, receiver, native_id, imported_id):
     remote = login(base, 'qa-activity-viewer', 'qa-remote-device', 'qa-remote-device')
     play = {'ItemId': imported_id, 'MediaSourceId': imported_id, 'PlaySessionId': 'qa-activity', 'PlayMethod': 'DirectPlay'}
     qa.request(base, '/Sessions/Playing', remote, play, expected=204)
-    active = qa.wait_for(peer_session, 'Federated viewer did not appear in the owner dashboard')
+    # Session registration precedes OnPlaybackStart. Wait for the first
+    # populated item, then verify its identity separately.
+    def ready_session():
+        row = peer_session()
+        return row if row and (row.get('NowPlayingItem') or {}).get('Id') else None
+    active = qa.wait_for(ready_session, 'Federated playback did not appear in the owner dashboard')
     qa.check((active.get('NowPlayingItem') or {}).get('Id') == native_id, 'Dashboard did not show the owner title')
     qa.request(base, '/Sessions/Playing/Stopped', remote, play, expected=204)
     qa.wait_for(lambda: peer_session() is None, 'Federated viewer did not leave the owner dashboard')

@@ -86,6 +86,7 @@ namespace Jellyfin.Plugin.Federation.Services
             basePath = Path.GetFullPath(basePath);
             var ownedPaths = ResolveOwnedPaths(basePath);
             var written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var failures = 0;
             var exported = 0;
             var skipped = 0;
 
@@ -124,9 +125,15 @@ namespace Jellyfin.Plugin.Federation.Services
                     continue;
                 }
 
-                var fullPath = Path.GetFullPath(Path.Combine(basePath, relativePath));
                 try
                 {
+                    var fullPath = SafePath(basePath, relativePath);
+                    if (written.Contains(fullPath))
+                    {
+                        failures++;
+                        _logger.LogWarning("[Federation] Two titles need the same export filename. Keeping the first file.");
+                        continue;
+                    }
                     if (File.Exists(fullPath) && !ownedPaths.Contains(fullPath))
                     {
                         _logger.LogWarning("[Federation] Skipping .strm export for {Name}; unmanaged file already exists at {Path}", entry.Metadata.Name, fullPath);
@@ -139,18 +146,23 @@ namespace Jellyfin.Plugin.Federation.Services
                         Directory.CreateDirectory(dir);
                     }
 
-                    WriteIfChanged(fullPath, url);
+                    WriteIfChanged(fullPath, url, ownedPaths.Contains(fullPath));
                     written.Add(fullPath);
                     ownedPaths.Add(fullPath);
                     exported++;
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "[Federation] Could not write .strm file for {Name} ({Path})", entry.Metadata.Name, fullPath);
+                    failures++;
+                    _logger.LogWarning(ex, "[Federation] Could not write .strm file for {Name} ({Path})", entry.Metadata.Name, relativePath);
                 }
             }
 
-            RemoveStale(basePath, written, ownedPaths);
+            cancellationToken.ThrowIfCancellationRequested();
+            // Incomplete exports must not turn an I/O failure into a deletion.
+            // Record successful additions alongside prior ownership for retry.
+            if (failures == 0) RemoveStale(basePath, written, ownedPaths);
+            else written.UnionWith(ownedPaths);
             SaveManifest(basePath, written);
 
             _logger.LogInformation(
@@ -194,7 +206,22 @@ namespace Jellyfin.Plugin.Federation.Services
             return Path.Combine(ShowsFolderName, series, seasonFolder, fileBase + ".strm");
         }
 
-        private static void WriteIfChanged(string path, string url)
+        private static void AtomicWrite(string path, string text, bool overwrite)
+        {
+            var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    file.Write(System.Text.Encoding.UTF8.GetBytes(text));
+                    file.Flush(flushToDisk: true);
+                }
+                File.Move(temporary, path, overwrite);
+            }
+            finally { File.Delete(temporary); }
+        }
+
+        private static void WriteIfChanged(string path, string url, bool overwrite)
         {
             if (File.Exists(path))
             {
@@ -207,7 +234,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
             }
 
-            File.WriteAllText(path, url + "\n");
+            AtomicWrite(path, url + "\n", overwrite);
         }
 
         /// <summary>
@@ -240,6 +267,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
                 catch (Exception ex)
                 {
+                    written.Add(path);
                     _logger.LogWarning(ex, "[Federation] Could not remove stale .strm file {Path}", path);
                 }
             }
@@ -324,7 +352,7 @@ namespace Jellyfin.Plugin.Federation.Services
             try
             {
                 var relative = written.Select(p => Path.GetRelativePath(basePath, p)).ToList();
-                File.WriteAllText(manifestPath, JsonSerializer.Serialize(relative));
+                AtomicWrite(manifestPath, JsonSerializer.Serialize(relative), overwrite: true);
             }
             catch (Exception ex)
             {

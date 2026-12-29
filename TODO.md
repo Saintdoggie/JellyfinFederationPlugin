@@ -2,6 +2,10 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 2.1.0 and next steps
+
+[Active roadmap, implementation checks and reference projects](docs/PLAYBACK-PLAN.md)
+
 ## 1.8.0 · Pairing and playback
 
 - [x] Require a new opt-in on both Linux servers. Verify version-two code exchange, separate confirmation and default-empty sharing. Legacy records stay inactive.

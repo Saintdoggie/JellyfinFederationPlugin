@@ -92,6 +92,32 @@ public sealed class WatchProgressTests : IDisposable
         NullLogger<WatchProgressService>.Instance, Journal);
 
     [Fact]
+    public void TitleIndexDeduplicatesProvidersMovesRowsAndRollsBackFailedCommits()
+    {
+        var journal = new WatchProgressJournal(Journal);
+        var ids = new WatchProviders("12", null, "tt0123456");
+        var newer = new WatchProviders("13", null, null);
+        var row = new WatchRecord(_one.Id, _local.Id, true, new(ids, TimeSpan.TicksPerHour, ""),
+            new(false, 101, 1, _yesterday), _yesterday, false);
+        journal.Put(row);
+        Assert.Equal(row, Assert.Single(journal.RelatedRows(ids)));
+        journal.Put(row with { User = _two.Id });
+        Assert.Equal(2, journal.RelatedRows(ids).Count());
+        var next = row with { Identity = row.Identity with { Ids = newer } };
+        journal.Put(next);
+        Assert.Empty(journal.RelatedRows(ids, _one.Id));
+        Assert.Equal(next, Assert.Single(journal.RelatedRows(newer)));
+        Assert.Equal(_two.Id, Assert.Single(journal.RelatedRows(ids)).User);
+        Directory.CreateDirectory(Journal);
+        Assert.ThrowsAny<Exception>(() => journal.Commit([(next, row)]));
+        Assert.Equal(next, Assert.Single(journal.RelatedRows(newer)));
+        Assert.Empty(journal.RelatedRows(ids, _one.Id));
+        Directory.Delete(Journal);
+        journal.Flush();
+        Assert.Equal(next, Assert.Single(new WatchProgressJournal(Journal).RelatedRows(newer)));
+    }
+
+    [Fact]
     public void RecreatedCopyAfterRestartRestoresEachViewerNotTheirPreferences()
     {
         var first = State(_one, _local);

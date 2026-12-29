@@ -192,7 +192,7 @@ public sealed class BackupSource
                 && !native.IsShortcut && Path.IsPathFullyQualified(native.Path)
                 && !native.Path.StartsWith(@"\\", StringComparison.Ordinal) && !native.Path.StartsWith("//", StringComparison.Ordinal)
                 && Path.GetExtension(native.Path).ToLowerInvariant() is ".mkv" or ".mp4" or ".m4v" or ".avi" or ".webm" or ".ts" or ".mov"
-                && !FederationLibraryManager.IsIneligibleForOutgoingShare(native) && !FederationDownloadService.IsDownloadedFilePath(native.Path)
+                && !FederationLibraryManager.IsIneligibleForOutgoingShare(native)
                 && BackupTitle.Identity(native) == request.Identity;
         }
     }

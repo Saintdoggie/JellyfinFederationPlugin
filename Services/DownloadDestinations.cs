@@ -348,106 +348,141 @@ namespace Jellyfin.Plugin.Federation.Services
     internal static class DownloadedFileRegistry
     {
         private static readonly object Sync = new();
-        private static HashSet<string>? _paths;
+        private static readonly StringComparer Paths = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        private static Dictionary<string, Origin>? _entries;
+        private static string? _loadedFrom;
+        private static Plugin? _instance;
+        private static string? _override;
+        private static bool _unreadable;
+        private static long _retryAt;
+        internal sealed record Origin(string Friend, string? Operation = null, long Length = 0, long Modified = 0);
 
-        /// <summary>Test hook: where the list is kept; null uses the plugin data folder.</summary>
         internal static string? StorePathOverride { get; set; }
-
-        internal static void Add(string path)
-        {
-            var key = Normalize(path);
-            if (key == null)
-            {
-                return;
-            }
-
-            lock (Sync)
-            {
-                var paths = Load();
-                if (paths.Add(key))
-                {
-                    Save(paths);
-                }
-            }
-        }
-
-        internal static bool Contains(string? path)
-        {
-            var key = Normalize(path);
-            if (key == null)
-            {
-                return false;
-            }
-
-            lock (Sync)
-            {
-                return Load().Contains(key);
-            }
-        }
-
-        /// <summary>Test hook.</summary>
-        internal static void Reset()
-        {
-            lock (Sync)
-            {
-                _paths = null;
-            }
-        }
 
         private static string? StorePath()
         {
-            if (StorePathOverride != null)
-            {
-                return StorePathOverride;
-            }
-
+            if (StorePathOverride != null) return StorePathOverride;
             var data = Plugin.Instance?.DataFolderPath;
-            return string.IsNullOrEmpty(data) ? null : System.IO.Path.Combine(data, "federation-downloaded-files.json");
+            return string.IsNullOrEmpty(data) ? null : Path.Combine(data, "federation-downloaded-files.json");
         }
 
-        private static HashSet<string> Load()
+        internal static void Reset()
         {
-            if (_paths != null)
-            {
-                return _paths;
-            }
+            lock (Sync) { _entries = null; _loadedFrom = null; _unreadable = false; }
+        }
 
-            _paths = new HashSet<string>(StringComparer.Ordinal);
-            var store = StorePath();
+        // Keep the original JSON array readable by older releases. The second
+        // file records the issuing friend and identifies a completed rename.
+        private static T? Read<T>(string file) where T : class
+        {
             try
             {
-                if (store != null && File.Exists(store))
+                using var input = File.OpenRead(file);
+                return System.Text.Json.JsonSerializer.Deserialize<T>(input) ?? throw new InvalidDataException();
+            }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+        }
+
+        private static void Load(bool refresh = false)
+        {
+            if (!refresh && _entries != null && ReferenceEquals(_instance, Plugin.Instance) && _override == StorePathOverride
+                && (!_unreadable || Environment.TickCount64 < _retryAt)) return;
+            _instance = Plugin.Instance;
+            _override = StorePathOverride;
+            var store = StorePath();
+            _loadedFrom = store;
+            _entries = new(Paths);
+            _unreadable = false;
+            if (store == null) return;
+            try
+            {
+                foreach (var path in Read<List<string>>(store) ?? [])
                 {
-                    var list = System.Text.Json.JsonSerializer.Deserialize<List<string>>(File.ReadAllText(store));
-                    foreach (var item in list ?? new List<string>())
-                    {
-                        _paths.Add(item);
-                    }
+                    var key = Normalize(path) ?? throw new InvalidDataException();
+                    _entries[key] = new("downloaded");
+                }
+                var origins = Read<Dictionary<string, Origin>>(store + ".origins");
+                if (origins == null) return;
+                foreach (var (path, origin) in origins)
+                {
+                    if (string.IsNullOrEmpty(origin?.Friend)) throw new InvalidDataException();
+                    _entries[Normalize(path) ?? throw new InvalidDataException()] = origin;
                 }
             }
-            catch (Exception)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException)
             {
-                // A damaged list only loses the pre-scan guard; the item stamps still apply.
+                // Preserve the unreadable files. Never treat a broken guard as
+                // an empty list, or stamp unrelated local media as downloaded.
+                _unreadable = true;
+                _retryAt = Environment.TickCount64 + 15000;
             }
-
-            return _paths;
         }
 
-        private static void Save(HashSet<string> paths)
+        internal static bool Available
         {
-            var store = StorePath();
-            if (store == null)
-            {
-                return;
-            }
+            get { lock (Sync) { Load(); return !_unreadable; } }
+        }
 
-            try
+        internal static Origin? Find(string? path)
+        {
+            var key = Normalize(path);
+            if (key == null) return null;
+            lock (Sync) { Load(); return _entries!.GetValueOrDefault(key); }
+        }
+
+        internal static bool Contains(string? path) => Find(path) != null;
+
+        internal static KeyValuePair<string, Origin>[] Snapshot()
+        {
+            lock (Sync) { Load(); return _entries!.ToArray(); }
+        }
+
+        private static void Save(string store, Dictionary<string, Origin> entries)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(store))!);
+            PrivateState.Save(store, entries.Keys.Order(StringComparer.Ordinal).ToArray());
+            PrivateState.Save(store + ".origins", entries);
+            _entries = entries;
+        }
+
+        internal static void Add(string path)
+        {
+            lock (Sync)
             {
-                PrivateState.Save(store, paths.OrderBy(p => p, StringComparer.Ordinal).ToList());
+                Load();
+                var key = Normalize(path) ?? throw new InvalidDataException();
+                if (_unreadable || _loadedFrom == null) throw new IOException("Download records are unavailable.");
+                if (!_entries!.ContainsKey(key)) Save(_loadedFrom, new(_entries, Paths) { [key] = new("downloaded") });
             }
-            catch (Exception)
+        }
+
+        // Serialize reservations and same-directory moves, never transfers.
+        // A crash between these steps leaves a conservative path exclusion.
+        internal static void Publish(string partial, string destination, string friend, string operation)
+        {
+            var key = Path.GetFullPath(destination);
+            var file = new FileInfo(partial);
+            var record = new Origin(friend, operation, file.Length, file.LastWriteTimeUtc.Ticks);
+            lock (Sync)
             {
-                // Same as above: best effort.
+                Load(refresh: true);
+                if (_unreadable || _loadedFrom == null) throw new IOException("Download records are unavailable.");
+                if (File.Exists(key) || Directory.Exists(key)) throw new IOException("The download destination is occupied.");
+                var previous = _entries!;
+                try
+                {
+                    Save(_loadedFrom, new(previous, Paths) { [key] = record });
+                    File.Move(partial, key, overwrite: false);
+                }
+                catch
+                {
+                    // A different writer may have taken the destination.
+                    // Roll back only our reservation. Leave both files alone.
+                    try { Save(_loadedFrom, previous); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { _entries = null; }
+                    throw;
+                }
             }
         }
 

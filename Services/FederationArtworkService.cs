@@ -58,10 +58,14 @@ namespace Jellyfin.Plugin.Federation.Services
         /// its source tag changed. Returns true when the item's private marker
         /// provider id changed and therefore needs persisting.
         /// </summary>
-        public async Task<bool> SyncPrimaryImageAsync(
+        public Task<bool> SyncPrimaryImageAsync(
             BaseItem item,
             FederatedCacheEntry entry,
             CancellationToken cancellationToken)
+            => SyncPrimaryImageAsync(item, entry, null, cancellationToken);
+
+        internal async Task<bool> SyncPrimaryImageAsync(BaseItem item, FederatedCacheEntry entry,
+            MoviePosterIndex? covers, CancellationToken cancellationToken)
         {
             if (PersonalArt(item)) return false;
             foreach (var source in ArtworkSources(entry))
@@ -69,6 +73,29 @@ namespace Jellyfin.Plugin.Federation.Services
                 cancellationToken.ThrowIfCancellationRequested();
                 var result = await TryPosterAsync(item, entry, source, cancellationToken).ConfigureAwait(false);
                 if (result.HasValue) return result.Value;
+            }
+
+            // Use a unique, permitted catalog poster only when this movie
+            // has no usable art of its own. Both entries must stay eligible.
+            var marker = item.GetProviderId(PrimaryImageTagProviderId);
+            var borrowed = marker?.StartsWith("matched:", StringComparison.Ordinal) == true;
+            if (covers != null && (borrowed || marker == "placeholder:1" || !item.HasImage(ImageType.Primary, 0))
+                && covers.Match(entry) is { } donor)
+            {
+                bool TargetCurrent() => covers.Match(entry) == donor
+                    && entry.GetSourcesSnapshot() is [var original] && Permitted(_federationManager, entry, original, false);
+                if (TargetCurrent())
+                {
+                    foreach (var source in ArtworkSources(donor))
+                    {
+                        if (string.IsNullOrEmpty(source.PrimaryImageTag) || source.LinkedRevision != null) continue;
+                        var result = await TryPosterAsync(item, donor, source, cancellationToken, TargetCurrent).ConfigureAwait(false);
+                        if (result.HasValue) return result.Value;
+                    }
+                    if (borrowed && donor.GetSourcesSnapshot().Any(s =>
+                        marker == $"matched:{s.ServerId}:{s.RemoteItemId:N}:{s.PrimaryImageTag}"
+                        && Permitted(_federationManager, donor, s, false))) return false;
+                }
             }
 
             // A primary prevents the host from extracting an arbitrary video frame.
@@ -153,7 +180,8 @@ namespace Jellyfin.Plugin.Federation.Services
         }
 
         // null = no usable poster here; false = the current cached poster is correct.
-        private async Task<bool?> TryPosterAsync(BaseItem item, FederatedCacheEntry entry, FederatedSource source, CancellationToken cancellationToken)
+        private async Task<bool?> TryPosterAsync(BaseItem item, FederatedCacheEntry entry, FederatedSource source, CancellationToken cancellationToken,
+            Func<bool>? targetCurrent = null)
         {
             var server = _federationManager.GetServer(source.ServerId);
             var provider = server == null ? null : _externalCatalogs.For(server);
@@ -167,11 +195,12 @@ namespace Jellyfin.Plugin.Federation.Services
 
             var original = (server.Url, server.UserId, server.FederationId, server.Kind, server.ApiKey, source.LinkedRevision);
             var sourceTag = SourceTag(entry, source);
-            bool Current() => Permitted(_federationManager, entry, source)
+            bool Current() => (targetCurrent == null || targetCurrent()) && Permitted(_federationManager, entry, source)
                 && _federationManager.GetServer(source.ServerId) is { } current
                 && original == (current.Url, current.UserId, current.FederationId, current.Kind, current.ApiKey, source.LinkedRevision)
                 && entry.GetNativeId(source) == nativeId && SourceTag(entry, source) == sourceTag;
             var tag = $"{source.ServerId}:{source.RemoteItemId:N}:{sourceTag ?? $"native:{nativeId}"}";
+            if (targetCurrent != null) tag = "matched:" + tag;
             var savedTag = item.GetProviderId(PrimaryImageTagProviderId);
             if (item.HasImage(ImageType.Primary, 0)
                 && !string.IsNullOrWhiteSpace(sourceTag)

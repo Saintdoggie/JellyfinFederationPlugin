@@ -7,8 +7,8 @@ namespace Jellyfin.Plugin.Federation.Services
     /// <summary>
     /// Measures the gap the earlier "[Federation][timing]" lines could not see:
     /// from the player asking for a handed-off HLS master playlist to its first
-    /// segment being answered. That span contains the friend's conversion start,
-    /// which is where a slow start actually lives. One pending entry per play
+    /// segment request reaching this filter. This only measures the request gap,
+    /// excluding segment delivery and decoding. One pending entry per play
     /// session, bounded and swept, so a play that never reaches a segment costs
     /// nothing but a small dictionary entry for a few minutes.
     /// </summary>

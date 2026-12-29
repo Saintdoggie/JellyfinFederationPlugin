@@ -7,6 +7,14 @@ using MediaBrowser.Model.Dto;
 
 namespace Jellyfin.Plugin.Federation.Services
 {
+    /// <summary>Optional provider that verifies a playable part and reads its
+    /// tracks from the same reply. Stream URLs remain private to the relay.</summary>
+    public interface IExternalPlaybackSource
+    {
+        /// <summary>Returns null if the selected item has no playable part.</summary>
+        Task<MediaSourceInfo?> GetPlayableSourceAsync(RemoteServer server, string nativeId, CancellationToken cancellationToken);
+    }
+
     /// <summary>
     /// Adapts a media server that is <em>not</em> another Jellyfin running this
     /// plugin (Plex today; Emby, Kodi or anything else later) onto the shapes the

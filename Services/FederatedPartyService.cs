@@ -105,14 +105,14 @@ namespace Jellyfin.Plugin.Federation.Services
         public Task StartAsync(CancellationToken cancellationToken)
         {
             _ = Task.Run(WorkAsync, CancellationToken.None);
-            _timer = new Timer(_ => Post(TickAsync), null, Tick, Tick);
+            _timer = new Timer(_ => Post(TickAsync), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
             return Task.CompletedTask;
         }
 
         /// <inheritdoc />
         public async Task StopAsync(CancellationToken cancellationToken)
         {
-            _timer?.Dispose();
+            Interlocked.Exchange(ref _timer, null)?.Dispose();
             await RunAsync(async () =>
             {
                 foreach (var party in _hosted.Values.ToList())
@@ -133,7 +133,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <inheritdoc />
         public void Dispose()
         {
-            _timer?.Dispose();
+            Interlocked.Exchange(ref _timer, null)?.Dispose();
             _stopping.Dispose();
         }
 
@@ -378,6 +378,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 existing ??= _remote[announcement.PartyId] = new RemoteParty(announcement.PartyId, caller.Id);
+                UpdateHeartbeat();
                 existing.Name = Clean(announcement.Name, 80) ?? "Watch party";
                 existing.Participants = (announcement.Participants ?? new List<string>()).Select(n => Clean(n, 60)).OfType<string>().Take(20).ToList();
                 existing.Snapshot = announcement.Snapshot;
@@ -552,6 +553,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
             Execute(party.Observer, new IgnoreWaitGroupRequest(true));
             _hosted[party.PartyId] = party;
+            UpdateHeartbeat();
             _logger.LogInformation("[Federation] {User} shared watch party {Party} with {Count} friend(s)", creator.Username, name, friends.Count);
             Post(() =>
             {
@@ -1087,6 +1089,19 @@ namespace Jellyfin.Plugin.Federation.Services
             }
         }
 
+        // Only the serialized party worker changes membership. Do not
+        // restart the heartbeat on every announcement from a remote host.
+        internal bool HeartbeatRunning { get; private set; }
+        private void UpdateHeartbeat()
+        {
+            var active = _hosted.Count != 0 || _remote.Count != 0;
+            if (HeartbeatRunning == active) return;
+            HeartbeatRunning = active;
+            var interval = active ? Tick : Timeout.InfiniteTimeSpan;
+            try { Volatile.Read(ref _timer)?.Change(interval, interval); }
+            catch (ObjectDisposedException) { /* The service is stopping. */ }
+        }
+
         private async Task TickAsync()
         {
             var now = DateTime.UtcNow;
@@ -1149,6 +1164,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 return;
             }
 
+            UpdateHeartbeat();
             _logger.LogInformation("[Federation] Watch party {Party} ended ({Reason})", party.Name, reason);
             AnnounceAll(party, ended: true);
             foreach (var link in party.Links.Values.ToList())
@@ -1170,6 +1186,7 @@ namespace Jellyfin.Plugin.Federation.Services
             if (!tellHost)
             {
                 _remote.Remove(party.PartyId);
+                UpdateHeartbeat();
             }
 
             if (mirror == null)

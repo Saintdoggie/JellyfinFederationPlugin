@@ -38,6 +38,24 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
             public void Dispose() => Signal.Dispose();
         }
 
+        private Wake? _sleep;
+        private long _lastPlaybackWake;
+
+        // A local play can advance a scheduled retry on a previously
+        // connected pair. Only the normal loop chooses destinations and
+        // validates replies. Coalesce concurrent requests and seeks.
+        internal bool WakeForPlayback()
+        {
+            var wake = Volatile.Read(ref _sleep);
+            if (wake?.Sleeping is not { Length: > 0 }) return false;
+            var last = Volatile.Read(ref _lastPlaybackWake);
+            var now = Stopwatch.GetTimestamp();
+            if ((last != 0 && Stopwatch.GetElapsedTime(last, now) < TimeSpan.FromSeconds(5))
+                || Interlocked.CompareExchange(ref _lastPlaybackWake, now, last) != last) return false;
+            try { wake.Signal.Release(); return true; }
+            catch (Exception ex) when (ex is SemaphoreFullException or ObjectDisposedException) { return false; }
+        }
+
         private readonly Socket _socket;
         private byte _ownRole;
         private readonly Func<DateTimeOffset> _now;
@@ -149,6 +167,7 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
             IPEndPoint? path = null;
             var acked = new TaskCompletionSource<IPEndPoint>(TaskCreationOptions.RunContinuationsAsynchronously);
             using var wake = new Wake();
+            Volatile.Write(ref _sleep, wake);
             var probing = Task.Run(() => ProbeLoopAsync(targets, schedule, acked.Task, wake, stop.Token), CancellationToken.None);
             var receiving = Task.Run(() => ReceiveLoopAsync(acked, wake, stop.Token), CancellationToken.None);
             try
@@ -162,6 +181,7 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
             }
             finally
             {
+                Volatile.Write(ref _sleep, null);
                 stop.Cancel();
                 await Task.WhenAll(probing, receiving).ConfigureAwait(false);
             }
@@ -302,7 +322,8 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                             && wake.Signal.CurrentCount == 0)
                         {
                             lastWake = Stopwatch.GetTimestamp();
-                            wake.Signal.Release();
+                            try { wake.Signal.Release(); }
+                            catch (SemaphoreFullException) { /* A playback request already woke it. */ }
                         }
                     }
                     else if (type == PairPunchPacket.Ack && WasExpected(PairPunchPacket.Nonce(packet), from))

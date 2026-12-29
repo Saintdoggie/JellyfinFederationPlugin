@@ -29,7 +29,6 @@ public partial class FederationItemPersistenceService
             || _libraryManager.GetItemById(change.LocalId) is not Movie local
             || local.Id != change.LocalId || local.IsVirtualItem || local.RunTimeTicks is not > 0
             || string.IsNullOrWhiteSpace(local.Path) || FederationLibraryManager.IsIneligibleForOutgoingShare(local)
-            || FederationDownloadService.IsDownloadedFilePath(local.Path)
             || _libraryManager.GetItemById(_federationManager.ComputeItemId(entry)) is not Movie imported
             || imported.Id == local.Id || FederationLibraryManager.GetFederationKey(imported) != change.Key)
             return null;

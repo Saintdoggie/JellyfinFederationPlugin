@@ -845,6 +845,14 @@
                 <span id="fedNextHint"></span>
                 <button type="button" class="emby-button button-flat" data-fed-action="next-step" id="fedNextButton"></button>
             </div>
+            <div id="fedDownloadRecordWarning" role="alert" hidden>
+                <div class="fed-synchealth fed-synchealth-bad">
+                    <strong>Outgoing sharing is paused</strong><br>
+                    Jellyfin cannot read the download records. Check permissions or restore
+                    <code>federation-downloaded-files.json</code> and its <code>.origins</code> file
+                    from the same backup. Keep both files so downloaded copies stay private.
+                </div>
+            </div>
             <div id="fedSyncHealth"></div>
             <div id="fedInfoModalRoot"></div>
             <div id="fedOnboardRoot"></div>
@@ -889,7 +897,11 @@
 
                 <div id="fedNewFriend" class="fed-subcard" style="display:none;">
                     <h4 class="fed-subhead">Add a friend</h4>
-                    <button type="button" class="fed-setting-jump" data-fed-action="pairing-from-friends">No public address? Pair by code</button>
+                    <div class="fed-inline">
+                        <button type="button" class="fed-setting-jump" data-fed-action="pairing-from-friends">No public address? Pair by code</button>
+                        <button type="button" class="fed-setting-jump" data-fed-action="discovery-open">Find friends of friends</button>
+                    </div>
+                    <p class="fed-hint">Connecting two servers you own? Add the other server by address first. Once accepted, choose Link my servers beside its name.</p>
                     <div class="inputContainer">
                         <label class="inputLabel" for="fedFriendUrl">Friend's server address</label>
                         <input type="text" id="fedFriendUrl" class="emby-input" placeholder="https://friend.example.com" autocapitalize="off" autocorrect="off" spellcheck="false" />
@@ -988,6 +1000,7 @@
                                 <input type="text" id="fedDiscoverySearch" class="emby-input" placeholder="Leave blank to see everyone found" autocapitalize="off" autocorrect="off" spellcheck="false" />
                             </div>
                             <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="discovery-search">Search</button>
+                            <button type="button" class="emby-button button-flat" data-fed-action="discovery-refresh">Refresh introductions</button>
                         </div>
                         <div id="fedDiscoveryStatus" class="fed-srvstatus" style="display:none;"></div>
                         <div id="fedDiscoveryList"></div>
@@ -2369,19 +2382,49 @@
                         .catch(function () { return []; });
                     }
 
+                    // Only fetch names for saved exclusions. Leave unknown IDs
+                    // visible and removable if the title has left the library.
+                    function resolveExcludedNames(serverId, pending) {
+                        if (pending.namesRequested) { return; }
+                        pending.namesRequested = true;
+                        var missing = pending.ExcludedItems.filter(function (it) {
+                            return it.name === it.id && /^[a-f0-9]{32}$/i.test(it.id.replace(/-/g, ''));
+                        });
+                        function batch() {
+                            if (!missing.length || pendingSharing[serverId] !== pending) { return; }
+                            var ids = missing.splice(0, 50).map(function (it) { return it.id.replace(/-/g, ''); });
+                            return fedFetch('/Items?EnableImages=false&EnableTotalRecordCount=false&Ids=' + ids.join(','))
+                            .then(readJson).then(function (result) {
+                                if (pendingSharing[serverId] !== pending) { return; }
+                                var labels = Object.create(null);
+                                (result.Items || []).forEach(function (item) {
+                                    if (!item.Id || !item.Name) { return; }
+                                    labels[item.Id.replace(/-/g, '').toLowerCase()] = item.Name +
+                                        (item.ProductionYear ? ' (' + item.ProductionYear + ')' : '');
+                                });
+                                pending.ExcludedItems.forEach(function (it) {
+                                    var label = labels[it.id.replace(/-/g, '').toLowerCase()];
+                                    if (!label || it.id !== it.name) { return; }
+                                    it.name = label;
+                                    var node = q('[data-excluded-title="' + cssEscape(serverId + '/' + it.id) + '"]');
+                                    if (node) { node.textContent = label; }
+                                });
+                                return batch();
+                            }).catch(function () { pending.namesRequested = false; });
+                        }
+                        return batch();
+                    }
+
                     function renderSharingBlock(server) {
                         var pending = pendingSharing[server.Id] || {
                             SharingRevision: privacyValue(server, 'sharingRevision'),
                             ShareAll: server.ShareAllLibraries !== false,
                             FolderIds: (server.SharedLibraryFolderIds || []).slice(),
-                            // Loaded from saved config only as raw ids, so an
-                            // already-excluded item shows its id until re-picked or
-                            // re-searched - same tradeoff pendingUserRuleEdits makes
-                            // for RemoteUserAccessRule.ItemIds, for the same reason
-                            // (no second round trip just to look up names already known).
+                            // Resolve labels only when this panel is opened.
                             ExcludedItems: (server.ExcludedItemIds || []).map(function (id) { return { id: id, name: id }; })
                         };
                         pendingSharing[server.Id] = pending;
+                        resolveExcludedNames(server.Id, pending);
 
                         var html = '<div class="fed-friend-section">';
                         html += '<label class="fed-check-label"><input type="checkbox" class="fed-check fedSharingAll" data-id="' + escapeHtml(server.Id) + '" ' + (pending.ShareAll ? 'checked' : '') + ' /> Share everything</label>';
@@ -2430,7 +2473,7 @@
                         } else {
                             pending.ExcludedItems.forEach(function (it) {
                                 html += '<div class="fed-userrule-result">';
-                                html += '<span>' + escapeHtml(it.name) + '</span>';
+                                html += '<span data-excluded-title="' + escapeHtml(server.Id + '/' + it.id) + '">' + escapeHtml(it.name) + '</span>';
                                 html += '<button is="emby-button" type="button" class="emby-button button-flat fed-danger" data-fed-action="remove-exclude-item" data-id="' + escapeHtml(server.Id) + '" data-item-id="' + escapeHtml(it.id) + '">Remove</button>';
                                 html += '</div>';
                             });
@@ -2507,15 +2550,24 @@
                             setSharingStatus(serverId, 'Reload before editing sharing.', 'err');
                             return;
                         }
-                        setSharingStatus(serverId, 'Saving…', 'info');
-                        fedFetch('/Plugins/Federation/Friends/' + encodeURIComponent(serverId) + '/Sharing', {
-                            method: 'POST',
-                            body: JSON.stringify({
-                                SharingRevision: pending.SharingRevision,
+                        // One outstanding write per friend. While it runs the
+                        // controls keep editing the draft. Submit only its latest
+                        // value, using the revision from the successful write.
+                        if (pending.saving) { return pending.saving; }
+                        function snapshot() {
+                            return JSON.stringify({
                                 ShareAll: pending.ShareAll,
                                 FolderIds: pending.FolderIds,
                                 ExcludedItemIds: pending.ExcludedItems.map(function (it) { return it.id; })
-                            })
+                            });
+                        }
+                        var sent = snapshot();
+                        if (pending.saved === sent) { return; }
+                        setSharingStatus(serverId, 'Saving…', 'info');
+                        var payload = JSON.parse(sent);
+                        payload.SharingRevision = pending.SharingRevision;
+                        pending.saving = fedFetch('/Plugins/Federation/Friends/' + encodeURIComponent(serverId) + '/Sharing', {
+                            method: 'POST', body: JSON.stringify(payload)
                         })
                         .then(function (r) {
                             if (r.status === 409) {
@@ -2525,13 +2577,26 @@
                             return readJson(r);
                         })
                         .then(function (res) {
-                            if (res.success) { pending.SharingRevision = privacyValue(res, 'sharingRevision'); }
-                            setSharingStatus(serverId, res.message, res.success ? 'ok' : 'err');
-                            if (res.success) {
-                                return loadConfiguration(true);
+                            pending.saving = null;
+                            if (pendingSharing[serverId] !== pending) { return; }
+                            if (!res.success) {
+                                setSharingStatus(serverId, res.message || 'Sharing could not be saved.', 'err');
+                                return;
                             }
+                            pending.SharingRevision = privacyValue(res, 'sharingRevision');
+                            pending.saved = sent;
+                            if (snapshot() !== sent) { return saveSharing(serverId); }
+                            setSharingStatus(serverId, res.message || 'Sharing saved.', 'ok');
+                            return loadConfiguration(true);
                         })
-                        .catch(function () { setSharingStatus(serverId, 'Could not confirm sharing. Reload to check your changes.', 'err'); });
+                        .catch(function () {
+                            pending.saving = null;
+                            if (pendingSharing[serverId] === pending) {
+                                pending.SharingRevision = null;
+                                setSharingStatus(serverId, 'Could not confirm sharing. Reload to check your changes.', 'err');
+                            }
+                        });
+                        return pending.saving;
                     }
 
                     function showRemoteTranscodeStatus(id, msg, kind) {
@@ -3861,6 +3926,10 @@
                             }
 
                             html += '<span class="fed-spacer"></span>';
+                            if (!server.Kind && !server.ViaLinkedServerId && !server.Paired && !isOff) {
+                                html += '<button type="button" class="emby-button button-flat" data-fed-action="link-panel" data-id="' + escapeHtml(server.Id) + '">'
+                                    + (server.Linked ? 'Manage link' : 'Link my servers') + '</button>';
+                            }
                             html += '<button is="emby-button" type="button" class="' + (isOpen ? 'emby-button button-flat' : 'raised emby-button') + '" data-fed-action="manage-friend" data-i="' + i + '" aria-expanded="' + (isOpen ? 'true' : 'false') + '">' + (isOpen ? 'Close' : 'Manage') + '</button>';
                             html += '</div>';
                             if (isOff) {
@@ -3973,10 +4042,13 @@
                         return found ? (found.Name || found.Url || 'your linked server') : 'your linked server';
                     }
 
+                    var linkRead = 0;
                     function loadLinkStatus() {
+                        var generation = ++linkRead;
                         return fedFetch('/Plugins/Federation/Link/Status')
                         .then(function (r) { return readJson(r); })
                         .then(function (list) {
+                            if (generation !== linkRead) { return; }
                             var next = {};
                             var newlyLinked = false;
                             (list || []).forEach(function (st) {
@@ -4052,12 +4124,12 @@
                                 }
                                 html += msg + '<button is="emby-button" type="button" class="emby-button button-flat fed-danger" data-fed-action="link-remove" data-id="' + escapeHtml(id) + '">Unlink</button>';
                             } else if (st && st.code) {
-                                html += '<p class="fieldDescription">Type this code on ' + escapeHtml(name) + ' (Friends → this server → Manage → Link), and type the code ' + escapeHtml(name) + ' shows below.</p>';
+                                html += '<p class="fieldDescription">Type this code on ' + escapeHtml(name) + ' (Friends → this server → Link my servers), and type the code ' + escapeHtml(name) + ' shows below.</p>';
                                 html += '<div class="fed-link-codebox"><span class="fed-link-code" aria-live="polite">' + escapeHtml(st.code.slice(0, 3) + ' ' + st.code.slice(3)) + '</span><span class="fed-hint fed-link-left">Changes in ' + st.codeSecondsLeft + ' s. ' + Math.ceil(st.secondsLeft / 60) + ' min left to finish.</span></div>';
                                 html += '<ul class="fed-link-steps"><li>' + (st.theyAcceptedMyEntry ? '✓ ' + escapeHtml(name) + ' accepted the code you typed here' : 'Type ' + escapeHtml(name) + '\'s code here') + '</li>';
                                 html += '<li>' + (st.iAcceptedTheirEntry ? '✓ This server\'s code was typed on ' + escapeHtml(name) : 'Type this server\'s code on ' + escapeHtml(name)) + '</li></ul>';
                                 if (!st.theyAcceptedMyEntry) {
-                                    html += '<div class="fed-inline"><input is="emby-input" class="emby-input fed-link-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="Code shown on ' + escapeHtml(name) + '" aria-label="Code shown on ' + escapeHtml(name) + '" />';
+                                    html += '<div class="fed-inline"><input class="emby-input fed-input fed-link-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="Code shown on ' + escapeHtml(name) + '" aria-label="Code shown on ' + escapeHtml(name) + '" />';
                                     html += '<button is="emby-button" type="button" class="raised emby-button" data-fed-action="link-code" data-id="' + escapeHtml(id) + '">Link</button></div>';
                                 }
                                 if (st.theyAcceptedMyEntry && st.iAcceptedTheirEntry) {
@@ -4075,6 +4147,21 @@
                             }
                             block.innerHTML = html;
                         });
+                    }
+
+                    function linkBlockFor(id) {
+                        return q('.fed-link-block[data-link-friend="' + cssEscape(id) + '"]');
+                    }
+
+                    function openLinkPanel(id) {
+                        expandedFriends[id] = true;
+                        showFriendSection(id, 'connection');
+                        var block = linkBlockFor(id);
+                        if (!block) { return; }
+                        block.tabIndex = -1;
+                        block.focus();
+                        if (block.scrollIntoView) { block.scrollIntoView({ block: 'center' }); }
+                        loadLinkStatus();
                     }
 
                     function linkAction(kind, id, block) {
@@ -4098,18 +4185,28 @@
                             }
                             options.method = 'DELETE';
                         }
-                        fedFetch(path, options)
+                        if (block && block.getAttribute('aria-busy') === 'true') { return; }
+                        if (block) { block.setAttribute('aria-busy', 'true'); }
+                        return fedFetch(path, options)
                         .then(function (r) { return readJson(r); })
                         .then(function (res) {
                             linkMessages[id] = res && res.message ? res.message : '';
-                            var b = qa('.fed-link-block').filter(function (x) { return x.getAttribute('data-link-friend') === id; })[0];
+                            var b = linkBlockFor(id);
                             if (b) { b.removeAttribute('data-state'); }
                             return loadLinkStatus();
                         })
                         .then(function () {
                             if (kind === 'remove') { loadConfiguration(true); }
                         })
-                        .catch(function () { linkMessages[id] = 'The request failed.'; renderLinkStatus(); });
+                        .catch(function () {
+                            linkMessages[id] = 'Could not confirm the change. Check both servers and retry.';
+                            var current = linkBlockFor(id);
+                            if (current) { current.removeAttribute('data-state'); }
+                            renderLinkStatus();
+                        }).finally(function () {
+                            var current = linkBlockFor(id);
+                            if (current) { current.removeAttribute('aria-busy'); }
+                        });
                     }
 
                     function setLinkDirection(id, value) {
@@ -4117,12 +4214,20 @@
                         .then(function (r) { return readJson(r); })
                         .then(function (res) {
                             linkMessages[id] = res && res.message ? res.message : '';
-                            var b = qa('.fed-link-block').filter(function (x) { return x.getAttribute('data-link-friend') === id; })[0];
+                            var b = linkBlockFor(id);
                             if (b) { b.removeAttribute('data-state'); }
                             return loadLinkStatus();
                         })
                         .then(function () { loadConfiguration(true); })
-                        .catch(function () { linkMessages[id] = 'The request failed.'; renderLinkStatus(); });
+                        .catch(function () {
+                            linkMessages[id] = 'Could not confirm the change. Check both servers and retry.';
+                            var current = linkBlockFor(id);
+                            if (current) { current.removeAttribute('data-state'); }
+                            renderLinkStatus();
+                        }).finally(function () {
+                            var current = linkBlockFor(id);
+                            if (current) { current.removeAttribute('aria-busy'); }
+                        });
                     }
 
                     function stopLinkPolling() {
@@ -6972,7 +7077,7 @@
 
                     /* ---------------- Discovery ---------------- */
 
-                    var discoveryLoaded = false;
+                    var discoveryLoaded = false, discoveryRefresh = null, discoveryRead = 0;
 
                     function setDiscoveryStatus(msg, kind) {
                         var el = q('#fedDiscoveryStatus');
@@ -6998,7 +7103,7 @@
 
                         results = results || [];
                         if (results.length === 0) {
-                            list.innerHTML = '<p class="fed-muted">Nothing found yet. Click Refresh to ask your current friends who they know.</p>';
+                            list.innerHTML = '<p class="fed-muted">No matches. Clear the search or refresh introductions. Friends decide whether to introduce other servers.</p>';
                             return;
                         }
 
@@ -7027,21 +7132,31 @@
                     function searchDiscovery() {
                         var q1 = q('#fedDiscoverySearch');
                         var query = q1 ? q1.value.trim() : '';
-                        fedFetch('/Plugins/Federation/Discovery/Search' + (query ? ('?query=' + encodeURIComponent(query)) : ''))
+                        var read = ++discoveryRead;
+                        return fedFetch('/Plugins/Federation/Discovery/Search' + (query ? ('?query=' + encodeURIComponent(query)) : ''))
                         .then(function (r) { return readJson(r); })
-                        .then(renderDiscoveryResults)
-                        .catch(function (e) { setDiscoveryStatus('Failed: ' + e.message, 'err'); });
+                        .then(function (items) { if (read === discoveryRead) { renderDiscoveryResults(items); } })
+                        .catch(function () { if (read === discoveryRead) { setDiscoveryStatus('Could not search introductions. Try again.', 'err'); } });
                     }
 
                     function refreshDiscovery() {
-                        setDiscoveryStatus('Asking your friends who they know…', 'info');
-                        fedFetch('/Plugins/Federation/Discovery/Refresh', { method: 'POST' })
-                        .then(function (r) { return readJson(r); })
+                        if (discoveryRefresh) { return discoveryRefresh; }
+                        setDiscoveryStatus('Checking for introductions…', 'info');
+                        var button = q('[data-fed-action="discovery-refresh"]');
+                        if (button) { button.disabled = true; }
+                        discoveryRefresh = fedFetch('/Plugins/Federation/Discovery/Refresh', { method: 'POST' })
+                        .then(readJson)
                         .then(function (res) {
-                            setDiscoveryStatus('Found ' + (res.count || 0) + ' server(s).', 'ok');
-                            searchDiscovery();
+                            var count = res.count || 0;
+                            setDiscoveryStatus(count ? count + (count === 1 ? ' server available.' : ' servers available.') : '', 'ok');
+                            return searchDiscovery();
                         })
-                        .catch(function (e) { setDiscoveryStatus('Failed: ' + e.message, 'err'); });
+                        .catch(function () { setDiscoveryStatus('Could not refresh introductions. Try again.', 'err'); })
+                        .finally(function () {
+                            discoveryRefresh = null;
+                            if (button) { button.disabled = false; }
+                        });
+                        return discoveryRefresh;
                     }
 
                     function loadDiscovery(refresh) {
@@ -7058,6 +7173,7 @@
                         // before anything is sent.
                         switchTab('friends');
                         showNewFriendDialog(true, url);
+                        q('#fedFriendUrl').focus();
                         setFriendStatus('Choose what they can see of your library, then send the request.', 'info');
                     }
 
@@ -8520,6 +8636,8 @@
 
                             if (ie) { ie.textContent = (d.federatedItems || 0).toLocaleString(); }
                             if (re) { re.textContent = d.lastRefresh ? new Date(d.lastRefresh).toLocaleString() : 'Never'; }
+                            var guard = q('#fedDownloadRecordWarning');
+                            if (guard) { guard.hidden = d.downloadRecordsAvailable !== false; }
                             lastServerStatus = d;
                             updateNextStep();
                             if (!syncStatusRunning) { renderSyncHealth(d.lastSync); }
@@ -10184,6 +10302,17 @@
                                 case 'cancel-pool-invite':
                                     cancelPoolInvite(t.getAttribute('data-id'));
                                     break;
+                                case 'discovery-open': {
+                                    var discovery = q('#fedDiscoverySection');
+                                    discovery.open = true;
+                                    if (!discoveryLoaded) { loadDiscovery(true); }
+                                    q('#fedDiscoverySearch').focus();
+                                    if (discovery.scrollIntoView) { discovery.scrollIntoView({ block: 'start' }); }
+                                    break;
+                                }
+                                case 'discovery-refresh':
+                                    refreshDiscovery();
+                                    break;
                                 case 'discovery-search':
                                     searchDiscovery();
                                     break;
@@ -10248,6 +10377,9 @@
                                     break;
                                 case 'manage-friend':
                                     toggleFriendPanel(i);
+                                    break;
+                                case 'link-panel':
+                                    openLinkPanel(t.getAttribute('data-id'));
                                     break;
                                 case 'link-start':
                                 case 'link-code':

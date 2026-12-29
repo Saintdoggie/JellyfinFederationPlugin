@@ -655,64 +655,52 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public bool QueueVisibilityRefresh(string? serverId, CancellationToken stoppingToken)
         {
-            if (!_pendingVisibilityRefresh.TryAdd(serverId ?? string.Empty, 0))
-            {
-                return false;
-            }
+            var key = serverId ?? string.Empty;
+            if (!_pendingVisibilityRefresh.TryAdd(key, 0)) return false;
 
             _ = Task.Run(async () =>
             {
+                var acquired = false;
                 try
                 {
-                    for (var attempt = 0; attempt < 120; attempt++)
+                    // A sync may have read the previous rules hours before it
+                    // finishes. Queue once behind it without polling or expiring.
+                    await _syncLock.WaitAsync(stoppingToken).ConfigureAwait(false);
+                    acquired = true;
+                    // From this point a newer change needs its own pass. Never
+                    // remove that pass's marker when this one exits.
+                    _pendingVisibilityRefresh.TryRemove(key, out _);
+                    var config = Plugin.Instance?.Configuration;
+                    if (config == null) return;
+
+                    var mappings = (config.LibraryMappings ?? new List<LibraryMapping>())
+                        .Where(m => m.Enabled && (serverId == null
+                            || m.RemoteLibrarySources?.Any(src => src.ServerId == serverId) == true
+                            || m.RemoteServerIds.Contains(serverId)))
+                        .ToList();
+                    int failed = 0;
+                    foreach (var mapping in mappings)
                     {
-                        if (await _syncLock.WaitAsync(0, stoppingToken).ConfigureAwait(false))
-                        {
-                            try
-                            {
-                                _pendingVisibilityRefresh.TryRemove(serverId ?? string.Empty, out _);
-                                var config = Plugin.Instance?.Configuration;
-                                if (config == null)
-                                {
-                                    return;
-                                }
-
-                                var mappings = (config.LibraryMappings ?? new List<LibraryMapping>())
-                                    .Where(m => m.Enabled && (serverId == null
-                                        || m.RemoteLibrarySources?.Any(src => src.ServerId == serverId) == true
-                                        || m.RemoteServerIds.Contains(serverId)))
-                                    .ToList();
-                                foreach (var mapping in mappings)
-                                {
-                                    await _persistence.ReconcileMappingAsync(mapping, stoppingToken).ConfigureAwait(false);
-                                }
-
-                                await ApplyVisibilityPoliciesAsync(config, stoppingToken).ConfigureAwait(false);
-                                _logger.LogInformation("[Federation] Re-applied friends' per-user rules to {Count} librar(ies)", mappings.Count);
-                                return;
-                            }
-                            finally
-                            {
-                                _syncLock.Release();
-                            }
-                        }
-
-                        // A sync is running; it applies the rules itself, but may have
-                        // read them before this change arrived. Wait it out.
-                        await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken).ConfigureAwait(false);
+                        if (!await _persistence.TryReconcileMappingAsync(mapping, stoppingToken,
+                            forceRecreateNested: false, sweepSyntheticSeasons: false, forceRecreateAll: false).ConfigureAwait(false))
+                            failed++;
                     }
+
+                    await ApplyVisibilityPoliciesAsync(config, stoppingToken).ConfigureAwait(false);
+                    if (failed != 0)
+                        _logger.LogWarning("[Federation] Could not reapply visibility rules to {Failed} of {Count} libraries. Refresh the affected libraries.", failed, mappings.Count);
+                    else
+                        _logger.LogInformation("[Federation] Re-applied friends' per-user rules to {Count} libraries", mappings.Count);
                 }
-                catch (OperationCanceledException)
-                {
-                    // Jellyfin is shutting down.
-                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
                 catch (Exception ex)
                 {
                     _logger.LogWarning(ex, "[Federation] Re-applying friends' per-user rules failed");
                 }
                 finally
                 {
-                    _pendingVisibilityRefresh.TryRemove(serverId ?? string.Empty, out _);
+                    if (acquired) _syncLock.Release();
+                    else _pendingVisibilityRefresh.TryRemove(key, out _);
                 }
             });
             return true;
@@ -954,16 +942,17 @@ namespace Jellyfin.Plugin.Federation.Services
                 await ApplyVisibilityPoliciesAsync(config, cancellationToken).ConfigureAwait(false);
                 await DiscoverFriendsOfFriendsAsync(cancellationToken).ConfigureAwait(false);
 
-                await _cache.SaveAfterFullSyncAsync(
+                var committed = await _cache.SaveAfterFullSyncAsync(
                     Status,
                     allowRecovery: failedSources == 0
                         && _freshFlexSources is not { Count: > 0 }
                         && ReferenceEquals(config, Plugin.Instance?.Configuration),
                     cancellationToken: cancellationToken).ConfigureAwait(false);
 
-                var success = failedSources == 0;
+                var success = committed && failedSources == 0;
                 var message = $"Refreshed {totalItems} {(totalItems == 1 ? "item" : "items")} across {mappings.Count} {(mappings.Count == 1 ? "library" : "libraries")}";
-                if (!success) message += $". {failedSources} {(failedSources == 1 ? "source" : "sources")} failed. Check library status for details";
+                if (!committed) message += ". Catalog changes could not be saved. Check storage space and write permissions, then refresh again";
+                if (failedSources != 0) message += $". {failedSources} {(failedSources == 1 ? "source" : "sources")} failed. Check library status for details";
                 if (_freshFlexSources is { Count: > 0 })
                 {
                     message += $". Already current, skipped {_freshFlexSources.Count} fresh Flex {(_freshFlexSources.Count == 1 ? "source" : "sources")}";
@@ -1193,10 +1182,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 await ApplyVisibilityPoliciesAsync(config!, cancellationToken).ConfigureAwait(false);
-                await _cache.SaveAfterSelectedSyncAsync().ConfigureAwait(false);
-                var success = failedSources == 0;
+                var committed = await _cache.SaveAfterSelectedSyncAsync().ConfigureAwait(false);
+                var success = committed && failedSources == 0;
                 var serverMessage = $"Refreshed {total} {(total == 1 ? "item" : "items")} from {server.Name}";
-                if (!success) serverMessage += $". {failedSources} {(failedSources == 1 ? "source" : "sources")} failed. Check library status for details";
+                if (!committed) serverMessage += ". Catalog changes could not be saved. Check storage space and write permissions, then refresh again";
+                if (failedSources != 0) serverMessage += $". {failedSources} {(failedSources == 1 ? "source" : "sources")} failed. Check library status for details";
                 RecordSyncOutcome(success, serverMessage, total, failedSources);
                 return new SyncResult
                 {

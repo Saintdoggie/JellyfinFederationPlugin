@@ -125,6 +125,10 @@ namespace Jellyfin.Plugin.Federation.Services
 
         internal Func<string, HttpClient?>? LinkClientOverride { get; set; }
 
+        // The link is an optional shortcut for small playlists. Keep the rest
+        // of the fetch budget for the same owner's configured address.
+        internal TimeSpan PlaylistLinkWait { get; set; } = TimeSpan.FromSeconds(2);
+
         private HttpClient? LinkClient(string serverId)
         {
             if (LinkClientOverride != null)
@@ -244,7 +248,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
             else if (path.Kind == RemoteMediaKind.HlsSegment && FirstSegmentTiming.CompleteSegment(playSessionId) is { } firstSegmentMs)
             {
-                _logger.LogInformation("[Federation][timing] First handed-off segment for {ItemId} answered {Ms} ms after the master playlist", path.ItemId, firstSegmentMs);
+                _logger.LogInformation("[Federation][timing] First handed-off segment for {ItemId} requested {Ms} ms after the master playlist", path.ItemId, firstSegmentMs);
             }
             if (!path.FetchedByReceiver)
             {
@@ -1142,6 +1146,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     return made;
                 }
 
+                using var peerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                peerTimeout.CancelAfter(wait);
                 var link = LinkClient(handoff.ServerId);
                 HttpResponseMessage? viaLinkResponse = null;
                 byte[]? viaLinkBytes = null;
@@ -1149,8 +1155,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 {
                     if (!handoff.Current) return (null, StatusCodes.Status409Conflict);
                     using var linkRequest = Make(true);
-                    using var linkTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    linkTimeout.CancelAfter(wait);
+                    using var linkTimeout = CancellationTokenSource.CreateLinkedTokenSource(peerTimeout.Token);
+                    if (playlist && handoff.Kind is RemoteMediaKind.HlsMaster or RemoteMediaKind.HlsVariant)
+                        linkTimeout.CancelAfter(TimeSpan.FromTicks(Math.Min(PlaylistLinkWait.Ticks, wait.Ticks / 2)));
                     try
                     {
                         viaLinkResponse = await link.SendAsync(linkRequest, HttpCompletionOption.ResponseHeadersRead, linkTimeout.Token).ConfigureAwait(false);
@@ -1173,10 +1180,9 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
                 }
 
-                using var peerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                peerTimeout.CancelAfter(wait);
                 for (var attempt = 0; ; attempt++)
                 {
+                    if (viaLinkResponse == null) peerTimeout.Token.ThrowIfCancellationRequested();
                     // Recheck before a link fallback or a fresh connection. A failed
                     // request can outlive the friendship that issued this token.
                     if (!handoff.Current)
@@ -1196,6 +1202,20 @@ namespace Jellyfin.Plugin.Federation.Services
                         if (!handoff.Current) return (null, StatusCodes.Status409Conflict);
                         if (!response.IsSuccessStatusCode)
                         {
+                            // Jellyfin serves public status before its media
+                            // routes finish starting. Retry only the same master
+                            // and session within the original combined deadline.
+                            if (playlist && handoff.Kind == RemoteMediaKind.HlsMaster && attempt < 2
+                                && response.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable
+                                && !response.Headers.Contains("Retry-After")
+                                && !response.Headers.Contains(FriendDataLimits.RefusalHeader))
+                            {
+                                response.Dispose();
+                                viaLinkResponse = null;
+                                viaLinkBytes = null;
+                                await Task.Delay(attempt == 0 ? 450 : 1000, peerTimeout.Token).ConfigureAwait(false);
+                                continue;
+                            }
                             return (null, (int)response.StatusCode);
                         }
 
@@ -1230,7 +1250,8 @@ namespace Jellyfin.Plugin.Federation.Services
 
                         return (new FileContentResult(bytes, contentType), StatusCodes.Status200OK);
                     }
-                    catch (Exception ex) when (attempt == 0 && viaLinkResponse == null && ex is HttpRequestException or System.IO.IOException)
+                    catch (Exception ex) when (attempt == 0 && viaLinkResponse == null && !peerTimeout.IsCancellationRequested
+                        && ex is HttpRequestException or System.IO.IOException)
                     {
                         _logger.LogInformation("[Federation] {Server} handoff connection failed ({Error}); retrying on a fresh connection", handoff.ServerName, ex.GetType().Name);
                     }

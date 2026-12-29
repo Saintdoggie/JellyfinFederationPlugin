@@ -786,7 +786,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
         // Only the final save of a full run can vouch for the entire catalog. A zero
         // failure count alone misses disabled servers and unfinished mappings.
-        internal Task SaveAfterFullSyncAsync(FederationSyncStatus status, bool allowRecovery, CancellationToken cancellationToken = default)
+        internal Task<bool> SaveAfterFullSyncAsync(FederationSyncStatus status, bool allowRecovery, CancellationToken cancellationToken = default)
         {
             var recovered = false;
             if (_recoveryPending && allowRecovery && !cancellationToken.IsCancellationRequested
@@ -800,7 +800,7 @@ namespace Jellyfin.Plugin.Federation.Services
             return SaveSyncResultAsync(recovered);
         }
 
-        internal Task SaveAfterSelectedSyncAsync() => SaveSyncResultAsync(recovered: false);
+        internal Task<bool> SaveAfterSelectedSyncAsync() => SaveSyncResultAsync(recovered: false);
 
         // Keep the repair requirement across failed saves. An in-memory
         // fingerprint cannot vouch for a file which changed independently.
@@ -814,7 +814,7 @@ namespace Jellyfin.Plugin.Federation.Services
             }
         }
 
-        private Task SaveSyncResultAsync(bool recovered)
+        private Task<bool> SaveSyncResultAsync(bool recovered)
         {
             lock (_saveGate)
             {
@@ -827,10 +827,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 if (prior != null && !recovered && !_recoveryPending && !_hasProgress && !_closing
                     && prior.Revision == revision && prior.Splits == splits
                     && SaveClock.GetElapsedTime(prior.CheckedAt) < TimeSpan.FromDays(1))
-                    return Task.CompletedTask;
+                    return Task.FromResult(true);
 
                 _syncCommit = null;
-                if (WriteSnapshot(recovered) && !_hasProgress && !_recoveryPending
+                if (!WriteSnapshot(recovered)) return Task.FromResult(false);
+                if (!_hasProgress && !_recoveryPending
                     && !_closing && Stamp(_cacheFilePath) is { } file)
                 {
                     var delta = Stamp(ProgressPath);
@@ -838,7 +839,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         _syncCommit = new(revision, splits, SaveClock.GetTimestamp(), file, delta);
                 }
             }
-            return Task.CompletedTask;
+            return Task.FromResult(true);
         }
 
         /// <summary>Persists the cache to disk atomically, checking all mutable entries.</summary>
@@ -1602,10 +1603,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 var source = Sources.FirstOrDefault(s => s.ServerId == serverId && s.RemoteItemId == remoteItemId);
                 if (source != null)
                 {
-                    if (remoteItem.ImageTags?.TryGetValue(ImageType.Primary, out var sourcePrimaryTag) == true)
-                    {
-                        source.PrimaryImageTag = sourcePrimaryTag;
-                    }
+                    if (remoteItem.ImageTags != null)
+                        source.PrimaryImageTag = remoteItem.ImageTags.GetValueOrDefault(ImageType.Primary);
 
                     // Playback decisions must stay bound to the exact source. A
                     // deduplicated title can be a small H.264 copy on one server
@@ -1622,9 +1621,10 @@ namespace Jellyfin.Plugin.Federation.Services
                     source.RecoveryIdentity = PlaybackRecoveryIdentity.From(remoteItem, ItemType);
                     source.Container = mediaSource?.Container ?? remoteItem.Container ?? source.Container;
                     if (mediaSource?.Size is > 0) source.Size = mediaSource.Size;
-                    source.Bitrate = mediaSource?.Bitrate ?? remoteItem.MediaStreams?
-                        .Where(stream => stream.BitRate.HasValue)
-                        .Sum(stream => stream.BitRate!.Value) ?? source.Bitrate;
+                    var streamRate = remoteItem.MediaStreams?.Where(stream => stream.BitRate > 0)
+                        .Sum(stream => (long)stream.BitRate!.Value);
+                    if (mediaSource?.Bitrate is > 0) source.Bitrate = mediaSource.Bitrate;
+                    else if (streamRate > 0) source.Bitrate = (int)Math.Min(int.MaxValue, streamRate.Value);
                     // Zero means the peer could not determine a duration. Keep the
                     // last known duration for the client's playback timeline.
                     if (EditionIdentity.Duration(remoteItem) is > 0 and var duration)
@@ -1673,10 +1673,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 Metadata.Artists = remoteItem.Artists != null ? remoteItem.Artists.ToArray() : Metadata.Artists;
                 Metadata.OriginalTitle = remoteItem.OriginalTitle ?? Metadata.OriginalTitle;
                 Metadata.ProviderIds = remoteItem.ProviderIds ?? Metadata.ProviderIds;
-                if (remoteItem.ImageTags?.TryGetValue(ImageType.Primary, out var primaryImageTag) == true)
-                {
-                    Metadata.PrimaryImageTag = primaryImageTag;
-                }
+                if (remoteItem.ImageTags != null)
+                    Metadata.PrimaryImageTag = remoteItem.ImageTags.GetValueOrDefault(ImageType.Primary);
                 Metadata.People = remoteItem.People != null
                     ? remoteItem.People.Select(p => new FederatedPerson
                     {

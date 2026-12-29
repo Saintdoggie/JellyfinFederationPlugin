@@ -34,6 +34,22 @@ public sealed class SyncSaveTests : IDisposable
     }
 
     [Fact]
+    public async Task FullAndSelectedRefreshReportFailureUntilTheCatalogCanCommit()
+    {
+        var cache = Open();
+        Put(cache, "Original");
+        Assert.True(await cache.SaveAfterSelectedSyncAsync());
+        Put(cache, "New");
+        var blocked = Directory.CreateDirectory(FileName + ".tmp");
+        Assert.False(await cache.SaveAfterFullSyncAsync(new FederationSyncStatus(), false));
+        Assert.False(await cache.SaveAfterSelectedSyncAsync());
+        Assert.Equal("Original", Open().TryFindEntryByRemoteItemId(_id)!.Metadata.Name);
+        blocked.Delete();
+        Assert.True(await cache.SaveAfterFullSyncAsync(new FederationSyncStatus(), false));
+        Assert.Equal("New", Open().TryFindEntryByRemoteItemId(_id)!.Metadata.Name);
+    }
+
+    [Fact]
     public async Task OnlyCoordinatedCleanSavesSkipSerializationAndVerificationExpires()
     {
         var clock = new TestClock();
@@ -134,7 +150,7 @@ public sealed class SyncSaveTests : IDisposable
         await cache.SaveAfterSelectedSyncAsync();
         File.WriteAllText(FileName, "{}");
         var block = Directory.CreateDirectory(FileName + ".tmp");
-        if (mode == "sync") await cache.SaveAfterSelectedSyncAsync();
+        if (mode == "sync") Assert.False(await cache.SaveAfterSelectedSyncAsync());
         else if (mode == "manual") await cache.SaveAsync();
         else Assert.False(cache.SaveCheckpoint());
         Assert.Equal("{}", File.ReadAllText(FileName));

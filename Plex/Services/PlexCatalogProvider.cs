@@ -15,7 +15,7 @@ namespace Jellyfin.Plugin.Federation.Services
     /// (client reuse, translating Plex's library vocabulary into Jellyfin's),
     /// while the client owns the protocol.
     /// </summary>
-    public class PlexCatalogProvider : IExternalCatalogProvider
+    public class PlexCatalogProvider : IExternalCatalogProvider, IExternalPlaybackSource
     {
         // One HttpClient for every Plex server, rather than one per server or one
         // per call: a Plex library sync is many small requests in a row, and
@@ -190,6 +190,15 @@ namespace Jellyfin.Plugin.Federation.Services
             return client == null
                 ? Task.FromResult<double?>(null)
                 : client.MeasureBandwidthMbpsAsync(nativeId, cancellationToken);
+        }
+
+        /// <inheritdoc />
+        public Task<MediaBrowser.Model.Dto.MediaSourceInfo?> GetPlayableSourceAsync(RemoteServer server, string nativeId, CancellationToken cancellationToken)
+        {
+            var client = CreateClient(server);
+            return client == null
+                ? Task.FromResult<MediaBrowser.Model.Dto.MediaSourceInfo?>(null)
+                : client.GetPlayableSourceAsync(nativeId, cancellationToken);
         }
 
         public Task<MediaBrowser.Model.Dto.MediaSourceInfo?> GetMediaSourceAsync(RemoteServer server, string nativeId, CancellationToken cancellationToken)

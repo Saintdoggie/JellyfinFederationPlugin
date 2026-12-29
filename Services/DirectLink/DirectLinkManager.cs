@@ -924,6 +924,7 @@ namespace Jellyfin.Plugin.Federation.Services.DirectLink
 
         private async Task<(string Detail, bool Unsupported, TimeSpan? RetryAfter)?> ConnectAsync(RemoteServer server, Outbound state, CancellationToken cancellationToken)
         {
+            var binding = BorrowedViewer.Link(server);
             var client = _clients.GetClient(server);
             if (UtcNow() - state.CapabilityCheckedUtc > CapabilityRecheck || state.PeerVersion == 0)
             {
@@ -1050,8 +1051,10 @@ namespace Jellyfin.Plugin.Federation.Services.DirectLink
             link.StartCloseWatch();
             lock (state)
             {
-                if (!ReferenceEquals(_outbound.GetValueOrDefault(server.Id), state)
-                    || Eligibility(Plugin.Instance?.Configuration?.RemoteServers?.FirstOrDefault(s => s.Id == server.Id) ?? server, Plugin.Instance?.Configuration).State != DirectLinkState.Connecting)
+                var config = Plugin.Instance?.Configuration;
+                if (_shutdown.IsCancellationRequested || !ReferenceEquals(_outbound.GetValueOrDefault(server.Id), state)
+                    || config?.RemoteServers?.FirstOrDefault(s => s.Id == server.Id) is not { } active
+                    || BorrowedViewer.Link(active) != binding || Eligibility(active, config).State != DirectLinkState.Connecting)
                 {
                     // Removed or switched off while connecting.
                     state.Link = null;
@@ -1077,6 +1080,7 @@ namespace Jellyfin.Plugin.Federation.Services.DirectLink
                 _ =>
                 {
                     bool wasCurrent;
+                    bool stable = UtcNow() - link.ConnectedUtc >= StableLink;
                     lock (state)
                     {
                         wasCurrent = ReferenceEquals(state.Link, link);
@@ -1088,8 +1092,8 @@ namespace Jellyfin.Plugin.Federation.Services.DirectLink
                             state.Detail = state.LastError + " Using the friend's address meanwhile.";
                             // A link that stays up resets the back-off; one that keeps
                             // dropping backs off like a failure.
-                            state.Failures = UtcNow() - link.ConnectedUtc >= StableLink ? 1 : state.Failures + 1;
-                            state.NextAttemptUtc = UtcNow() + BackoffAfter(state.Failures);
+                            state.Failures = stable ? 0 : state.Failures + 1;
+                            state.NextAttemptUtc = UtcNow() + (stable ? RecoveryDelay : BackoffAfter(state.Failures));
                         }
                     }
 
@@ -1097,6 +1101,7 @@ namespace Jellyfin.Plugin.Federation.Services.DirectLink
                     {
                         _logger.LogInformation("[Federation] Direct link to {Friend} dropped ({Reason}); trying again later", server.Name, DirectLinkProtocol.RedactText(link.CloseReason));
                         _ = link.DisposeAsync().AsTask();
+                        if (stable) _ = RetryStableLinkAsync(serverId, state, binding);
                     }
                 },
                 CancellationToken.None,
@@ -1107,6 +1112,32 @@ namespace Jellyfin.Plugin.Federation.Services.DirectLink
             // A slow sample must not hold playback on the old tunnel for 20 seconds.
             _ = MeasureAndUpdateAsync(server, state, link, _shutdown.Token);
             return null;
+        }
+
+        // One prompt retry for a formerly stable path. Do not reset the
+        // failure budget for a flapping or never-connected peer.
+        internal static readonly TimeSpan RecoveryDelay = TimeSpan.FromSeconds(1);
+
+        private async Task RetryStableLinkAsync(string id, Outbound state, string binding)
+        {
+            var token = _shutdown.Token;
+            try
+            {
+                await Task.Delay(RecoveryDelay, token).ConfigureAwait(false);
+                var config = Plugin.Instance?.Configuration;
+                var friend = config?.RemoteServers?.FirstOrDefault(s => s.Id == id);
+                if (friend == null || BorrowedViewer.Link(friend) != binding
+                    || Eligibility(friend, config).State != DirectLinkState.Connecting) return;
+                lock (state)
+                {
+                    if (token.IsCancellationRequested || state.Busy || state.Link != null || state.Failures != 0
+                        || state.State != DirectLinkState.Failed || !ReferenceEquals(_outbound.GetValueOrDefault(id), state)) return;
+                    state.Busy = true;
+                }
+                await AttemptAsync(friend, state, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception ex) { _logger.LogDebug("[Federation] Retry deferred ({Type})", ex.GetType().Name); }
         }
 
         private async Task MeasureAndUpdateAsync(RemoteServer server, Outbound state, DirectLinkConnection link, CancellationToken cancellationToken)

@@ -290,6 +290,15 @@ internal static class PeerCatalogWire
     public static void CompactItem(JsonObject item)
     {
         Keep(item, ItemFields);
+        // Some Jellyfin imports only populate the file's tracks. Promote
+        // those before compacting, only when the file is unambiguous.
+        if (item["MediaStreams"] is not JsonArray { Count: > 0 }
+            && item["MediaSources"] is JsonArray { Count: 1 } versions
+            && versions[0] is JsonObject fileInfo && fileInfo["MediaStreams"] is JsonArray { Count: > 0 } tracks)
+        {
+            fileInfo.Remove("MediaStreams");
+            item["MediaStreams"] = tracks;
+        }
         KeepInEach(item["MediaSources"], MediaSourceFields);
         if (item["MediaSources"] is JsonArray files)
         {
@@ -310,6 +319,7 @@ internal static class PeerCatalogWire
             foreach (var stream in streams.OfType<JsonObject>())
             {
                 stream.Remove("Path");
+                stream.Remove("DeliveryUrl");
             }
         }
     }

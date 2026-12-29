@@ -187,6 +187,33 @@ public class BrowserPlaybackHeadersTests : IDisposable
         Assert.True(FederationRemoteTranscodeFilter.IsBrowser(xhr));
     }
 
+    [Fact]
+    public async Task InterruptedChecksAreRetriedAndConcurrentRequestsShareOneCheck()
+    {
+        var server = Server();
+        var now = DateTime.UtcNow;
+        BrowserPlaybackHeaders.UtcNow = () => now;
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int count = 0;
+        BrowserPlaybackHeaders.Send = async (_, ct) =>
+        {
+            Interlocked.Increment(ref count);
+            await pending.Task.WaitAsync(ct);
+            throw new HttpRequestException();
+        };
+        var play = BrowserPlaybackHeaders.CheckAsync(server, Peer, Player, null);
+        var seek = BrowserPlaybackHeaders.CheckAsync(server, Peer, Player, null);
+        Assert.Same(play, seek);
+        pending.SetResult();
+        Assert.False((await play).Complete);
+        Assert.Equal(4, count);
+        now += BrowserPlaybackHeaders.ProblemFor + TimeSpan.FromSeconds(1);
+        var healthy = new FakeFriend();
+        BrowserPlaybackHeaders.Send = healthy.SendAsync;
+        Assert.True((await BrowserPlaybackHeaders.CheckAsync(server, Peer, Player, null)).Complete);
+        Assert.Equal(4, healthy.Calls);
+    }
+
     private static RemoteServer Server() => new() { Id = Guid.NewGuid().ToString(), Name = "flix", Url = Peer };
 
     /// <summary>A friend behind a proxy: the plugin's CORS headers plus whatever the proxy adds.</summary>

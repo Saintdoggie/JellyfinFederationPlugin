@@ -40,6 +40,9 @@ namespace Jellyfin.Plugin.Federation.Services
         internal Func<IReadOnlyCollection<LocalMovieChange>, Task<IReadOnlyList<LocalMovieChange>>>? LocalMoviesReady { get; set; }
         private DateTime? _firstChangeUtc;
         private Timer? _timer;
+        private CancellationTokenSource? _lifetime;
+        private readonly SemaphoreSlim _outgoing = new(4, 4);
+        internal TimeSpan NoticeTimeout { get; set; } = TimeSpan.FromSeconds(8);
         private bool _started;
 
         public FederationChangeNotifier(
@@ -68,7 +71,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 _started = true;
-                _timer = new Timer(_ => _ = FlushSafelyAsync(), null, Timeout.Infinite, Timeout.Infinite);
+                _lifetime = new CancellationTokenSource();
+                var token = _lifetime.Token;
+                _timer = new Timer(_ => _ = FlushSafelyAsync(token), null, Timeout.Infinite, Timeout.Infinite);
             }
 
             _libraryManager.ItemAdded += OnItemAdded;
@@ -81,12 +86,18 @@ namespace Jellyfin.Plugin.Federation.Services
             _libraryManager.ItemAdded -= OnItemAdded;
             _libraryManager.ItemUpdated -= OnItemUpdated;
             _libraryManager.ItemRemoved -= OnItemRemoved;
+            CancellationTokenSource? lifetime;
             lock (_sync)
             {
                 _timer?.Dispose();
                 _timer = null;
                 _started = false;
+                lifetime = _lifetime;
+                _lifetime = null;
             }
+
+            lifetime?.Cancel();
+            lifetime?.Dispose();
         }
 
         private void OnItemAdded(object? sender, ItemChangeEventArgs e) => Record(e.Item, removed: false);
@@ -157,15 +168,16 @@ namespace Jellyfin.Plugin.Federation.Services
         private static bool IsShareableCatalogItem(BaseItem? item)
             => item != null
                 && (item is Video || item is Audio || item is Series || item is Season || item is MusicAlbum)
-                && !FederationLibraryManager.IsIneligibleForOutgoingShare(item)
-                && !FederationDownloadService.IsDownloadedFilePath(item.Path);
+                && !FederationLibraryManager.IsIneligibleForOutgoingShare(item);
 
-        private async Task FlushSafelyAsync()
+        private async Task FlushSafelyAsync(CancellationToken token)
         {
             try
             {
-                await FlushAsync(CancellationToken.None).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                await FlushAsync(token).ConfigureAwait(false);
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "[Federation] Could not send change notices to friends");
@@ -232,19 +244,34 @@ namespace Jellyfin.Plugin.Federation.Services
                     && (s.ShareAllLibraries || (s.SharedLibraryFolderIds?.Count ?? 0) > 0))
                 .ToList();
             var told = 0;
-            foreach (var friend in friends)
+            // The metadata client normally allows long imports. A notice is
+            // tiny and optional. Bound it separately and isolate each failure.
+            async Task SendAsync(RemoteServer friend)
             {
-                if (!removedOrMany && !changed.Any(id => _peerAccess.IsItemVisible(friend, null, id)))
+                await _outgoing.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
                 {
-                    continue;
-                }
+                    var current = Plugin.Instance?.Configuration?.RemoteServers?.Find(s => s.Id == friend.Id);
+                    if (!ReferenceEquals(current, friend) || !friend.Enabled || friend.Kind != ServerKind.Jellyfin
+                        || string.IsNullOrEmpty(friend.ApiKey)
+                        || (!friend.ShareAllLibraries && !(friend.SharedLibraryFolderIds?.Count > 0))) return;
+                    if (!removedOrMany && !changed.Any(id => _peerAccess.IsItemVisible(friend, null, id))) return;
 
-                var client = _clientFactory.GetClient(friend);
-                if (client != null && await client.NotifyCatalogChangedAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    told++;
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    timeout.CancelAfter(NoticeTimeout);
+                    var client = _clientFactory.GetClient(friend);
+                    if (client != null && await client.NotifyCatalogChangedAsync(timeout.Token).ConfigureAwait(false))
+                        Interlocked.Increment(ref told);
                 }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug("[Federation] Catalog notice to {Friend} deferred until the next sync ({Reason})", friend.Name, ex.GetType().Name);
+                }
+                finally { _outgoing.Release(); }
             }
+
+            await Task.WhenAll(friends.Select(SendAsync)).ConfigureAwait(false);
 
             if (told > 0)
             {

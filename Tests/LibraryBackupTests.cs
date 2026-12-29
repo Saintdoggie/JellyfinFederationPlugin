@@ -417,6 +417,27 @@ public sealed class LibraryBackupTests : IDisposable
     }
 
     [Fact]
+    public void FullPageChecksLocalCopiesOnceAndVerifiesAgainBeforeTransfer()
+    {
+        Synced();
+        for (int i = 0; i < 31; i++)
+            _cache.UpsertRaw("Features", _peer.Id, Guid.NewGuid(), new BaseItemDto
+            {
+                Name = "Movie " + i, RunTimeTicks = 200000000, ProviderIds = new() { ["Tmdb"] = (100000 + i).ToString() }
+            }, 0, "Movie");
+        var local = new Movie { ProviderIds = new() { ["Tmdb"] = "100005" } };
+        _library.Setup(l => l.GetItemList(It.IsAny<InternalItemsQuery>())).Returns(new BaseItem[] { local });
+        var catalog = Catalog();
+        var page = catalog.Page(_peer, _admin, null, 0);
+        Assert.Equal(32, page.Length);
+        Assert.Contains("Movie 5", Assert.Single(page, row => row.Duplicate).Label);
+        _library.Verify(l => l.GetItemList(It.IsAny<InternalItemsQuery>()), Times.Once);
+        var selected = page.First(row => !row.Duplicate);
+        Assert.False(catalog.Current(_peer, _admin, selected, true));
+        _library.Verify(l => l.GetItemList(It.IsAny<InternalItemsQuery>()), Times.Exactly(2));
+    }
+
+    [Fact]
     public void PreviewChecksKnownCopiesMappingAndIncomingPolicyWithoutMovingFiles()
     {
         var entry = Synced();

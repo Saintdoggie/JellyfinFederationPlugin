@@ -622,6 +622,44 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
 
         // ------------------------------------------------------------------ links
 
+        // Only an already confirmed friendship may wait for its own connection.
+        // The normal HTTP connect hook and viewer guard recheck access on retry.
+        internal async Task<bool> WaitForReconnectAsync(string serverId, string url, CancellationToken token)
+        {
+            if (!_friends.TryGetValue(serverId, out var runtime)
+                || ActiveFriend(serverId) is not { PairSafetyConfirmed: true, PairPeerConfirmed: true } friend
+                || runtime.Link is { IsClosed: false }
+                || !Uri.TryCreate(url, UriKind.Absolute, out var target)
+                || target.GetLeftPart(UriPartial.Authority) != FederationHttp.PairUrl(runtime.PairingId)
+                || friend.PairingId != FederationHttp.FormatPairingId(runtime.PairingId)) return false;
+
+            if (friend.PairLastConnectedUtc == null) return false;
+            runtime.WakeForPlayback();
+            var changed = await runtime.Reconnect.WaitAsync(() => runtime.Link is { IsClosed: false },
+                TimeSpan.FromSeconds(4), token).ConfigureAwait(false);
+            return changed && _friends.TryGetValue(serverId, out var current) && current == runtime
+                && ActiveFriend(serverId) is { PairSafetyConfirmed: true, PairPeerConfirmed: true };
+        }
+
+        // No polling, extra dials or per-stream reconnect loops. Subscribe
+        // before checking the link so a concurrent notification cannot be lost.
+        internal sealed class ReconnectSignal
+        {
+            private TaskCompletionSource<bool> _next = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            internal void Notify(bool connected)
+                => Interlocked.Exchange(ref _next, new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult(connected);
+
+            internal async Task<bool> WaitAsync(Func<bool> connected, TimeSpan budget, CancellationToken token)
+            {
+                var ready = Volatile.Read(ref _next).Task;
+                token.ThrowIfCancellationRequested();
+                if (connected()) return true;
+                try { return await ready.WaitAsync(budget, token).ConfigureAwait(false); }
+                catch (TimeoutException) { return false; }
+            }
+        }
+
         private async ValueTask<Stream> OpenLinkStreamAsync(IPAddress address, CancellationToken cancellationToken)
         {
             var id = FederationHttp.PairingIdOf(address);
@@ -1287,6 +1325,11 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
 
             public byte Role { get; }
 
+            private PairPort? _retrying;
+            public void WakeForPlayback() => Volatile.Read(ref _retrying)?.WakeForPlayback();
+
+            public ReconnectSignal Reconnect { get; } = new();
+
             public DirectLinkConnection? Link { get; private set; }
 
             public string State { get; private set; } = "connecting";
@@ -1317,6 +1360,7 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                     await _loop.ConfigureAwait(false);
                 }
 
+                Reconnect.Notify(false);
                 if (Link != null)
                 {
                     await Link.DisposeAsync().ConfigureAwait(false);
@@ -1351,7 +1395,12 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                             Detail = LastConnectedUtc == null ? "Looking for the friend…" : "The link dropped; looking for the friend again…";
                             var started = DateTime.UtcNow;
                             var everConnected = LastConnectedUtc != null || Config?.RemoteServers.FirstOrDefault(s => s.Id == FriendId)?.PairLastConnectedUtc != null;
-                            path = await port.PunchAsync(Targets, round => Schedule(round, DateTime.UtcNow - started, everConnected), cancellationToken).ConfigureAwait(false);
+                            if (everConnected) Volatile.Write(ref _retrying, port);
+                            try
+                            {
+                                path = await port.PunchAsync(Targets, round => Schedule(round, DateTime.UtcNow - started, everConnected), cancellationToken).ConfigureAwait(false);
+                            }
+                            finally { Volatile.Write(ref _retrying, null); }
                         }
                         catch
                         {
@@ -1423,6 +1472,7 @@ namespace Jellyfin.Plugin.Federation.Services.Pairing
                             }
 
                             Link = link;
+                            Reconnect.Notify(true);
                             LastConnectedUtc = DateTime.UtcNow;
                             failures = 0;
                             await _owner.OnLinkUpAsync(this, link).ConfigureAwait(false);

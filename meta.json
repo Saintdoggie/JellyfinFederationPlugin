@@ -5,9 +5,9 @@
   "overview": "The Jellyfin Federation Plugin allows you to create a unified media library by aggregating content from multiple remote Jellyfin servers. Stream content from any server without file synchronization.",
   "owner": "Angablade",
   "category": "General",
-  "version": "2.0.0.0",
-  "changelog": "A slow second copy can no longer hold up eligible Android starts. The web player can retry a missing segment while queued video plays. Relay retries check the file and requested range, and paired friends reconnect sooner after a network interruption. Large unchanged catalogs need fewer checks. Sync protects saved listings and Continue Watching when a local copy arrives. Basic keeps four switches and Advanced keeps the full controls. Restart Jellyfin after installing. Existing friends and settings carry over. Pairing remains an opt-in Linux beta.",
+  "version": "2.1.0.0",
+  "changelog": "Smoother starts and seeks in Jellyfin apps, earlier recovery on interrupted originals, and faster reconnects for confirmed friends. Improves 4K source selection, missing movie covers, server linking and sharing. Keeps previous settings and flags unsaved catalog changes. Old replacement downloads stay paused.",
   "targetAbi": "12.0.0.0",
-  "timestamp": "2026-12-29T15:23:06Z",
+  "timestamp": "2026-12-29T20:31:10Z",
   "imageUrl": "https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/logo.png"
 }

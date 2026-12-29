@@ -428,7 +428,15 @@ namespace Jellyfin.Plugin.Federation.Services
         // something that needs to survive a restart, and keeping it out of the
         // saved config means a discovered-but-unfriended server's address never
         // ends up written to disk.
-        private static readonly ConcurrentDictionary<string, DiscoveredServer> DiscoveredServersCache = new(StringComparer.OrdinalIgnoreCase);
+        private static DiscoveredServer[] _discoveries = [];
+        private static readonly object DiscoveryGate = new();
+        private static long _discoveryGeneration;
+        internal TimeSpan DiscoveryTimeout { get; set; } = TimeSpan.FromSeconds(6);
+
+        private static bool CanIntroduce(RemoteServer server)
+            => server.Enabled && server.Kind == ServerKind.Jellyfin && !server.IsThroughLink
+                && !server.Paired && ConfigValidator.IsValidServerUrl(server.Url) && FriendPrivacyPolicy.Active(server);
+
 
         /// <summary>
         /// Admin-triggered: asks every current friend who their other friends are,
@@ -442,80 +450,74 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             var config = Plugin.Instance!.Configuration;
             var localUrl = (ResolveLocalUrl() ?? string.Empty).TrimEnd('/');
-            var found = 0;
-
-            // Discovery is a Jellyfin Federation protocol call. Plex sources do
-            // not implement Peer/Friends, and Companion entries are receivers with
-            // no address at all. Trying to construct a client for the latter threw
-            // UriFormatException before the per-friend try/catch and surfaced to
-            // the browser as the plain text "Error processing request" response.
-            foreach (var friend in config.RemoteServers.Where(s =>
-                         s.Enabled
-                         && s.Kind == ServerKind.Jellyfin
-                         && !s.IsThroughLink
-                         && ConfigValidator.IsValidServerUrl(s.Url)).ToList())
+            cancellationToken.ThrowIfCancellationRequested();
+            long generation;
+            lock (DiscoveryGate) generation = ++_discoveryGeneration;
+            var friends = config.RemoteServers.Where(CanIntroduce)
+                .Select(s => (Peer: s, Binding: BorrowedViewer.Link(s))).ToArray();
+            var replies = new List<FriendListEntry>?[friends.Length];
+            // One shared budget. Only configured friends are queried, never
+            // the suggested addresses. A slow friend cannot delay the others.
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(DiscoveryTimeout);
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                List<FriendListEntry>? entries;
-                try
-                {
-                    var client = _clientFactory.GetClient(friend);
-                    entries = await client.GetFriendsListAsync(cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogDebug(ex, "[Federation] Discovery lookup failed for {Server} (non-fatal)", friend.Name);
-                    continue;
-                }
-
-                if (entries == null)
-                {
-                    continue;
-                }
-
-                // This friend answered: what it no longer lists (unshared, or
-                // friends-of-friends turned off) disappears here too.
-                foreach (var stale in DiscoveredServersCache.Where(kv => kv.Value.DiscoveredViaFriendId == friend.Id).Select(kv => kv.Key).ToList())
-                {
-                    DiscoveredServersCache.TryRemove(stale, out _);
-                }
-
-                foreach (var entry in entries)
-                {
-                    if (found >= 500 || string.IsNullOrEmpty(entry.Url) || !ConfigValidator.IsValidServerUrl(entry.Url))
+                await Parallel.ForEachAsync(Enumerable.Range(0, friends.Length),
+                    new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = deadline.Token },
+                    async (i, stop) =>
                     {
+                        var (peer, binding) = friends[i];
+                        if (!CanIntroduce(peer) || binding != BorrowedViewer.Link(peer)) return;
+                        try
+                        {
+                            var reply = await _clientFactory.GetClient(peer).GetFriendsListAsync(stop).ConfigureAwait(false);
+                            if (!stop.IsCancellationRequested) replies[i] = reply;
+                        }
+                        catch (Exception ex) when (!stop.IsCancellationRequested)
+                        {
+                            _logger.LogDebug("[Federation] Introduction lookup deferred ({Type})", ex.GetType().Name);
+                        }
+                    }).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
+            cancellationToken.ThrowIfCancellationRequested();
+
+            lock (DiscoveryGate)
+            {
+                if (_discoveryGeneration != generation || Plugin.Instance?.Configuration != config)
+                    return SearchDiscoveredServers(null).Count;
+                var previous = _discoveries.ToLookup(s => s.DiscoveredViaFriendId);
+                var results = new Dictionary<string, DiscoveredServer>(StringComparer.OrdinalIgnoreCase);
+                var now = DateTime.UtcNow;
+                for (var i = 0; i < friends.Length && results.Count < 500; i++)
+                {
+                    var (friend, binding) = friends[i];
+                    if (!config.RemoteServers.Contains(friend) || !CanIntroduce(friend) || binding != BorrowedViewer.Link(friend)) continue;
+                    if (replies[i] is not { } entries)
+                    {
+                        foreach (var old in previous[friend.Id])
+                            if (old.IntroducerBinding == binding && old.LastSeenUtc > now.AddHours(-24) && results.Count < 500)
+                                results.TryAdd(old.Url, old);
                         continue;
                     }
-
-                    var normalizedUrl = entry.Url.TrimEnd('/');
-                    if ((!string.IsNullOrEmpty(localUrl) && string.Equals(normalizedUrl, localUrl, StringComparison.OrdinalIgnoreCase))
-                        || AlreadyKnown(config, normalizedUrl)
-                        || !IsAutoIntroducibleUrl(normalizedUrl))
+                    foreach (var entry in entries)
                     {
-                        continue;
+                        if (results.Count >= 500) break;
+                        if (string.IsNullOrWhiteSpace(entry?.Url) || entry.Url.Length > 2048 || !ConfigValidator.IsValidServerUrl(entry.Url)) continue;
+                        var url = entry.Url.TrimEnd('/');
+                        if (string.Equals(url, localUrl, StringComparison.OrdinalIgnoreCase)
+                            || AlreadyKnown(config, url) || !IsAutoIntroducibleUrl(url)) continue;
+                        results[url] = new DiscoveredServer
+                        {
+                            Name = TrimTo(entry.Name, 200) ?? url, Url = url,
+                            DiscoveredViaFriendName = friend.Name, DiscoveredViaFriendId = friend.Id,
+                            IntroducerBinding = binding, LastSeenUtc = now
+                        };
                     }
-
-                    DiscoveredServersCache[normalizedUrl] = new DiscoveredServer
-                    {
-                        Name = TrimTo(entry.Name, 200) ?? normalizedUrl,
-                        Url = normalizedUrl,
-                        DiscoveredViaFriendName = friend.Name,
-                        DiscoveredViaFriendId = friend.Id,
-                        LastSeenUtc = DateTime.UtcNow
-                    };
-                    found++;
                 }
+                Volatile.Write(ref _discoveries, results.Values.ToArray());
+                return results.Count;
             }
-
-            // Servers found through a friend that was removed or switched off.
-            var askable = config.RemoteServers.Where(s => s.Enabled && s.Kind == ServerKind.Jellyfin).Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
-            foreach (var orphan in DiscoveredServersCache.Where(kv => !askable.Contains(kv.Value.DiscoveredViaFriendId)).Select(kv => kv.Key).ToList())
-            {
-                DiscoveredServersCache.TryRemove(orphan, out _);
-            }
-
-            return found;
         }
 
         /// <summary>
@@ -524,7 +526,11 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public IReadOnlyList<DiscoveredServer> SearchDiscoveredServers(string? query)
         {
-            IEnumerable<DiscoveredServer> results = DiscoveredServersCache.Values;
+            var allowed = (Plugin.Instance?.Configuration.RemoteServers ?? []).Where(CanIntroduce)
+                .Select(s => (s.Id, Binding: BorrowedViewer.Link(s))).ToHashSet();
+            var cutoff = DateTime.UtcNow.AddHours(-24);
+            IEnumerable<DiscoveredServer> results = Volatile.Read(ref _discoveries)
+                .Where(s => s.LastSeenUtc > cutoff && allowed.Contains((s.DiscoveredViaFriendId, s.IntroducerBinding)));
             if (!string.IsNullOrWhiteSpace(query))
             {
                 results = results.Where(s =>
@@ -2619,6 +2625,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <summary>Gets or sets the id of the friend that listed this server (not sent to the browser).</summary>
         [System.Text.Json.Serialization.JsonIgnore]
         public string DiscoveredViaFriendId { get; set; } = string.Empty;
+        internal string IntroducerBinding { get; init; } = string.Empty;
     }
 
     public enum RemoteUserRulesUpdateResult

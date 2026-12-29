@@ -88,6 +88,60 @@ public sealed class EditionArtworkTests : IDisposable
         Assert.True(Score("MusicAlbum", 1) < Score("MusicAlbum", .7));
     }
 
+    [Theory]
+    [InlineData("Northern.Lights.2023.2160p.WEB-DL.HEVC.mkv", 2023, 0, true)]
+    [InlineData("Norhtern Lights", 2023, 3, true)]
+    [InlineData("Northen Lights", 2023, 3, true)]
+    [InlineData("Northern Lights", 2024, 0, false)]
+    [InlineData("Northern Lights 2", 2023, 0, false)]
+    [InlineData("Northern Lights Extended Cut", 2023, 0, false)]
+    [InlineData("Northern Lights", 2023, 6, false)]
+    [InlineData("Northern Lights", 0, 0, false)]
+    [InlineData("Northern.Lights.2024.2160p.mkv", 2023, 0, false)]
+    public async Task CoverMatchNeverChangesThePlaybackSource(string title, int year, int delta, bool expected)
+    {
+        var runtime = TimeSpan.FromMinutes(114).Ticks;
+        _entry.Metadata.Name = "Northern Lights";
+        _entry.Metadata.ProviderIds = new() { ["Tmdb"] = "1324" };
+        _entry.Metadata.ProductionYear = 2023;
+        _entry.Metadata.RunTimeTicks = runtime;
+        var peer = new RemoteServer { Id = "raw", Enabled = true, Url = "https://raw.invalid" };
+        _plugin.Configuration.RemoteServers.Add(peer);
+        var id = Guid.NewGuid();
+        var raw = _cache.UpsertRaw("Films", peer.Id, id, new BaseItemDto
+            { Name = title, ProductionYear = year, RunTimeTicks = runtime + delta * TimeSpan.TicksPerSecond }, 1, "Movie");
+        _movie.ProviderIds["FederationKey"] = raw.Key;
+        var candidates = new MoviePosterIndex([raw, _entry]);
+        Assert.Equal(expected, candidates.Match(raw) == _entry);
+        await _service.SyncPrimaryImageAsync(_movie, raw, candidates, default);
+        var marker = _movie.GetProviderId(FederationArtworkService.PrimaryImageTagProviderId);
+        if (expected) Assert.StartsWith("matched:a:", marker);
+        else Assert.Equal("placeholder:1", marker);
+        Assert.Equal(id, Assert.Single(_cache.GetEntryByKey(raw.Key)!.GetSourcesSnapshot()).RemoteItemId);
+        Assert.Equal(raw.Key, _movie.GetProviderId("FederationKey"));
+        Assert.Equal(title, raw.Metadata.Name);
+    }
+
+    [Fact]
+    public async Task AmbiguousAndRevokedArtCannotBeBorrowed()
+    {
+        var data = _entry.Metadata;
+        data.Name = "Northern Lights";
+        data.ProviderIds = new() { ["Tmdb"] = "1324" };
+        data.ProductionYear = 2023;
+        data.RunTimeTicks = TimeSpan.FromMinutes(110).Ticks;
+        var raw = _cache.UpsertRaw("Films", "raw", Guid.NewGuid(), new BaseItemDto
+            { Name = "Northen Lights", ProductionYear = 2023, RunTimeTicks = data.RunTimeTicks }, 1, "Movie");
+        _plugin.Configuration.RemoteServers.Add(new RemoteServer { Id = "raw", Enabled = true, Url = "https://raw.invalid" });
+        _movie.ProviderIds["FederationKey"] = raw.Key;
+        var duplicate = _entry.Snapshot();
+        Assert.Null(new MoviePosterIndex([_entry, duplicate]).Match(raw));
+        _catalog.Setup(c => c.GetPrimaryImageResponseAsync(_first, "a", It.IsAny<CancellationToken>()))
+            .Callback(() => Block(_first)).ReturnsAsync(Poster);
+        await _service.SyncPrimaryImageAsync(_movie, raw, new MoviePosterIndex([_entry]), default);
+        Assert.Equal("placeholder:1", _movie.GetProviderId(FederationArtworkService.PrimaryImageTagProviderId));
+    }
+
     [Fact]
     public async Task PersonalPosterIsNotReplacedOrProbed()
     {

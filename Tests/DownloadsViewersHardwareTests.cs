@@ -14,6 +14,7 @@ namespace Jellyfin.Plugin.Federation.Tests;
 /// 0.0.190: where server downloads land, how friends' viewers are reported and
 /// shown, and the hardware-based choice of who converts a friend's title.
 /// </summary>
+[Collection("PluginInstance")]
 public class DownloadsViewersHardwareTests
 {
     private const string PluginData = "/config/plugins/Jellyfin.Plugin.Federation";
@@ -195,6 +196,7 @@ public class DownloadsViewersHardwareTests
         {
             DownloadedFileRegistry.StorePathOverride = null;
             DownloadedFileRegistry.Reset();
+            File.Delete(store + ".origins");
             if (File.Exists(store))
             {
                 File.Delete(store);

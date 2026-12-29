@@ -138,3 +138,61 @@ test('unrelated settings autosaves never echo stale shares or friend introductio
     assert.doesNotMatch(html, /AllowFriendsOfFriends: q\(/);
     window.close();
 });
+
+test('edits during a sharing save send one trailing snapshot with the new revision', async t => {
+    const { window: w } = setup(); t.after(() => w.close());
+    const a = html.indexOf('function saveSharing(serverId)');
+    const b = html.indexOf('function showRemoteTranscodeStatus', a);
+    const draft = { SharingRevision: 'r1', ShareAll: false, FolderIds: ['movies'], ExcludedItems: [] };
+    w.pendingSharing = { peer: draft };
+    w.setSharingStatus = () => {};
+    let refreshes = 0;
+    w.loadConfiguration = () => { refreshes++; };
+    const posted = [], finish = [];
+    w.fedFetch = (url, options) => new Promise(resolve => {
+        posted.push(JSON.parse(options.body));
+        finish.push(revision => resolve({ status: 200, ok: true, data: { success: true, sharingRevision: revision } }));
+    });
+    w.eval(html.slice(a, b) + '\nwindow.save = saveSharing;');
+    const saved = w.save('peer');
+    draft.FolderIds.push('shows');
+    w.save('peer');
+    draft.ExcludedItems.push({ id: 'excluded' });
+    w.save('peer');
+    assert.equal(posted.length, 1);
+    finish[0]('r2');
+    await settle();
+    assert.equal(refreshes, 0);
+    assert.deepEqual(posted[1], { SharingRevision: 'r2', ShareAll: false, FolderIds: ['movies', 'shows'], ExcludedItemIds: ['excluded'] });
+    finish[1]('r3');
+    await saved;
+    w.save('peer');
+    assert.equal(posted.length, 2);
+    assert.equal(refreshes, 1);
+    assert.equal(draft.SharingRevision, 'r3');
+});
+
+test('an open sharing panel resolves saved IDs once and treats titles as text', async t => {
+    const { window: w } = setup(); t.after(() => w.close());
+    const a = html.indexOf('function resolveExcludedNames(');
+    const b = html.indexOf('function renderSharingBlock(', a);
+    const tag = '<em>title</em>';
+    const node = w.document.createElement('span');
+    w.q = () => node;
+    w.cssEscape = s => s;
+    const draft = { ExcludedItems: [{ id: library, name: library }, { id: 'removed', name: 'removed' }] };
+    w.pendingSharing = { peer: draft };
+    let requests = 0;
+    w.fedFetch = async url => {
+        requests++;
+        assert.ok(url.includes('Ids=' + library.replaceAll('-', '')));
+        return { ok: true, data: { Items: [{ Id: library, Name: tag, ProductionYear: 2025 }] } };
+    };
+    w.eval(html.slice(a, b) + '\nwindow.resolveNames = resolveExcludedNames;');
+    await w.resolveNames('peer', draft);
+    await w.resolveNames('peer', draft);
+    assert.equal(node.textContent, tag + ' (2025)');
+    assert.equal(node.querySelector('em'), null);
+    assert.equal(draft.ExcludedItems[1].name, 'removed');
+    assert.equal(requests, 1);
+});

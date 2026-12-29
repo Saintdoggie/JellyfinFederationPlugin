@@ -907,33 +907,19 @@ namespace Jellyfin.Plugin.Federation.Services
                 if (_artworkService != null && artworkCandidates.Count > 0)
                 {
                     var artworkUpdated = new List<BaseItem>();
-                    // A first run can backfill hundreds of Plex posters. Keep a
-                    // small bound so this remains much faster than serial WAN
-                    // downloads without flooding the friend's server or SQLite.
-                    using var gate = new SemaphoreSlim(4);
-                    var artworkTasks = artworkCandidates.Select(async candidate =>
-                    {
-                        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-                        try
+                    var covers = dedupKeys.Count > 0 && artworkCandidates.Any(c => MoviePosterIndex.NeedsMatch(c.Entry))
+                        ? new MoviePosterIndex(artworkCandidates.Select(c => c.Entry)) : null;
+                    // Only allocate workers for active downloads. A slow batch
+                    // must not create a waiting task for every title in a library.
+                    await Parallel.ForEachAsync(artworkCandidates,
+                        new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = cancellationToken },
+                        async (candidate, token) =>
                         {
-                            if (await _artworkService.SyncPrimaryImageAsync(
-                                candidate.Item,
-                                candidate.Entry,
-                                cancellationToken).ConfigureAwait(false))
+                            if (await _artworkService.SyncPrimaryImageAsync(candidate.Item, candidate.Entry, covers, token).ConfigureAwait(false))
                             {
-                                lock (artworkUpdated)
-                                {
-                                    artworkUpdated.Add(candidate.Item);
-                                }
+                                lock (artworkUpdated) artworkUpdated.Add(candidate.Item);
                             }
-                        }
-                        finally
-                        {
-                            gate.Release();
-                        }
-                    });
-
-                    await Task.WhenAll(artworkTasks).ConfigureAwait(false);
+                        }).ConfigureAwait(false);
                     if (artworkUpdated.Count > 0)
                     {
                         await _libraryManager.UpdateItemsAsync(

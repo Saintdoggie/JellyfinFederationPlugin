@@ -105,18 +105,46 @@ namespace Jellyfin.Plugin.Federation.Services
             => context != null && context.Items.TryGetValue(SourceKey, out var value) ? value as string : null;
 
         // An explicit playback start may have a bounded wait for duplicate
-        // copies. Enumeration, resumes and track/quality overrides need the
-        // entire set. Keep this opt-in request state separate from the profile.
+        // copies. Keep resumes distinct until the provider verifies a prior
+        // play of the exact file. Track overrides always use full negotiation.
+        private static readonly object ResumeStartKey = new();
+        private static readonly object DirectStreamKey = new();
+        private static readonly object RateKey = new();
+        private static readonly long? DefaultProfileRate = new DeviceProfile().MaxStreamingBitrate;
+
+        // A rate limit still matters on a resume or an explicit track choice
+        // even though those requests may not use the fast-start shortcut.
+        internal static double? BitrateMbps(HttpContext? context)
+        {
+            long? rate = Get(context)?.MaxStreamingBitrate;
+            if (rate is not > 0) rate = null;
+            if (context?.Items.TryGetValue(RateKey, out var raw) == true && raw is long requested)
+                rate = Math.Min(rate ?? long.MaxValue, requested);
+            else if (rate == DefaultProfileRate)
+                // Jellyfin populates its default even on a codec-only profile.
+                // Do not turn an omitted request limit into a new 8 Mbps cap.
+                return null;
+            return rate / 1_000_000d;
+        }
+        internal static (long Limit, long Position)? ResumeStart(HttpContext? context)
+            => context != null && context.Items.TryGetValue(ResumeStartKey, out var start)
+                ? start as (long, long)? : null;
+        internal static bool AllowsDirectStream(HttpContext? context)
+            => context != null && context.Items.ContainsKey(DirectStreamKey);
+
         internal static long? StartBitrateLimit(HttpContext? context)
             => context != null && context.Items.TryGetValue(StartKey, out var limit) ? limit as long? : null;
 
-        private static bool IsFreshStart(ActionExecutingContext action, object body, out long limit)
+        private static bool IsPlaybackStart(ActionExecutingContext action, object body, out long limit, out long position)
         {
             limit = long.MaxValue;
+            position = 0;
+            long? start = null;
+            bool? stream = null;
             var query = action.HttpContext.Request.Query;
             var playing = false;
             foreach (var name in new[] { "IsPlayback", "StartTimeTicks", "AudioStreamIndex", "SubtitleStreamIndex",
-                "MaxStreamingBitrate", "EnableDirectPlay", "LiveStreamId" })
+                "MaxStreamingBitrate", "EnableDirectPlay", "EnableDirectStream", "LiveStreamId" })
             {
                 action.ActionArguments.TryGetValue(char.ToLowerInvariant(name[0]) + name[1..], out var argument);
                 foreach (var raw in new[] { body.GetType().GetProperty(name)?.GetValue(body), argument, query[name].ToString() })
@@ -136,10 +164,21 @@ namespace Jellyfin.Plugin.Federation.Services
                     {
                         if (!bool.TryParse(value, out var allow) || !allow) return false;
                     }
-                    else if (name != "StartTimeTicks" || value != "0") return false;
+                    else if (name == "EnableDirectStream")
+                    {
+                        stream = stream != false && bool.TryParse(value, out var allowStream) && allowStream;
+                    }
+                    else if (name == "StartTimeTicks")
+                    {
+                        if (!long.TryParse(value, out var ticks) || ticks < 0 || (start.HasValue && ticks != start)) return false;
+                        start = ticks;
+                    }
+                    else return false;
                 }
             }
 
+            position = start ?? 0;
+            if (playing && stream == true) action.HttpContext.Items[DirectStreamKey] = true;
             return playing;
         }
 
@@ -198,6 +237,16 @@ namespace Jellyfin.Plugin.Federation.Services
                     if (type.GetProperty("DeviceProfile")?.GetValue(argument) is DeviceProfile profile)
                     {
                         Set(context.HttpContext, profile);
+                        context.ActionArguments.TryGetValue("maxStreamingBitrate", out var rateArg);
+                        foreach (var rawRate in new[] { type.GetProperty("MaxStreamingBitrate")?.GetValue(argument),
+                            rateArg, context.HttpContext.Request.Query["MaxStreamingBitrate"].ToString() })
+                        {
+                            if (long.TryParse(rawRate?.ToString(), out var rate) && rate > 0)
+                            {
+                                var items = context.HttpContext.Items;
+                                items[RateKey] = items.TryGetValue(RateKey, out var old) && old is long prior ? Math.Min(prior, rate) : rate;
+                            }
+                        }
                         if (type.GetProperty("MediaSourceId")?.GetValue(argument) is string sourceId && sourceId.Length > 0)
                         {
                             context.HttpContext.Items[SourceKey] = sourceId;
@@ -205,7 +254,11 @@ namespace Jellyfin.Plugin.Federation.Services
 
                         DivertOwnedTitlePick(context, argument);
                         PlaybackContinuity.MarkResume(context.HttpContext, argument);
-                        if (IsFreshStart(context, argument, out var limit)) context.HttpContext.Items[StartKey] = limit;
+                        if (IsPlaybackStart(context, argument, out var limit, out var position))
+                        {
+                            if (position == 0) context.HttpContext.Items[StartKey] = limit;
+                            else context.HttpContext.Items[ResumeStartKey] = (limit, position);
+                        }
                         return;
                     }
                 }

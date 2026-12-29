@@ -168,7 +168,22 @@ namespace Jellyfin.Plugin.Federation.Configuration
 
                 if (upstream.IsSuccessStatusCode && DirectLinkRelay.IsPlaylist(Request.Path.Value ?? string.Empty, contentType))
                 {
-                    var text = await ReadPlaylistAsync(upstream, cancellationToken).ConfigureAwait(false);
+                    using var playlistStop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    playlistStop.CancelAfter(TimeSpan.FromSeconds(5));
+                    string? text;
+                    try
+                    {
+                        text = await ReadPlaylistAsync(upstream, playlistStop.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (!cancellationToken.IsCancellationRequested
+                        && ex is OperationCanceledException or HttpRequestException or System.IO.IOException)
+                    {
+                        foreach (var name in PassedResponseHeaders) Response.Headers.Remove(name);
+                        Response.ContentType = null;
+                        RedirectToFriend(server, target);
+                        return;
+                    }
+
                     if (text == null)
                     {
                         Response.StatusCode = StatusCodes.Status502BadGateway;
@@ -318,15 +333,18 @@ namespace Jellyfin.Plugin.Federation.Configuration
             return System.Text.Encoding.UTF8.GetString(copy.GetBuffer(), 0, (int)copy.Length);
         }
 
-        // The link isn't up: send the player to the friend's own address (today's
-        // handoff), unless that would put http media on an https page.
-        private void RedirectToFriend(RemoteServer server, string target)
+        // A home player may have needed the link precisely because it
+        // could not reach this address. Leave the local URL retryable.
+        internal void RedirectToFriend(RemoteServer server, string target)
         {
             var friend = RemoteServerClientFactory.EffectiveUrl(server).TrimEnd('/');
-            if (string.Equals(Request.Scheme, "https", StringComparison.OrdinalIgnoreCase)
-                && !friend.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            if (!server.Enabled || server.Paired || !FederationMediaSourceProvider.IsPeerDirect(server)
+                || !PlayerReach.CanOpenHandoff(friend, Request.Scheme, HttpContext.Connection.RemoteIpAddress)
+                || (FederationRemoteTranscodeFilter.IsBrowser(Request)
+                    && BrowserPlaybackHeaders.Origin(BrowserPlaybackHeaders.OwnOrigin() ?? $"{Request.Scheme}://{Request.Host.Value}") is { } origin
+                    && BrowserPlaybackHeaders.KnownConversionProblem(server, friend, origin)))
             {
-                Response.StatusCode = StatusCodes.Status502BadGateway;
+                Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                 return;
             }
 

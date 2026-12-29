@@ -78,6 +78,46 @@ public sealed class RelayHeaderTests : IDisposable
         }
     }
 
+    private sealed class SilentAfterPrefix : MemoryStream
+    {
+        private bool _sent;
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+        {
+            if (_sent) await Task.Delay(Timeout.Infinite, token);
+            _sent = true;
+            buffer.Span[0] = 1;
+            return 1;
+        }
+    }
+
+    [Fact]
+    public async Task SilentVersionedOriginalReopensAtExactByteBeforeTheNormalDeadline()
+    {
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        _relay.OriginalReadTimeout = TimeSpan.FromMilliseconds(40);
+        int calls = 0;
+        string? range = null, tag = null;
+        FederationStreamHandler.HttpClientOverride = new HttpClient(new Upstream((request, _) =>
+        {
+            calls++;
+            range = request.Headers.Range?.ToString();
+            tag = request.Headers.IfRange?.EntityTag?.Tag;
+            var result = calls == 1
+                ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new SilentAfterPrefix()) }
+                : new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent([2, 3]) };
+            result.Content.Headers.ContentLength = calls == 1 ? 3 : 2;
+            if (calls > 1) result.Content.Headers.ContentRange = new(1, 2, 3);
+            result.Headers.ETag = new("\"version\"");
+            return result;
+        }));
+        await _relay.HandleOriginalMediaGatewayAsync(Original, _context.Request, _context.Response, stop.Token, "key");
+        Assert.Equal(2, calls);
+        Assert.Equal("bytes=1-", range);
+        Assert.Equal("\"version\"", tag);
+        Assert.Equal(new byte[] { 1, 2, 3 }, _body.ToArray());
+        Assert.False(_lifetime.Aborted);
+    }
+
     [Theory]
     [InlineData(false, 3)]
     [InlineData(true, 1)]

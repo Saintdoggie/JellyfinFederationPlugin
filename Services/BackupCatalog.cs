@@ -105,21 +105,63 @@ public sealed class BackupCatalog(FederationItemCache cache, ILibraryManager lib
     private BackupCandidate[] CheckCopies(RemoteServer peer, BackupCandidate[] page)
     {
         var matches = new Dictionary<(string, string, string), (string Server, Guid Item)>();
-        var keys = page.Select(p => p.Key).ToHashSet();
+        // Retain identity evidence only for this page. The scan must still
+        // cover every mapping, including ones excluded from the backup.
+        var wanted = new HashSet<(string Type, string Provider, string Id)>();
         var entries = new Dictionary<string, FederatedCacheEntry>();
-        foreach (var entry in cache.GetAllEntries())
+        foreach (var row in page)
         {
-            if (entry.ItemType is not ("Movie" or "Episode")) continue;
-            if (keys.Contains(entry.Key)) entries.Add(entry.Key, entry);
+            if (row.Duplicate || cache.GetEntryByKey(row.Key, static _ => false) is not { } entry) continue;
+            entries[row.Key] = entry;
             foreach (var id in BackupTitle.Providers(entry.Metadata.ProviderIds))
+                wanted.Add((entry.ItemType, id.Key, id.Value));
+        }
+        if (wanted.Count != 0)
+        {
+            foreach (var entry in cache.GetAllEntries())
             {
-                var key = (entry.ItemType, id.Key, id.Value);
-                foreach (var src in entry.GetSourcesSnapshot())
+                if (entry.ItemType is not ("Movie" or "Episode") || entry.Metadata.ProviderIds == null) continue;
+                foreach (var id in entry.Metadata.ProviderIds)
                 {
-                    var copy = (src.ServerId, src.RemoteItemId);
-                    if (!matches.TryAdd(key, copy) && matches[key] != copy) matches[key] = (string.Empty, Guid.Empty);
+                    var provider = id.Key.Equals("Tmdb", StringComparison.OrdinalIgnoreCase) ? "Tmdb"
+                        : id.Key.Equals("Tvdb", StringComparison.OrdinalIgnoreCase) ? "Tvdb"
+                        : id.Key.Equals("Imdb", StringComparison.OrdinalIgnoreCase) ? "Imdb" : null;
+                    if (provider == null || !wanted.Contains((entry.ItemType, provider, id.Value))) continue;
+                    var key = (entry.ItemType, provider, id.Value);
+                    foreach (var src in entry.GetSourcesSnapshot())
+                    {
+                        var copy = (src.ServerId, src.RemoteItemId);
+                        if (!matches.TryAdd(key, copy) && matches[key] != copy) matches[key] = (string.Empty, Guid.Empty);
+                    }
                 }
             }
+        }
+
+        // Ask Jellyfin once per media kind. Keep single-row verification
+        // for the final transfer check and ambiguous or truncated replies.
+        var known = new HashSet<(string, string, string)>();
+        var complete = new HashSet<string>();
+        foreach (var group in wanted.GroupBy(id => id.Type))
+        {
+            if (page.Length == 1) break;
+            var ids = group.GroupBy(id => id.Provider).ToDictionary(g => g.Key, g => g.Select(id => id.Id).ToArray());
+            const int limit = PageSize * 32;
+            var local = library.GetItemList(new InternalItemsQuery
+            {
+                IncludeItemTypes = [group.Key == "Movie" ? BaseItemKind.Movie : BaseItemKind.Episode],
+                HasAnyProviderIds = ids, Recursive = true, Limit = limit
+            });
+            if (local == null || local.Count >= limit) continue;
+            bool certain = true;
+            foreach (var item in local)
+            {
+                if (FederationLibraryManager.GetFederationKey(item) != null) continue;
+                var hits = BackupTitle.Providers(item.ProviderIds)
+                    .Where(p => wanted.Contains((group.Key, p.Key, p.Value))).ToArray();
+                if (hits.Length == 0) { certain = false; break; }
+                foreach (var id in hits) known.Add((group.Key, id.Key, id.Value));
+            }
+            if (certain) complete.Add(group.Key);
         }
         return page.Select(row => row with { Duplicate = row.Duplicate || Other(row) }).ToArray();
 
@@ -128,6 +170,8 @@ public sealed class BackupCatalog(FederationItemCache cache, ILibraryManager lib
             if (!entries.TryGetValue(row.Key, out var entry)) return true;
             var ids = BackupTitle.Providers(entry.Metadata.ProviderIds);
             if (ids.Count == 0 || ids.Any(id => matches.GetValueOrDefault((entry.ItemType, id.Key, id.Value)) != (peer.Id, row.ItemId))) return true;
+            if (complete.Contains(entry.ItemType))
+                return ids.Any(id => known.Contains((entry.ItemType, id.Key, id.Value)));
             var local = library.GetItemList(new InternalItemsQuery
             {
                 IncludeItemTypes = [entry.ItemType == "Movie" ? BaseItemKind.Movie : BaseItemKind.Episode],

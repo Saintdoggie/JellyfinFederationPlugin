@@ -2094,6 +2094,78 @@ public class FederationStreamHandlerTests : IDisposable
         Assert.Equal(allowed ? new byte[] { 1, 2, 3, 4 } : [1, 2], body.ToArray());
     }
 
+    private sealed class PacedPlayer(Task interrupted, Task retry) : MemoryStream
+    {
+        internal bool SawOverlap;
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> bytes, CancellationToken token = default)
+        {
+            if (Length == 0)
+            {
+                await interrupted.WaitAsync(token);
+                await Task.Delay(40, token);
+            }
+            else if (!SawOverlap)
+            {
+                await retry.WaitAsync(token);
+                SawOverlap = true;
+            }
+            await base.WriteAsync(bytes, token);
+        }
+    }
+
+    [Theory]
+    [InlineData("ok")]
+    [InlineData("changed")]
+    [InlineData("refused")]
+    [InlineData("seek")]
+    public async Task VerifiedNativeRangeReopensBeforePlayerDrainsQueuedBytes(string scenario)
+    {
+        const int start = 4096, cut = 900000;
+        var data = new byte[2 * 1024 * 1024];
+        new Random(421).NextBytes(data);
+        var interrupted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var downstream = new PacedPlayer(interrupted.Task, retry.Task);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        using var initial = new PausedSource(data[..cut], cut, interrupted, Task.CompletedTask);
+        int calls = 0;
+        long? from = null, to = null;
+        long deliveredWhenOpened = 0;
+        FederationStreamHandler.HttpClientOverride = new HttpClient(new FakeHandler(request =>
+        {
+            var first = ++calls == 1;
+            if (!first)
+            {
+                from = request.Headers.Range!.Ranges.Single().From;
+                to = request.Headers.Range.Ranges.Single().To;
+                deliveredWhenOpened = downstream.Length;
+                retry.TrySetResult();
+                if (scenario == "seek") stop.Cancel();
+                if (scenario == "refused") return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            }
+            var result = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                { Content = first ? new StreamContent(initial) : new ByteArrayContent(data[cut..]) };
+            result.Content.Headers.ContentType = new("video/mp4");
+            result.Content.Headers.ContentRange = new(start + (first ? 0 : cut), start + data.Length - 1, start + data.Length + 5000);
+            result.Content.Headers.ContentLength = first ? data.Length : data.Length - cut;
+            result.Headers.ETag = new(!first && scenario == "changed" ? "\"v2\"" : "\"v1\"");
+            return result;
+        }));
+        var (request, response, _) = MakeContext($"bytes={start}-{start + data.Length - 1}");
+        request.Method = "GET";
+        response.Body = downstream;
+        var lifetime = new SpyRequestLifetimeFeature();
+        response.HttpContext.Features.Set<IHttpRequestLifetimeFeature>(lifetime);
+        await _handler.HandleOriginalMediaGatewayAsync("http://localhost/item", request, response, stop.Token, "key");
+        Assert.Equal(2, calls);
+        Assert.InRange(deliveredWhenOpened, 1, cut - 1);
+        Assert.Equal(start + cut, from);
+        Assert.Equal(start + data.Length - 1, to);
+        Assert.Equal(scenario != "ok", lifetime.AbortCalled);
+        Assert.Equal(data[..(int)downstream.Length], downstream.ToArray());
+        if (scenario != "seek") Assert.Equal(scenario == "ok" ? data.Length : cut, downstream.Length);
+    }
+
     // Exercise both actual relay loops. The first owner reply is cut after
     // three bytes on the simulated network, then the receiver must resume.
     private sealed class InterruptedBridge(FederationStreamHandler relay, bool replace, bool nativeTag) : HttpMessageHandler

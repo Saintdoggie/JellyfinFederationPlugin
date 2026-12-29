@@ -430,13 +430,19 @@ public sealed class LinkCatalogServiceTests
                 RemoteLibrarySources = new List<RemoteLibrarySource> { new() { ServerId = "vps", RemoteLibraryId = "a" } }
             }
         };
-        var cache = NewCache();
-        Seed(cache, "Movies", "vps", "tt1");
+        var data = System.IO.Directory.CreateTempSubdirectory("fed-hidden-");
+        try
+        {
+            var cache = NewCache();
+            cache.Initialize(System.IO.Path.Combine(data.FullName, "catalog.json"));
+            Seed(cache, "Movies", "vps", "tt1");
 
-        var result = await NewSync(cache).SyncServerAsync("vps", CancellationToken.None);
+            var result = await NewSync(cache).SyncServerAsync("vps", CancellationToken.None);
 
-        Assert.True(result.Success, result.Message);
-        Assert.Empty(cache.GetEntriesForMapping("Movies"));
+            Assert.True(result.Success, result.Message);
+            Assert.Empty(cache.GetEntriesForMapping("Movies"));
+        }
+        finally { data.Delete(true); }
     }
 
     [Fact]

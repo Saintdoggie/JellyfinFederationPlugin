@@ -15,7 +15,51 @@ finished, and add findings where the next agent will look for them. `TODO.md` ho
 the release checklist; `AGENTS.md` describes the code. No personal data here: use
 `example.com` and `203.0.113.x`.
 
-## State right now (update this block every time you stop)
+## State right now
+
+The release baseline is 2.1.0. The older work log below records previous
+experiments and assumptions. Use [pairing](docs/PAIRING.md) for the current
+no-domain path. Stock players need the receiver for a paired connection.
+
+### Changes in 2.1.0
+
+- On eligible original streams a producer that sees a dropped read or a
+  short response fixes its last fetched byte. The relay can preopen one
+  continuation while it delivers the remaining queued bytes. The next
+  response must still pass the normal authorization and range checks.
+  A player seek cancels unused work. This gives stock apps recovery
+  without changing the URL or requiring a web player.
+- A confirmed, previously connected pairing can wake a waiting retry
+  when a play needs it. A stable ordinary Direct Link gets a prompt
+  reconnect attempt. Normal backoff still applies to repeated failures.
+- Never confuse a successful redirect or a checksum with a displayed
+  frame. The two-home tests exercise QUIC over UDP. Actual player buffers
+  and route availability depend on the client and network.
+- Automatic native resumes may use a previously progressing copy on the
+  same device after verifying its exact identity. Compatible same-origin
+  Web starts can take the primary H.264/AAC MP4 with no extra tracks.
+  Device bitrate limits still apply during ranking.
+
+- An authenticated static stream or Range request carrying the item ID can
+  reuse a verified single original for this viewer and device. With smart
+  selection off, only the current primary qualifies. The path still goes
+  through Jellyfin's visibility check, the provider and the owner’s item grant.
+- A working Direct primary can finish a native start before a slow Proxy
+  alternate. Preserve full negotiation for named tracks, unverified resumes and
+  explicit editions. Keep the local-title path free of friend probes.
+- HLS playlist addresses share the fetch budget. A silent link gets up to
+  two seconds before the configured address is tried. A rejected request
+  still stops at the refusal. The first-segment log measures a request.
+- For an original with known length and a validator, the first upstream
+  stall after progress can trigger a range retry after three seconds on
+  the owner or four on the receiver. A disconnected pair can wait briefly
+  for the existing connector. Check the exact range and validator before
+  delivering more bytes.
+- Further validation should measure time to displayed frames on real TV
+  hardware and residential networks, especially after a seek during a
+  network change. Test longer outages separately from brief packet loss.
+
+## Historical work log
 
 - **Released in 0.0.223:** steps 1–3 below (copy play from the owner server, both
   sides, proven on two test servers) and the linked-server rule (a linked server's

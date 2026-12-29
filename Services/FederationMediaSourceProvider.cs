@@ -356,16 +356,28 @@ namespace Jellyfin.Plugin.Federation.Services
                 var context = _httpContextAccessor.HttpContext;
                 var profile = FederationPlaybackProfileFilter.Get(context);
                 var only = -1;
-                if (deviceAwareWanted && candidates.Count > 1 && profile == null && localUserId is Guid viewer
+                if (!adaptive && candidates.Count > 1 && profile == null && localUserId is Guid viewer
                     && !string.IsNullOrWhiteSpace(authorization?.DeviceId)
                     && Guid.TryParse(FederationMediaSourceManager.RequestedSourceId(item.Id), out var exact) && exact == item.Id
                     && ViewerCopyBinding.Shared.Find(viewer, authorization.DeviceId, item.Id) is { RemoteMediaSourceId: null } boundCopy)
                 {
-                    var at = candidates.FindIndex(c => c.Src.RecoveryIdentity != null && c.Src.LinkedRevision == null
+                    // Without smart selection only the current primary can
+                    // represent the item. A prior device choice cannot override it.
+                    var at = candidates.FindIndex(c => (deviceAwareWanted || c.Index == primaryIndex)
+                        && c.Src.RecoveryIdentity != null && c.Src.LinkedRevision == null && !c.Server.IsThroughLink
                         && IsPeerDirect(c.Server) && SourceCandidateFactory.Key(c.Src) == boundCopy.CopyKey);
                     if (at >= 0)
                     {
                         Start(at);
+                        // A fresh item grant can take a network round trip even
+                        // when metadata is warm. Give this owner a short head
+                        // start before involving unrelated friends.
+                        if (fetchTasks[at].IsCompletedSuccessfully && !pathTasks[at].IsCompleted)
+                        {
+                            try { await pathTasks[at].WaitAsync(AlternateWait, playPathCts.Token).ConfigureAwait(false); }
+                            catch (TimeoutException) { }
+                            catch (OperationCanceledException) when (playPathCts.IsCancellationRequested) { return []; }
+                        }
                         if (fetchTasks[at].IsCompletedSuccessfully && pathTasks[at].IsCompletedSuccessfully
                             && pathTasks[at].Result != null && fetchTasks[at].Result is [var file]
                             && EditionIdentity.Automatic(candidates[at].Src, file, true)
@@ -389,19 +401,31 @@ namespace Jellyfin.Plugin.Federation.Services
                 var pathWhenAll = Task.WhenAll(pathTasks);
                 var batch = Task.WhenAll(fetchWhenAll, pathWhenAll);
                 bool[]? skipped = null;
-                // Let responsive peers compete normally. Only a fully authorized
-                // direct original can end the wait early. Never shorten a browse,
-                // resume, version pick, conversion or mixed-transport negotiation.
+                // Web streams still go through Jellyfin's Direct Stream checks.
+                // A resume must also match a previously progressing play from
+                // this device, including the exact file, cut and running time.
+                var webStart = context != null && FederationPlaybackProfileFilter.AllowsDirectStream(context)
+                    && string.Equals(nativeIdentity.Client, "Jellyfin Web", StringComparison.OrdinalIgnoreCase)
+                    && context.Request.Headers.Origin.Count == 1 && context.Request.Host.HasValue
+                    && string.Equals(context.Request.Headers.Origin.ToString(),
+                        $"{context.Request.Scheme}://{context.Request.Host.Value}", StringComparison.OrdinalIgnoreCase);
+                var resume = FederationPlaybackProfileFilter.ResumeStart(context);
+                var previous = resume != null && deviceAwareWanted && localUserId is Guid owner
+                    && authorization?.DeviceId is { Length: > 0 and <= 128 } device
+                    ? _continuity?.Find(new PlaybackContinuity.Viewer(owner, device), item, resume: true) : null;
                 if (!batch.IsCompleted && candidates.Count > 1 && automatic && !adaptive
-                    && (nativeOriginalWanted || (context != null && NativeClientCapabilities.UsesAndroidStaticVideo(context.Request, nativeIdentity.Client)))
+                    && (webStart || nativeOriginalWanted || (context != null && NativeClientCapabilities.UsesAndroidStaticVideo(context.Request, nativeIdentity.Client)))
                     && profile != null && localUserId.HasValue && item is Video && anchor?.RecoveryIdentity != null
-                    && FederationPlaybackProfileFilter.StartBitrateLimit(context) is long limit
-                    && candidates.All(c => IsPeerDirect(c.Server) && c.Src.LinkedRevision == null && !c.Server.IsThroughLink))
+                    && (FederationPlaybackProfileFilter.StartBitrateLimit(context) ?? (previous != null ? resume?.Limit : null)) is long limit
+                    && candidates.All(c => c.Server.Kind == ServerKind.Jellyfin && c.Src.LinkedRevision == null && !c.Server.IsThroughLink))
                 {
                     // Smart selection can bind a healthy sibling to the item id.
                     // Otherwise only the configured primary can answer that id.
+                    var allDirect = candidates.All(c => IsPeerDirect(c.Server));
                     var remaining = Enumerable.Range(0, candidates.Count)
-                        .Where(c => deviceAwareWanted || candidates[c].Index == primaryIndex)
+                        .Where(c => IsPeerDirect(candidates[c].Server)
+                            && (previous == null || previous.Copy.Server == candidates[c].Server.Id)
+                            && ((!webStart && deviceAwareWanted && allDirect) || candidates[c].Index == primaryIndex))
                         .Select(c => (Index: c, Ready: Task.WhenAll(fetchTasks[c], pathTasks[c]))).ToList();
                     while (!batch.IsCompleted && remaining.Count != 0 && !playPathCts.IsCancellationRequested)
                     {
@@ -413,7 +437,10 @@ namespace Jellyfin.Plugin.Federation.Services
                         if (!ready.IsCompletedSuccessfully || pathTasks[candidate].Result is not { } path
                             || fetchTasks[candidate].Result is not [var file]
                             || !EditionIdentity.Automatic(src, file, true)
-                            || (!nativeOriginalWanted && !NativeClientPlaybackPath.AndroidOriginalSupported(context!.Request, nativeIdentity.Client, path))
+                            || (previous != null && (previous.Copy != PlaybackContinuity.Identify(src, file)
+                                || file.RunTimeTicks is not > 0 || resume!.Value.Position >= file.RunTimeTicks))
+                            || (webStart ? !FitsWebStream(context!.Request, server, file, snapshots[candidate].Issuer.PeerBase)
+                                : !nativeOriginalWanted && !NativeClientPlaybackPath.AndroidOriginalSupported(context!.Request, nativeIdentity.Client, path))
                             || !PlayerReach.PlayerCanOpen(path, context?.Connection.RemoteIpAddress)
                             || !FitsDirectStart(server, file, path, profile, limit, authorization?.User?.AudioLanguagePreference))
                             continue;
@@ -897,6 +924,17 @@ namespace Jellyfin.Plugin.Federation.Services
             }
         }
 
+        // Keep full negotiation when subtitles may require burn-in, a
+        // different audio track may fit better, or the original cannot be
+        // opened from this page. Never enable raw HTTP Direct Play for Web.
+        private static bool FitsWebStream(HttpRequest request, RemoteServer server, MediaSourceInfo file, string peerBase)
+            => string.Equals(file.Container, "mp4", StringComparison.OrdinalIgnoreCase)
+                && file.MediaStreams is { Count: 2 } streams
+                && streams.Any(s => s.Type == MediaStreamType.Video && string.Equals(s.Codec, "h264", StringComparison.OrdinalIgnoreCase))
+                && streams.Any(s => s.Type == MediaStreamType.Audio && string.Equals(s.Codec, "aac", StringComparison.OrdinalIgnoreCase))
+                && PlayerReach.CanOpenHandoff(peerBase, request.Scheme, request.HttpContext.Connection.RemoteIpAddress)
+                && !BrowserPlaybackHeaders.KnownPlaybackProblem(server, peerBase, request.Headers.Origin.ToString());
+
         private bool FitsDirectStart(RemoteServer server, MediaSourceInfo file, string path,
             MediaBrowser.Model.Dlna.DeviceProfile profile, long limit, string? language)
         {
@@ -1236,8 +1274,14 @@ namespace Jellyfin.Plugin.Federation.Services
                     : _federationManager.Cache.GetEntryByKey(entryKey)
                         ?? _federationManager.Cache.TryFindEntryByRemoteItemId(src.RemoteItemId);
                 var nativeId = entry?.GetNativeId(src);
-                if (string.IsNullOrWhiteSpace(nativeId)
-                    || await external.ResolveStreamUrlAsync(server, nativeId, cancellationToken).ConfigureAwait(false) == null)
+                if (string.IsNullOrWhiteSpace(nativeId)) return [];
+                if (external is IExternalPlaybackSource verified)
+                {
+                    var playable = await verified.GetPlayableSourceAsync(server, nativeId, cancellationToken).ConfigureAwait(false);
+                    return playable == null ? [] : [playable];
+                }
+
+                if (await external.ResolveStreamUrlAsync(server, nativeId, cancellationToken).ConfigureAwait(false) == null)
                 {
                     return Array.Empty<MediaSourceInfo>();
                 }
@@ -1276,6 +1320,12 @@ namespace Jellyfin.Plugin.Federation.Services
                     server.Name);
             }
 
+            if (server.Paired && Pairing.PairingService.Current is { } paired
+                && localUserId.HasValue && FederationPlaybackProfileFilter.Get(_httpContextAccessor.HttpContext) != null)
+            {
+                await paired.WaitForReconnectAsync(server.Id, server.Url, cancellationToken).ConfigureAwait(false);
+                if (!client.CurrentPairing || cancellationToken.IsCancellationRequested) return [];
+            }
             var info = await client.GetPlaybackInfoAsync(
                 src.RemoteItemId.ToString("N"),
                 cancellationToken: cancellationToken,
@@ -1340,6 +1390,8 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             var config = Plugin.Instance?.Configuration;
             var monitor = FederationItemPersistenceService.BandwidthOverride;
+            if (FederationPlaybackProfileFilter.BitrateMbps(_httpContextAccessor.HttpContext) is double cap)
+                device = device with { MaxBitrateMbps = Math.Min(device.MaxBitrateMbps ?? cap, cap) };
             var candidates = new List<SourceCandidate>(sources.Count);
             for (var n = 0; n < sources.Count; n++)
             {
@@ -1488,7 +1540,10 @@ namespace Jellyfin.Plugin.Federation.Services
         private static string SourceVariantName(MediaSourceInfo source)
         {
             var video = source.MediaStreams?.FirstOrDefault(stream => stream.Type == MediaStreamType.Video);
-            var details = new[] { video?.Codec, video?.Height is > 0 ? video.Height + "p" : null, source.Container }
+            var resolution = video?.Height is > 0 ? video.Height + "p" : null;
+            if (video?.Width >= 3840 || video?.Height >= 2160)
+                resolution = resolution == null ? "4K" : "4K " + resolution;
+            var details = new[] { video?.Codec, resolution, source.Container }
                 .Where(value => !string.IsNullOrWhiteSpace(value));
             return string.Join(" · ", details);
         }

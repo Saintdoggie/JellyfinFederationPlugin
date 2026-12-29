@@ -154,6 +154,29 @@ public class PlexStrmExportServiceTests : IDisposable
     }
 
     [Fact]
+    public async System.Threading.Tasks.Task FailedWritePreservesPreviousExportUntilCompleteRetry()
+    {
+        EnableExport();
+        AddMovie("Old", 2020);
+        var export = new PlexStrmExportService(NullLogger<PlexStrmExportService>.Instance, _federationManager);
+        await export.ExportAsync(default);
+        var previous = Assert.Single(Directory.GetFiles(_exportPath, "*.strm", SearchOption.AllDirectories));
+        var bytes = File.ReadAllBytes(previous);
+        _cache.PruneServerSources("Movies", "serverA", Array.Empty<Guid>());
+        var blocked = Path.Combine(_exportPath, "Movies", "New (2022)");
+        File.WriteAllText(blocked, "unmanaged");
+        AddMovie("New", 2022);
+        await export.ExportAsync(default);
+        Assert.Equal(bytes, File.ReadAllBytes(previous));
+        Assert.Equal("unmanaged", File.ReadAllText(blocked));
+        File.Delete(blocked);
+        await export.ExportAsync(default);
+        Assert.False(File.Exists(previous));
+        Assert.True(File.Exists(Path.Combine(blocked, "New (2022).strm")));
+        Assert.Empty(Directory.GetFiles(_exportPath, "*.tmp", SearchOption.AllDirectories));
+    }
+
+    [Fact]
     public async System.Threading.Tasks.Task Export_Disabled_DoesNotTouchExportDirectory()
     {
         // EnableExport() intentionally not called - EnablePlexStrmExport stays at

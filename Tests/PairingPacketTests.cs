@@ -146,6 +146,32 @@ public class PairPortTests
     private static Func<int, TimeSpan?> Fast => round => round == 0 ? TimeSpan.Zero : TimeSpan.FromMilliseconds(100);
 
     [Fact]
+    public async Task ConcurrentPlaybackDemandAdvancesOneRetryOnTheExistingPort()
+    {
+        var key = RandomNumberGenerator.GetBytes(32);
+        using var a = PairPort.Bind(0, 0);
+        using var b = PairPort.Bind(0, 1);
+        a.SetKey(key, 0);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        var address = new IPEndPoint(IPAddress.Loopback, b.Port);
+        var probing = a.PunchAsync(() => [address], round => round == 0 ? TimeSpan.Zero : TimeSpan.FromMinutes(2), stop.Token);
+        async Task Receive()
+        {
+            var packet = await b.Socket.ReceiveFromAsync(new byte[2048], SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), stop.Token);
+            Assert.Equal(a.Port, ((IPEndPoint)packet.RemoteEndPoint).Port);
+        }
+        try
+        {
+            await Receive();
+            while (!a.WakeForPlayback()) await Task.Delay(10, stop.Token);
+            await Receive();
+            for (int i = 0; i < 20; i++) Assert.False(a.WakeForPlayback());
+        }
+        finally { stop.Cancel(); await probing; }
+        Assert.False(a.WakeForPlayback());
+    }
+
+    [Fact]
     public async Task ReturningPeerCanReconnectDuringLongBackoff()
     {
         var key = RandomNumberGenerator.GetBytes(32);

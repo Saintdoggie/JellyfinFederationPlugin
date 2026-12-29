@@ -22,6 +22,7 @@ namespace Jellyfin.Plugin.Federation.Tests;
 [Collection("PluginInstance")]
 public sealed class LibrarySyncPlanningTests : IDisposable
 {
+    private readonly System.IO.DirectoryInfo _data = System.IO.Directory.CreateTempSubdirectory("fed-planning-");
     private readonly RealPluginInstance _plugin = new();
     private readonly Mock<IRemoteServerClientFactory> _factory = new();
     private readonly Mock<ILibraryManager> _library = new();
@@ -32,6 +33,7 @@ public sealed class LibrarySyncPlanningTests : IDisposable
 
     public LibrarySyncPlanningTests()
     {
+        _cache.Initialize(System.IO.Path.Combine(_data.FullName, "catalog.json"));
         _plugin.Configuration.AutoProvisionLibraries = false;
         var root = new Mock<Folder>();
         root.SetupGet(f => f.Children).Returns(_folders);
@@ -53,6 +55,7 @@ public sealed class LibrarySyncPlanningTests : IDisposable
     {
         foreach (var client in _clients) client.Dispose();
         _plugin.Dispose();
+        _data.Delete(true);
     }
 
     private sealed class Peer(string block) : HttpMessageHandler
@@ -139,6 +142,26 @@ public sealed class LibrarySyncPlanningTests : IDisposable
         foreach (var server in servers)
             map.RemoteLibrarySources.Add(new() { ServerId = server.Id, RemoteLibraryId = "library", RemoteLibraryName = name });
         _plugin.Configuration.LibraryMappings.Add(map);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnsavedCatalogIsVisibleInSyncHealthAndCanBeRetried(bool selected)
+    {
+        var peer = new Peer("none");
+        var server = AddPeer(peer, "disk");
+        Map("Movies", server);
+        var block = System.IO.Directory.CreateDirectory(_cache.CacheFilePath + ".tmp");
+        Task<SyncResult> Run() => selected ? _sync.SyncServerAsync(server.Id, default) : _sync.SyncAllAsync(default);
+        var failed = await Run();
+        Assert.False(failed.Success);
+        Assert.False(_sync.LastSync!.Success);
+        Assert.Contains("could not be saved", failed.Message);
+        block.Delete();
+        var retried = await Run();
+        Assert.True(retried.Success, retried.Message);
+        Assert.True(System.IO.File.Exists(_cache.CacheFilePath));
     }
 
     [Theory]

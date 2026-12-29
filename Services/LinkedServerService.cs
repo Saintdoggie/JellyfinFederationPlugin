@@ -32,7 +32,7 @@ namespace Jellyfin.Plugin.Federation.Services
     /// passed on again (no chains). A direct friendship always wins over one
     /// through a link.</para>
     /// </remarks>
-    public sealed partial class LinkedServerService : IHostedService, IDisposable
+    public sealed partial class LinkedServerService : BackgroundService
     {
         /// <summary>How long a started link waits for both codes.</summary>
         internal static readonly TimeSpan PendingLifetime = TimeSpan.FromMinutes(10);
@@ -49,7 +49,7 @@ namespace Jellyfin.Plugin.Federation.Services
         private readonly ConcurrentDictionary<string, Pending> _pending = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, DateTime> _peerAsked = new(StringComparer.Ordinal);
         private readonly SemaphoreSlim _importLock = new(1, 1);
-        private Timer? _timer;
+        internal TimeSpan InitialRefreshDelay { get; set; } = TimeSpan.FromMinutes(1);
 
         /// <summary>Initializes a new instance of the <see cref="LinkedServerService"/> class.</summary>
         public LinkedServerService(ILogger<LinkedServerService> logger, IRemoteServerClientFactory clientFactory, IServiceProvider? services = null)
@@ -71,23 +71,25 @@ namespace Jellyfin.Plugin.Federation.Services
         private static PluginConfiguration Config => Plugin.Instance!.Configuration;
 
         /// <inheritdoc />
-        public Task StartAsync(CancellationToken cancellationToken)
+        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
-            _timer = new Timer(_ => _ = RefreshAllAsync(CancellationToken.None), null, TimeSpan.FromMinutes(1), RefreshEvery);
-            return Task.CompletedTask;
+            await Task.Delay(InitialRefreshDelay, stoppingToken).ConfigureAwait(false);
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                try { await RefreshAllAsync(stoppingToken).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning("[Federation] Linked server refresh deferred ({Type})", ex.GetType().Name);
+                }
+                await Task.Delay(RefreshEvery, stoppingToken).ConfigureAwait(false);
+            }
         }
 
         /// <inheritdoc />
-        public Task StopAsync(CancellationToken cancellationToken)
+        public override void Dispose()
         {
-            _timer?.Change(Timeout.Infinite, Timeout.Infinite);
-            return Task.CompletedTask;
-        }
-
-        /// <inheritdoc />
-        public void Dispose()
-        {
-            _timer?.Dispose();
+            base.Dispose();
             _importLock.Dispose();
         }
 
@@ -618,12 +620,15 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 try
                 {
-                    await RefreshStatusAsync(linked, cancellationToken).ConfigureAwait(false);
-                    await ImportFromAsync(linked, cancellationToken).ConfigureAwait(false);
+                    using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    budget.CancelAfter(TimeSpan.FromSeconds(30));
+                    await RefreshStatusAsync(linked, budget.Token).ConfigureAwait(false);
+                    budget.Token.ThrowIfCancellationRequested();
+                    await ImportFromAsync(linked, budget.Token).ConfigureAwait(false);
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                 {
-                    _logger.LogWarning(ex, "[Federation] Could not fetch friends from linked server {Name}", linked.Name);
+                    _logger.LogWarning("[Federation] Could not fetch friends from linked server {Name} ({Type})", linked.Name, ex.GetType().Name);
                 }
             }
         }

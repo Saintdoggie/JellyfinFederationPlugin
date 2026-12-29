@@ -124,7 +124,7 @@
     return class FederationPreparedPlayer {
       constructor(dependencies) {
         this.name = 'Federation adaptive web preview'; this.id = 'federation-adaptive'; this.type = 'mediaplayer'; this.priority = -1;
-        this.isLocalPlayer = true; this.deps = dependencies; this.revision = 0; this.active = null;
+        this.isLocalPlayer = true; this.deps = dependencies; this.revision = 0; this.active = null; this.pending = new Set();
         this.preparing = null; this.timer = null; this.enabled = true; this.lastTime = 0;
         this.qualityCap = null; this.lastQualityChange = 0; this.healthySince = 0;
       }
@@ -191,11 +191,22 @@
         if (!response.ok) throw new Error('Adaptive request refused (' + response.status + ')');
         return response.status === 204 ? null : response.json();
       }
+      // Keep the timeout through the JSON body. Preparation already
+      // supplies its own deadline and cancellation signal.
+      async boundedRequest(ms, run) {
+        var control = new AbortController();
+        this.pending.add(control);
+        var timer = setTimeout(() => control.abort(), ms);
+        try { return await run(control.signal); }
+        finally { clearTimeout(timer); this.pending.delete(control); }
+      }
       async sources(signal) {
+        if (!signal) return this.boundedRequest(4000, token => this.sources(token));
         var result = await this.request(this.item.Id + '/Sources', 'GET', signal);
         return field(result, 'Sources') || [];
       }
       async playbackInfo(id, position, audio, subtitle, signal) {
+        if (!signal) return this.boundedRequest(12000, token => this.playbackInfo(id, position, audio, subtitle, token));
         var defaultCap = this.deps.playbackManager.getMaxStreamingBitrate(this);
         if (!this.sameViewer()) throw new Error('Playback cancelled');
         var maxBitrate = this.qualityCap > 0 && defaultCap > 0 ? Math.min(this.qualityCap, defaultCap) : (this.qualityCap || defaultCap);
@@ -214,6 +225,13 @@
       async play(options) {
         this.cleanup();
         var revision = this.revision;
+        try { await this.startPlayback(options, revision); }
+        catch (error) {
+          if (revision === this.revision) this.cleanup();
+          throw error;
+        }
+      }
+      async startPlayback(options, revision) {
         this.item = options.item;
         this.api = this.deps.ServerConnections.getApiClient(this.item.ServerId);
         this.viewer = this.api.getCurrentUserId();
@@ -221,6 +239,7 @@
         this.disabledKey = 'federationAdaptiveDisabled:' + this.viewer;
         this.enabled = localStorage.getItem(this.disabledKey) !== 'true';
         this.createSurface();
+        this.opening = new AbortController();
         var sources = await this.sources();
         if (revision !== this.revision || !this.sameViewer()) throw new Error('Playback cancelled');
         var preferred = this.initialItemId === this.item.Id ? this.initialSourceId : null;
@@ -228,6 +247,7 @@
         if (preferred && preferred !== options.mediaSource.Id) {
           var replacement = await this.playbackInfo(preferred, options.playerStartPositionTicks / TICKS || 0,
             options.mediaSource.DefaultAudioStreamIndex, options.mediaSource.DefaultSubtitleStreamIndex, null);
+          if (revision !== this.revision || !this.sameViewer()) throw new Error('Playback cancelled');
           this.stopEncoding(options.playSessionId);
           Object.assign(options.mediaSource, replacement.MediaSources[0]);
           options.url = this.api.getUrl(options.mediaSource.TranscodingUrl);
@@ -252,7 +272,7 @@
         var initial;
         try {
           initial = await this.openSource(options.mediaSource, options.url, options.playSessionId,
-            this.offsetFor(options.url, options.transcodingOffsetTicks / TICKS || 0), options.playerStartPositionTicks / TICKS || 0);
+            this.offsetFor(options.url, options.transcodingOffsetTicks / TICKS || 0), options.playerStartPositionTicks / TICKS || 0, this.opening.signal);
         } catch (error) {
           if (revision !== this.revision || !this.enabled || this.policy.pinned) throw error;
           initial = await this.recoverStartup(sources, options);
@@ -276,13 +296,14 @@
             var tracks = compatible(this.policy.reference, candidate, this.policy.audio, this.policy.subtitle);
             if (!tracks) throw new Error('Replacement tracks do not match');
             var result = await this.playbackInfo(field(candidate, 'Id'), position, tracks.audio, tracks.subtitle, null);
+            if (revision !== this.revision || !this.sameViewer()) throw new Error('Playback cancelled');
             var source = result.MediaSources && result.MediaSources[0];
             var url = this.api.getUrl(source.TranscodingUrl);
             var session = result.PlaySessionId || new URL(url, this.api.serverAddress()).searchParams.get('PlaySessionId');
             if (!session || session === options.playSessionId || source.Id !== field(candidate, 'Id')) throw new Error('Replacement unavailable');
             var actual = compatible(this.policy.reference, Object.assign({}, candidate, { RunTimeTicks: source.RunTimeTicks, Streams: source.MediaStreams }), this.policy.audio, this.policy.subtitle);
             if (!actual || actual.audio !== tracks.audio || actual.subtitle !== tracks.subtitle || revision !== this.revision || !this.sameViewer()) throw new Error('Replacement changed');
-            entry = await this.openSource(source, url, session, this.offsetFor(url, position), position, null);
+            entry = await this.openSource(source, url, session, this.offsetFor(url, position), position, this.opening && this.opening.signal);
             if (revision !== this.revision || !this.enabled) throw new Error('Playback cancelled');
             sources = await this.sources();
             if (revision !== this.revision || !this.enabled || !this.stillEligible(sources, candidate, tracks)) throw new Error('Replacement changed');
@@ -357,6 +378,7 @@
           if (/\.m3u8(?:\?|$)/i.test(parsed.pathname + parsed.search)) {
             {
               var Hls = await loadHls(this.api);
+              if (signal && signal.aborted) throw new Error('Playback cancelled');
               if (!Hls || !Hls.isSupported()) throw new Error('HLS is not supported');
               entry.hls = new Hls(hlsOptions(at - offset));
               entry.hls.attachMedia(video); entry.hls.loadSource(parsed.href);
@@ -454,7 +476,8 @@
       schedule(immediate) {
         clearTimeout(this.timer);
         if (!this.active) return;
-        this.timer = setTimeout(() => this.evaluate().finally(() => this.schedule()), immediate ? 0 : 9000 + Math.random() * 2000);
+        var revision = this.revision;
+        this.timer = setTimeout(() => this.evaluate().finally(() => { if (revision === this.revision) this.schedule(); }), immediate ? 0 : 9000 + Math.random() * 2000);
       }
       async evaluate() {
         if (!this.enabled || !this.active || this.active.reloadTimer != null || this.policy.pinned || this.preparing || this.evaluating || document.fullscreenElement === this.active.video
@@ -488,7 +511,7 @@
             if (next) await this.prepare(next, false);
           }
         } catch (_) { /* A ranking service outage must not stop a playable stream. */ }
-        finally { this.evaluating = false; }
+        finally { if (revision === this.revision) this.evaluating = false; }
       }
       async adjustQuality(source, failed, healthyMs) {
         var now = Date.now();
@@ -594,7 +617,10 @@
       cancelPreparation() { if (this.preparing) this.preparing.abort.abort(); }
       cleanup() {
         this.nextRecovery = 0; this.failures = 0; this.waitingAt = 0;
-        this.revision++; clearTimeout(this.timer); clearTimeout(this.noticeTimer); this.cancelPreparation();
+        this.revision++; this.evaluating = false;
+        if (this.opening) this.opening.abort();
+        this.pending.forEach(control => control.abort()); this.pending.clear();
+        clearTimeout(this.timer); clearTimeout(this.noticeTimer); this.cancelPreparation();
         var old = this.active; this.active = null; this.disposeSource(old);
         if (this.surface) this.surface.remove(); this.surface = null;
       }

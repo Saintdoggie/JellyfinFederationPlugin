@@ -22,6 +22,19 @@ namespace Jellyfin.Plugin.Federation.Tests;
 /// </summary>
 public sealed class PeerCatalogWireTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Nested4KTracksOnlyPromotedForOneFile(bool single)
+    {
+        var item = JsonNode.Parse("""{"MediaStreams":[],"MediaSources":[{"MediaStreams":[{"Type":"Video","Width":3840,"Height":1608,"Path":"private","DeliveryUrl":"private"}]}]}""")!.AsObject();
+        if (!single) item["MediaSources"]!.AsArray().Add(new JsonObject());
+        PeerCatalogWire.CompactItem(item);
+        Assert.DoesNotContain("private", item.ToJsonString());
+        if (single) Assert.Equal(3840, item["MediaStreams"]![0]!["Width"]!.GetValue<int>());
+        else Assert.Empty(item["MediaStreams"]!.AsArray());
+    }
+
     private const string ItemId = "a6f6a6b1c0de4f6f9a1b2c3d4e5f6a7b";
 
     // Shaped like Jellyfin 12's /Users/{id}/Items output for a sync request.

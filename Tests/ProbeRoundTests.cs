@@ -65,6 +65,28 @@ public sealed class ProbeRoundTests
         Assert.Equal(returning.Id, Assert.Single(checks));
     }
 
+    [Fact]
+    public async Task ReconnectOvertakesSlowRoundAndLateFailureCannotUndoIt()
+    {
+        using var plugin = new RealPluginInstance();
+        var peer = new RemoteServer { Id = "return", Enabled = true, Kind = ServerKind.JellyfinAccount };
+        plugin.Configuration.RemoteServers = [peer];
+        var old = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int calls = 0;
+        using var service = Probes((_, _) => ++calls == 1 ? old.Task : Task.FromResult<string?>("up"));
+        service.RecordResult(peer, false, "down");
+        service.RecordResult(peer, false, "down");
+        var round = service.ProbeAllAsync();
+        try
+        {
+            await service.RecheckPairAsync(peer, default).WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.False(service.IsOffline(peer.Id));
+        }
+        finally { old.TrySetResult(null); await round; }
+        Assert.Null(service.GetAvailability(peer.Id)!.LastError);
+        Assert.Equal(2, calls);
+    }
+
     [Theory]
     [InlineData("removed")]
     [InlineData("disabled")]

@@ -131,6 +131,29 @@ public sealed class LinkedServerServiceTests
         return linked;
     }
 
+    [Fact]
+    public async Task StopCancelsPendingLinkedRefreshBeforeImport()
+    {
+        using var plugin = new RealPluginInstance();
+        LinkedPeer(plugin.Configuration);
+        var (service, handler) = NewService();
+        using var cleanup = service;
+        var hold = handler.HoldReply();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        handler.Answer = (_, _) => { entered.TrySetResult(); return (HttpStatusCode.OK, "{}"); };
+        service.InitialRefreshDelay = TimeSpan.Zero;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        try
+        {
+            await service.StartAsync(default);
+            await entered.Task.WaitAsync(stop.Token);
+            await service.StopAsync(stop.Token);
+            Assert.True(service.ExecuteTask!.IsCompleted);
+            Assert.Single(handler.Calls);
+        }
+        finally { hold.TrySetResult(); }
+    }
+
     private static (LinkedServerService Service, Handler Handler) NewService()
     {
         var handler = new Handler();

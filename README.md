@@ -10,7 +10,7 @@ their titles in your own libraries without copying the files. A reachable Direct
 This is NOT true federation: it does not connect you to unknown public Jellyfin servers. You only
 connect with servers whose admins you send a friend request to (or accept one from).
 
-Current release: **2.0.0** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
+Current release: **2.1.0** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
 
 ## Get started
 
@@ -46,9 +46,9 @@ A retry shows progress for the libraries involved in that run. Other libraries k
 
 ### If playback briefly loses the connection
 
-The optional adaptive web player can retry a missing segment while the video already in memory keeps playing. A receiver relaying an eligible stream can read ahead for up to four simultaneous plays, with a ceiling of 8 MiB per video or 2 MiB per audio stream. The reserve is temporary and starts filling as soon as the first bytes arrive. On a Direct connection the player manages its own network buffer.
+The optional adaptive web player can retry a missing segment while the video already in memory keeps playing. A receiver can read ahead for up to four eligible streams. Each video has an 8 MiB allowance and audio has 2 MiB. When memory permits, high-bitrate videos can share another 32 MiB to cover up to three seconds each. The four video reserves together stay within 64 MiB of media data. The reserve is temporary and starts filling as soon as the first bytes arrive. On a Direct connection the player manages its own network buffer.
 
-On a retry, Federation checks the requested range and the file identifiers available from the owner. A different file, a refused request or a revoked permission can still stop the stream. A sustained outage can drain the buffer. [See the 2.0.0 release notes and measurements](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/tag/2.0.0).
+On a retry, Federation checks the requested range and the file identifiers available from the owner. A different file, a refused request or a revoked permission can still stop the stream. A sustained outage can drain the buffer. [See the 2.1.0 release notes and measurements](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/tag/2.1.0).
 
 ### No public server address
 
@@ -80,9 +80,9 @@ With both peers on 1.5.0 or newer, a warmed index page can send only the changed
 
 The built-in compressor works automatically. [Optional Rust and Blood compression and build instructions](native/blood/README.md) are available for Linux x64.
 
-### Upgrading to 2.0
+### Upgrading to 2.1
 
-Federation 2.0 keeps the existing Jellyfin 12 catalog and plugin ID. Keep your existing friends and library mappings. You do not need to pair again. You can upgrade one server at a time. Upgrade both ends to get the new reconnect behavior and file checks. If you use Plex, update your existing Plex integration to the matching 2.0.0 package.
+Federation 2.1 keeps the existing Jellyfin 12 catalog and plugin ID. Keep your existing friends and library mappings. You do not need to pair again. You can upgrade one server at a time. Upgrade both ends to get the new reconnect behavior and file checks. If you use Plex, update your existing Plex integration to the matching 2.1.0 package.
 
 Back up the Jellyfin configuration, database and Federation plugin data before upgrading. Install the new version, restart Jellyfin and check the last successful sync for each library. For rollback, stop Jellyfin and restore the previous plugin and matching backup together.
 
@@ -113,7 +113,14 @@ Flex connects a stock Jellyfin account rather than a Federation friend. Use a de
   and without bulk permission each viewer can save 30 titles an hour from a friend.
 - Download to your server (admins): copy a friend's title into your Movies or Shows library
   (the default), another library, a new folder, or a separate "Federation Downloads" library.
-  Files are named so Jellyfin identifies them. Downloaded copies are never shared on to other friends.
+  Files are named so Jellyfin identifies them. Downloaded copies are excluded from onward sharing.
+- Keep `federation-downloaded-files.json` and its `.origins` file together when backing up the plugin data folder.
+  Older installations can have just the JSON list. If the plugin cannot read a record file, the dashboard
+  warns you and outgoing sharing pauses. Check permissions and restore the records from a consistent backup.
+  Deleting these files can remove the evidence that a movie came from a friend.
+- If the plugin cannot record a finished download, it keeps the staged file. After correcting the storage
+  problem, resume the transfer. Old replacement jobs stay paused even when a friend reconnects.
+  Use Storage cleanup for any explicit removal of a local copy.
 
 **Watching together**
 - Watch parties across servers using Jellyfin's group watching (SyncPlay): choose "New group with
@@ -134,7 +141,7 @@ Open **Settings → Advanced** to search all settings.
 
 ## Requirements
 
-- Jellyfin 12.x for the current release (2.0.0, built for .NET 10).
+- Jellyfin 12.x for the current release (2.1.0, built for .NET 10).
 - Jellyfin 10.11.x: use 0.0.135 (the last 10.11 build). The 12.x plugin cannot load on 10.11.
 - Use a server address your friends can reach, or [pair by code](docs/PAIRING.md) on supported Linux servers. Pairing requires outbound UDP, QUIC and ML-KEM support on both sides. Some routers prevent a direct server link.
 
@@ -144,7 +151,7 @@ Open **Settings → Advanced** to search all settings.
    `https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/manifest.json`
 2. Install the **Jellyfin Federation** plugin from the catalog.
 3. Restart Jellyfin, then open Dashboard → Plugins → Federation.
-4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-2.0.0.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
+4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-2.1.0.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
 
 Existing friend connections and settings are kept when you update. Plex settings and cached titles
 are also retained while the add-in is absent, but those sources cannot refresh or play until it is installed.
@@ -326,3 +333,13 @@ MIT License. See [LICENSE](LICENSE).
 ## Disclaimer
 
 This fork has been primarily written by AI and has not had a human review. Use it at your own risk.
+
+## Development notes and acknowledgments
+
+See the [current roadmap and technical references](docs/PLAYBACK-PLAN.md).
+Thanks to [C0PT3R’s MSFP](https://github.com/C0PT3R/jellyfin-plugin-msfp)
+for ideas on weighing identity evidence, [Lowitle’s Jellyfin to Jellyfin](https://github.com/Lowitle/jellyfin-to-jellyfin-plugin)
+for protecting existing exports during incomplete updates, and
+[JPKribs’ Server Sync](https://github.com/JPKribs/jellyfin-plugin-serversync)
+for reference points on range recovery and ambiguous matches. These
+changes were implemented independently.

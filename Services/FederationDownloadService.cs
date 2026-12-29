@@ -120,6 +120,28 @@ namespace Jellyfin.Plugin.Federation.Services
         internal async Task StampExistingDownloadedItemsAsync(CancellationToken cancellationToken)
         {
             var root = GetDownloadsRoot();
+            var registered = DownloadedFileRegistry.Snapshot();
+            if (!DownloadedFileRegistry.Available)
+                _logger.LogError("[Federation] Cannot read federation-downloaded-files.json or its .origins file. Repair the download records to restore outgoing sharing.");
+
+            // Ordinary libraries have no dedicated downloads folder. Only
+            // look up known paths, including those from a pre-upgrade list.
+            foreach (var (path, record) in registered)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (IsPathInsideRoot(path, root)) continue;
+                try
+                {
+                    var local = _libraryManager.FindByPath(path, false);
+                    if (local?.Path != null && DownloadedFileRegistry.Find(local.Path) == record)
+                        await PersistDownloadedStampAsync(local, record.Friend, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "[Federation] Could not restore a downloaded file's origin");
+                }
+            }
+
             if (string.IsNullOrEmpty(root) || !Directory.Exists(root))
             {
                 return;
@@ -157,7 +179,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     continue;
                 }
 
-                await PersistDownloadedStampAsync(item, "downloaded", cancellationToken).ConfigureAwait(false);
+                await PersistDownloadedStampAsync(item, DownloadedFileRegistry.Find(item.Path)?.Friend ?? "downloaded", cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -451,8 +473,29 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             foreach (var job in _queue.Load())
             {
-                DownloadProgressTracker.Restore(ToProgress(job));
+                if (!HoldRetiredReplacement(job)) DownloadProgressTracker.Restore(ToProgress(job));
             }
+        }
+
+        // A persisted replacement cannot stand in for fresh approval of a
+        // deletion. Keep the partial and let the administrator cancel the row.
+        private bool HoldRetiredReplacement(DownloadJob job)
+        {
+            if (!string.Equals(job.Kind, DownloadJob.KindQualityReplace, StringComparison.OrdinalIgnoreCase)
+                && job.DedupeKey?.StartsWith("qreplace:", StringComparison.OrdinalIgnoreCase) != true) return false;
+            const string reason = "Replacement downloads were retired. This job will stay paused. Cancel it and review copies in Storage cleanup.";
+            if (job.State != DownloadJob.StatePaused || job.PauseReason != reason)
+            {
+                job.State = DownloadJob.StatePaused;
+                job.PauseReason = reason;
+                try { PersistJob(job); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _logger.LogWarning(ex, "[Federation] Could not save the hold on a retired replacement");
+                }
+            }
+            DownloadProgressTracker.Restore(ToProgress(job));
+            return true;
         }
 
         /// <summary>
@@ -464,6 +507,7 @@ namespace Jellyfin.Plugin.Federation.Services
             foreach (var job in _queue.Load())
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (HoldRetiredReplacement(job)) continue;
                 if (IsServerOffline(job.ServerId))
                 {
                     PauseJob(job, "Paused — the source server is unreachable");
@@ -489,6 +533,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     continue;
                 }
 
+                if (!_cancellationSources.ContainsKey(job.OperationId) && HoldRetiredReplacement(job)) continue;
                 _pauseRequested[job.OperationId] = 1;
                 if (_cancellationSources.TryGetValue(job.OperationId, out var cts))
                 {
@@ -578,7 +623,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     throw new InvalidDataException("The downloaded file was empty, truncated, or was not valid media.");
                 }
 
-                File.Move(partialPath, destinationPath);
+                if (!PublishDownload(job, cancellationToken)) return;
                 partialPath = null;
 
                 // The file is committed. Nothing after this point may fail the job: a
@@ -715,7 +760,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     throw new InvalidDataException("The downloaded file was empty, truncated, or was not valid media.");
                 }
 
-                File.Move(partialPath, destinationPath);
+                if (!PublishDownload(job, cancellationToken)) return;
                 partialPath = null;
 
                 await RunPostMoveStepsAsync(destinationPath, server.Id, job).ConfigureAwait(false);
@@ -772,7 +817,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 // Same-directory move is atomic on supported filesystems: the
                 // managed library never observes a partially-written movie.
-                File.Move(partialPath, committedPath);
+                if (!PublishDownload(job, cancellationToken)) return;
                 partialPath = null;
 
                 await StampDownloadedCopyAsync(committedPath, server.Id).ConfigureAwait(false);
@@ -943,6 +988,57 @@ namespace Jellyfin.Plugin.Federation.Services
             };
         }
 
+        private bool PublishDownload(DownloadJob job, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var file = new FileInfo(job.PartialPath!);
+            job.ValidatedLength = file.Length;
+            job.ValidatedWriteTicks = file.LastWriteTimeUtc.Ticks;
+            try
+            {
+                PersistJob(job);
+                token.ThrowIfCancellationRequested();
+                DownloadedFileRegistry.Publish(job.PartialPath!, job.DestinationPath!, job.ServerId!, job.OperationId);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // The full file is still in staging. In particular, the
+                // ordinary disk-full failure path must never discard it.
+                _logger.LogWarning(ex, "[Federation] Could not publish a completed transfer. Keeping its staged file.");
+                const string reason = "File downloaded. Check the destination, download records and free space, then resume.";
+                try { PauseJob(job, reason); }
+                catch (Exception saveError) when (saveError is IOException or UnauthorizedAccessException)
+                {
+                    DownloadProgressTracker.Pause(job.OperationId, reason);
+                    _logger.LogWarning(saveError, "[Federation] Could not persist download pause");
+                }
+                return false;
+            }
+        }
+
+        // A crash after rename but before queue removal must not fetch the
+        // movie again. Never adopt an unrelated file at the same destination.
+        private async Task<bool> RecoverPublishedAsync(DownloadJob job)
+        {
+            if (job.Kind is not (DownloadJob.KindBrowse or DownloadJob.KindFederated)
+                || string.IsNullOrWhiteSpace(job.DestinationPath) || !File.Exists(job.DestinationPath)) return false;
+            var record = DownloadedFileRegistry.Find(job.DestinationPath);
+            var file = new FileInfo(job.DestinationPath);
+            if (record == null || record.Operation != job.OperationId || record.Friend != job.ServerId
+                || File.Exists(job.PartialPath) || record.Length != file.Length || record.Modified != file.LastWriteTimeUtc.Ticks
+                || record.Length != job.ValidatedLength || record.Modified != job.ValidatedWriteTicks
+                || !AreJobPathsInsideRoot(job.TargetRoot ?? GetDownloadsRoot(), job.DestinationPath, job.PartialPath))
+            {
+                PauseJob(job, "The destination already exists. Check the file before cancelling or starting another download.");
+                return true;
+            }
+
+            await RunPostMoveStepsAsync(job.DestinationPath, record.Friend, job).ConfigureAwait(false);
+            SucceedJob(job, "Downloaded before restart. Library scan requested.");
+            return true;
+        }
+
         private void EnqueueAndStart(DownloadJob job, Func<CancellationToken, Task> worker)
         {
             PersistJob(job);
@@ -956,7 +1052,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             operationId = null;
             var job = _queue.FindByDedupeKey(dedupeKey);
-            if (job == null)
+            if (job == null || HoldRetiredReplacement(job))
             {
                 return false;
             }
@@ -974,6 +1070,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
         private void ResumeJob(DownloadJob job)
         {
+            if (HoldRetiredReplacement(job)) return;
             var cts = new CancellationTokenSource();
             if (!_cancellationSources.TryAdd(job.OperationId, cts))
             {
@@ -1002,6 +1099,7 @@ namespace Jellyfin.Plugin.Federation.Services
             _cancellationSources.TryGetValue(job.OperationId, out var ownedCts);
             try
             {
+                if (await RecoverPublishedAsync(job).ConfigureAwait(false)) return;
                 switch (job.Kind)
                 {
                     case DownloadJob.KindBrowse:
@@ -1018,25 +1116,14 @@ namespace Jellyfin.Plugin.Federation.Services
                         }
 
                     case DownloadJob.KindQualityReplace:
-                        {
-                            if (!Guid.TryParse(job.LocalItemId, out var oldItemGuid))
-                            {
-                                FailPermanently(job, "Invalid item id.");
-                                return;
-                            }
-
-                            var server = _federationManager.GetServer(job.ServerId ?? string.Empty);
-                            if (server == null)
-                            {
-                                FailPermanently(job, "Source server is not configured.");
-                                return;
-                            }
-
-                            await RunQualityReplaceAsync(job, oldItemGuid, server, job.RemoteItemId ?? string.Empty, job.ItemName, cancellationToken).ConfigureAwait(false);
-                            return;
-                        }
+                        HoldRetiredReplacement(job);
+                        return;
 
                     default:
+                        PauseJob(job, "This download type is unavailable. Cancel the job and start a new download.");
+                        return;
+
+                    case DownloadJob.KindFederated:
                         {
                             if (!Guid.TryParse(job.LocalItemId, out var itemGuid))
                             {
@@ -1112,7 +1199,12 @@ namespace Jellyfin.Plugin.Federation.Services
 
             server = current;
             var partialPath = job.PartialPath ?? throw new InvalidOperationException("Download path was not allocated.");
-            var resumeFrom = File.Exists(partialPath) ? new FileInfo(partialPath).Length : 0;
+            var staged = new FileInfo(partialPath);
+            if (job.ValidatedLength is > 0 && staged.Exists && job.ValidatedLength == staged.Length
+                && job.ValidatedWriteTicks == staged.LastWriteTimeUtc.Ticks)
+                return;
+
+            var resumeFrom = staged.Exists ? staged.Length : 0;
             if (resumeFrom > 0)
             {
                 DownloadProgressTracker.UpdateBytes(job.OperationId, resumeFrom, job.TotalBytes, status);
@@ -1514,17 +1606,12 @@ namespace Jellyfin.Plugin.Federation.Services
                 return;
             }
 
-            PersistDownloadedStampAsync(item, origin ?? "downloaded", CancellationToken.None).GetAwaiter().GetResult();
+            PersistDownloadedStampAsync(item, origin ?? DownloadedFileRegistry.Find(item.Path)?.Friend ?? "downloaded", CancellationToken.None).GetAwaiter().GetResult();
         }
 
         private async Task StampDownloadedCopyAsync(string destinationPath, string origin)
         {
             RememberPendingDownload(destinationPath, origin);
-
-            // Outside the downloads folder the path alone no longer says "a
-            // friend's copy", and the stamp only lands after the scan: remember
-            // the file so it is never offered back to friends in between.
-            DownloadedFileRegistry.Add(destinationPath);
 
             BaseItem? item;
             try
@@ -1547,6 +1634,7 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             if (!FederationLibraryManager.TryStampDownloadedCopy(item, origin))
             {
+                if (FederationLibraryManager.GetFederationDownloadedFrom(item) != null) ForgetPendingDownload(item.Path);
                 return;
             }
 
@@ -1563,7 +1651,14 @@ namespace Jellyfin.Plugin.Federation.Services
             }
             catch (Exception ex)
             {
+                // A failed save leaves the object mutated. Undo only our own
+                // stamp so the next scan can retry even on the same object.
+                if (FederationLibraryManager.GetFederationDownloadedFrom(item) == origin)
+                    item.ProviderIds.Remove(FederationLibraryManager.FederationDownloadedFromProviderId);
+                if (!string.IsNullOrWhiteSpace(item.Path)) RememberPendingDownload(item.Path, origin);
+                cancellationToken.ThrowIfCancellationRequested();
                 _logger.LogWarning(ex, "[Federation] Could not persist download origin on {Name}", item.Name);
+                return;
             }
 
             ForgetPendingDownload(item.Path);

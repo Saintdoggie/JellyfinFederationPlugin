@@ -12,6 +12,25 @@ namespace Jellyfin.Plugin.Federation.Tests;
 
 public class PlaybackRegressionTests
 {
+    [Theory]
+    [InlineData("https://friend.example", true)]
+    [InlineData("http://friend.example", false)]
+    [InlineData("https://192.168.12.30", false)]
+    public void BrokenLinkRedirectOnlyUsesAnAddressThePlayerCanOpen(string address, bool reachable)
+    {
+        var context = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        context.Request.Scheme = "https";
+        context.Connection.RemoteIpAddress = IPAddress.Parse("192.168.11.10");
+        var controller = new DirectLinkController(null!)
+        {
+            ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext { HttpContext = context }
+        };
+        var server = new RemoteServer { Url = address, Enabled = true };
+        controller.RedirectToFriend(server, "/Plugins/Federation/Peer/Play/session/main.m3u8");
+        Assert.Equal(reachable ? 307 : 503, context.Response.StatusCode);
+        Assert.Equal(reachable, context.Response.Headers.ContainsKey("Location"));
+    }
+
     [Fact]
     public void UniversalAudio_UsesOnlyResolvedInternalUser()
     {

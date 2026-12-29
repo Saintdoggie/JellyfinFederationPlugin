@@ -36,6 +36,24 @@ namespace Jellyfin.Plugin.Federation.Services
         private static readonly AsyncLocal<(Guid ItemId, string SourceId)> Lookup = new();
         internal static string RequestedSourceId(Guid itemId) => Lookup.Value.ItemId == itemId ? Lookup.Value.SourceId : null;
 
+        // The static stream action needs the selected source only. Keep the
+        // authenticated user for Jellyfin's checks and track defaults, and scope
+        // the selector to this call so a later browse still gets every version.
+        internal async Task<IReadOnlyList<MediaSourceInfo>> GetSelectedSourcesAsync(
+            BaseItem item, User user, string sourceId, bool enablePathSubstitution, CancellationToken token)
+        {
+            var previous = Lookup.Value;
+            Lookup.Value = (item.Id, sourceId);
+            try
+            {
+                return await GetPlaybackMediaSources(item, user, false, enablePathSubstitution, token).ConfigureAwait(false);
+            }
+            finally
+            {
+                Lookup.Value = previous;
+            }
+        }
+
         private readonly IMediaSourceManager _inner;
         private readonly Microsoft.AspNetCore.Http.IHttpContextAccessor _httpContextAccessor;
 
@@ -107,15 +125,17 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <inheritdoc />
         public async Task<MediaSourceInfo> GetMediaSource(BaseItem item, string mediaSourceId, string liveStreamId, bool enablePathSubstitution, CancellationToken cancellationToken)
         {
-            Lookup.Value = (item?.Id ?? Guid.Empty, mediaSourceId);
             if (string.IsNullOrEmpty(liveStreamId) && item != null && FederationLibraryManager.GetFederationKey(item) != null)
             {
                 // Same lookup Jellyfin's own GetMediaSource does, but through this
                 // wrapper so the id resolves to the source PlaybackInfo handed out.
-                var sources = await GetPlaybackMediaSources(item, null, false, enablePathSubstitution, cancellationToken).ConfigureAwait(false);
+                var sources = await GetSelectedSourcesAsync(item, null, mediaSourceId, enablePathSubstitution, cancellationToken).ConfigureAwait(false);
                 return sources.FirstOrDefault(s => string.Equals(s.Id, mediaSourceId, StringComparison.OrdinalIgnoreCase));
             }
 
+            // Locally owned titles can also offer friend copies. Keep an
+            // explicit local version from probing those offers.
+            Lookup.Value = (item?.Id ?? Guid.Empty, mediaSourceId);
             var source = await _inner.GetMediaSource(item, mediaSourceId, liveStreamId, enablePathSubstitution, cancellationToken).ConfigureAwait(false);
             if (source != null)
             {

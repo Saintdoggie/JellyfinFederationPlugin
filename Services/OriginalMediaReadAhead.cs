@@ -23,10 +23,40 @@ internal sealed class OriginalMediaReadAhead : IAsyncDisposable
     // Busy servers keep serving additional plays with the ordinary streaming relay.
     private static readonly SemaphoreSlim Slots = new(4, 4);
     // The receiving hop must never displace an owner's original-file reader.
-    // Four independent player streams, up to 8 MiB each, no storage on disk.
+    // Four independent streams keep their original allowance. High bitrate
+    // videos can borrow from one shared 32 MiB pool when memory permits.
     private static readonly SemaphoreSlim ReceiverSlots = new(4, 4);
     internal const int ReceiverLimit = 8 * MinimumBytes;
+    private static readonly ReservePool Extra = new(32 * MinimumBytes);
+    private readonly int _borrowed;
     private readonly int _limit;
+
+    internal sealed class ReservePool(int capacity)
+    {
+        private readonly object _gate = new();
+        private int _available = capacity;
+
+        internal int Rent(int? bitrate, long remaining, long headroom)
+        {
+            if (bitrate is not > 0 || headroom < 256L * MinimumBytes) return 0;
+            // At most three seconds of this stream, including the normal
+            // allowance. Never borrow for short probes or small seeks.
+            var extra = Math.Min(remaining, bitrate.Value * 3L / 8) - ReceiverLimit;
+            if (extra <= 0) return 0;
+            lock (_gate)
+            {
+                var take = (int)Math.Min(_available, extra);
+                _available -= take;
+                return take;
+            }
+        }
+
+        internal void Return(int bytes)
+        {
+            lock (_gate) _available += bytes;
+        }
+    }
+
     private readonly SemaphoreSlim _slot;
     private ExceptionDispatchInfo? _failure;
     private readonly Pipe _pipe = new(new PipeOptions(pauseWriterThreshold: MaximumBytes + ChunkBytes,
@@ -38,29 +68,38 @@ internal sealed class OriginalMediaReadAhead : IAsyncDisposable
     private readonly CancellationTokenSource _stop;
     private readonly Task _producer;
     private long _uploaded;
+    private long _interruptedAfter;
+    internal long InterruptedAfter => Volatile.Read(ref _interruptedAfter);
     private long _sampleBytes;
     private long _sampleStart;
     private readonly OriginalMediaKind _kind;
     private readonly int _mediaReserve;
     private int _target;
 
-    private OriginalMediaReadAhead(Stream source, CancellationToken token, int? mediaBitrate, OriginalMediaKind kind, bool receiving)
+    private OriginalMediaReadAhead(Stream source, CancellationToken token, int? mediaBitrate, OriginalMediaKind kind, bool receiving, long remaining, TimeSpan? upstreamSilence)
     {
         _slot = receiving ? ReceiverSlots : Slots;
-        _limit = receiving ? Math.Min(ReceiverLimit, MaximumFor(kind)) : MaximumFor(kind);
+        if (receiving && kind == OriginalMediaKind.Video && mediaBitrate > 0 && remaining > ReceiverLimit)
+        {
+            var memory = GC.GetGCMemoryInfo();
+            var headroom = Math.Min(memory.TotalAvailableMemoryBytes - GC.GetTotalMemory(false),
+                memory.HighMemoryLoadThresholdBytes - memory.MemoryLoadBytes);
+            _borrowed = Extra.Rent(mediaBitrate, remaining, headroom);
+        }
+        _limit = receiving ? Math.Min(ReceiverLimit + _borrowed, MaximumFor(kind)) : MaximumFor(kind);
         _kind = kind;
         _mediaReserve = MediaReserve(mediaBitrate, kind);
         _target = Math.Clamp(_mediaReserve, MinimumFor(kind), _limit);
         _stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         Reader = _pipe.Reader.AsStream(leaveOpen: true);
-        _producer = Task.Run(() => FillAsync(source, _stop.Token));
+        _producer = Task.Run(() => FillAsync(source, remaining, upstreamSilence, _stop.Token));
     }
 
     internal Stream Reader { get; }
 
-    internal static OriginalMediaReadAhead? TryStart(Stream source, long? remainingBytes, CancellationToken token, int? mediaBitrate = null, OriginalMediaKind kind = OriginalMediaKind.Video, bool receiving = false)
+    internal static OriginalMediaReadAhead? TryStart(Stream source, long? remainingBytes, CancellationToken token, int? mediaBitrate = null, OriginalMediaKind kind = OriginalMediaKind.Video, bool receiving = false, TimeSpan? upstreamSilence = null)
         => remainingBytes >= (kind == OriginalMediaKind.Audio ? 256 * 1024 : MinimumBytes) && !token.IsCancellationRequested && (receiving ? ReceiverSlots : Slots).Wait(0)
-            ? new OriginalMediaReadAhead(source, token, mediaBitrate, kind, receiving)
+            ? new OriginalMediaReadAhead(source, token, mediaBitrate, kind, receiving, remainingBytes.Value, upstreamSilence)
             : null;
 
     private static int MinimumFor(OriginalMediaKind kind) => kind == OriginalMediaKind.Audio ? AudioMinimumBytes : MinimumBytes;
@@ -101,11 +140,12 @@ internal sealed class OriginalMediaReadAhead : IAsyncDisposable
         _room.Writer.TryWrite(true);
     }
 
-    private async Task FillAsync(Stream source, CancellationToken token)
+    private async Task FillAsync(Stream source, long remaining, TimeSpan? upstreamSilence, CancellationToken token)
     {
+        long fetched = 0;
+        using var idle = upstreamSilence.HasValue ? CancellationTokenSource.CreateLinkedTokenSource(token) : null;
         try
         {
-            long fetched = 0;
             while (true)
             {
                 token.ThrowIfCancellationRequested();
@@ -119,7 +159,13 @@ internal sealed class OriginalMediaReadAhead : IAsyncDisposable
                 var length = (int)Math.Min(room, ChunkBytes);
                 // Reuse the tail of a pipe segment even when the socket returns tiny reads.
                 var memory = _pipe.Writer.GetMemory();
-                var count = await source.ReadAsync(memory[..Math.Min(length, memory.Length)], token).ConfigureAwait(false);
+                // Only time an outstanding upstream read. A full reserve or
+                // a paused downstream writer is never evidence of an outage.
+                var overlap = idle != null && fetched - Volatile.Read(ref _uploaded) >= 4 * ChunkBytes
+                    && fetched < remaining;
+                if (overlap) idle!.CancelAfter(upstreamSilence!.Value);
+                var count = await source.ReadAsync(memory[..Math.Min(length, memory.Length)], overlap ? idle!.Token : token).ConfigureAwait(false);
+                if (overlap) idle!.CancelAfter(Timeout.InfiniteTimeSpan);
                 if (count == 0) break;
 
                 fetched += count;
@@ -137,6 +183,10 @@ internal sealed class OriginalMediaReadAhead : IAsyncDisposable
         }
         finally
         {
+            // Publish a fixed boundary only after the writer has stopped.
+            // The consumer may already be delivering earlier bytes.
+            if (!token.IsCancellationRequested && fetched > 0 && fetched < remaining)
+                Volatile.Write(ref _interruptedAfter, fetched);
             await _pipe.Writer.CompleteAsync().ConfigureAwait(false);
         }
     }
@@ -159,6 +209,7 @@ internal sealed class OriginalMediaReadAhead : IAsyncDisposable
         finally
         {
             _stop.Dispose();
+            if (_borrowed != 0) Extra.Return(_borrowed);
             _slot.Release();
         }
     }

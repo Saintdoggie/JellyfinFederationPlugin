@@ -70,6 +70,57 @@ internal sealed class WatchProgressJournal(string? filePath)
         => Records.TryGetValue((user, item), out var row) && Trusted(row) ? row : null;
     private bool Trusted(WatchRecord row) => row.SplitUtc == SplitUtc(row.Item) && !_pendingReplay.Contains(row.Item);
 
+    // Keys point to records, not saved positions. Rechecking trust on
+    // each read keeps split and replay fences effective without a rebuild.
+    private Dictionary<(string, string), List<(Guid User, Guid Item)>>? _byProvider;
+
+    private Dictionary<(string, string), List<(Guid User, Guid Item)>> ProviderIndex
+    {
+        get
+        {
+            if (_byProvider != null) return _byProvider;
+            var index = new Dictionary<(string, string), List<(Guid, Guid)>>();
+            foreach (var row in Records.Values) Index(index, row);
+            return _byProvider = index;
+        }
+    }
+
+    private static void Index(Dictionary<(string, string), List<(Guid, Guid)>> index, WatchRecord row)
+    {
+        foreach (var key in row.Identity.Ids.Keys())
+        {
+            if (!index.TryGetValue(key, out var rows)) index[key] = rows = new(1);
+            rows.Add((row.User, row.Item));
+        }
+    }
+
+    internal bool HasTrustedRow((string, string) key)
+    {
+        if (ProviderIndex.TryGetValue(key, out var entries))
+            foreach (var entry in entries)
+                if (Trusted(Records[entry])) return true;
+        return false;
+    }
+
+    internal IEnumerable<WatchRecord> RelatedRows(WatchProviders ids, Guid? viewer = null)
+    {
+        var index = ProviderIndex;
+        // With a single ID each row occurs once. Only multi-ID titles
+        // can need a set to collapse the same row found via another ID.
+        HashSet<(Guid, Guid)>? seen = (ids.Tmdb != null && (ids.Tvdb != null || ids.Imdb != null))
+            || (ids.Tvdb != null && ids.Imdb != null) ? new() : null;
+        foreach (var key in ids.Keys())
+        {
+            if (!index.TryGetValue(key, out var entries)) continue;
+            foreach (var entry in entries)
+            {
+                if ((viewer.HasValue && viewer != entry.User) || seen?.Add(entry) == false) continue;
+                var row = Records[entry];
+                if (Trusted(row)) yield return row;
+            }
+        }
+    }
+
     internal DateTime? SplitUtc(Guid item)
     {
         _ = Records; // load the split index together with the rows
@@ -146,6 +197,19 @@ internal sealed class WatchProgressJournal(string? filePath)
         var previous = Records.GetValueOrDefault((record.User, record.Item));
         if (previous == record) return;
         if (previous == null && Records.Count >= MaxRecords) throw new InvalidDataException();
+        if (_byProvider != null && previous?.Identity.Ids != record.Identity.Ids)
+        {
+            if (previous != null)
+            {
+                foreach (var key in previous.Identity.Ids.Keys())
+                {
+                    var rows = _byProvider[key];
+                    rows.Remove((record.User, record.Item));
+                    if (rows.Count == 0) _byProvider.Remove(key);
+                }
+            }
+            Index(_byProvider, record);
+        }
         Records[(record.User, record.Item)] = record;
         _dirty = true;
     }
@@ -171,6 +235,7 @@ internal sealed class WatchProgressJournal(string? filePath)
         catch
         {
             _records = original;
+            _byProvider = null;
             _dirty = wasDirty;
             throw;
         }

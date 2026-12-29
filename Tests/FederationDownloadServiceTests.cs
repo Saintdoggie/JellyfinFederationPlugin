@@ -807,6 +807,161 @@ public class FederationDownloadServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task CompletedTransferSurvivesUnwritableRegistryAndResumeWithoutDownloadingAgain()
+    {
+        var folder = Directory.CreateTempSubdirectory("fed-guard-");
+        var repo = Path.Combine(folder.FullName, "registry.json");
+        DownloadedFileRegistry.StorePathOverride = repo;
+        try
+        {
+            ConfigureQualityReplacement();
+            var block = Directory.CreateDirectory(repo + ".origins.tmp");
+            var downloads = 0;
+            var service = CreateQualityService((path, token) =>
+            {
+                downloads++;
+                return File.WriteAllBytesAsync(path, ValidMediaBytes(), token);
+            }, () => true);
+            var (started, message, operation) = service.StartBrowseDownload("server-1", "movie", "Test");
+            Assert.True(started, message);
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (DownloadProgressTracker.Get(operation!)?.Paused != true) await Task.Delay(10, stop.Token);
+            var job = Assert.IsType<DownloadJob>(new FederationDownloadQueue().Get(operation!));
+            Assert.False(File.Exists(job.DestinationPath));
+            Assert.Equal(ValidMediaBytes(), await File.ReadAllBytesAsync(job.PartialPath!));
+            block.Delete();
+            DownloadedFileRegistry.Reset();
+            var restart = CreateQualityService((_, _) => { downloads++; return Task.CompletedTask; }, () => true);
+            await restart.ResumeIncompleteDownloadsAsync(stop.Token);
+            var complete = await WaitForCompletion(operation!);
+            Assert.True(complete.Success, complete.Status);
+            Assert.Equal(1, downloads);
+            Assert.Equal(ValidMediaBytes(), await File.ReadAllBytesAsync(job.DestinationPath!));
+            Assert.Equal("server-1", DownloadedFileRegistry.Find(job.DestinationPath)?.Friend);
+        }
+        finally
+        {
+            DownloadedFileRegistry.StorePathOverride = null;
+            DownloadedFileRegistry.Reset();
+            folder.Delete(true);
+        }
+    }
+
+    [Fact]
+    public async Task RestartRepairsOrdinaryLibraryStampAndFinishesAlreadyRenamedJob()
+    {
+        var folder = Directory.CreateTempSubdirectory("fed-origin-");
+        try
+        {
+            var destination = Path.Combine(folder.FullName, "Saved.mkv");
+            var partial = destination + ".partial";
+            await File.WriteAllBytesAsync(partial, ValidMediaBytes());
+            var job = new DownloadJob
+            {
+                OperationId = Guid.NewGuid().ToString("N"), Kind = DownloadJob.KindBrowse, ItemName = "Saved",
+                ServerId = "original-owner", TargetRoot = folder.FullName, TargetLibrary = "Movies",
+                DestinationPath = destination, PartialPath = partial,
+                ValidatedLength = new FileInfo(partial).Length, ValidatedWriteTicks = File.GetLastWriteTimeUtc(partial).Ticks
+            };
+            var queue = new FederationDownloadQueue();
+            queue.Upsert(job);
+            DownloadedFileRegistry.Publish(partial, destination, job.ServerId, job.OperationId);
+            DownloadedFileRegistry.Reset();
+            var copy = new Movie { Id = Guid.NewGuid(), Path = destination };
+            _libraryManager.Setup(l => l.FindByPath(destination, false)).Returns(copy);
+            _libraryManager.Setup(l => l.GetItemById(copy.Id)).Returns(copy);
+            var saved = 0;
+            _libraryManager.Setup(l => l.UpdateItemsAsync(It.IsAny<IReadOnlyList<BaseItem>>(),
+                It.IsAny<BaseItem>(), It.IsAny<ItemUpdateType>(), It.IsAny<CancellationToken>()))
+                .Returns(() => ++saved == 1 ? Task.FromException(new IOException("busy")) : Task.CompletedTask);
+            await _service.StampExistingDownloadedItemsAsync(default);
+            Assert.Equal(1, saved);
+            Assert.Null(FederationLibraryManager.GetFederationDownloadedFrom(copy));
+            Assert.False(new FederationPeerAccessService(_libraryManager.Object).IsItemVisible(
+                new RemoteServer { ShareAllLibraries = true }, null, copy.Id, "Movies"));
+            await _service.StampExistingDownloadedItemsAsync(default);
+            Assert.Equal("original-owner", FederationLibraryManager.GetFederationDownloadedFrom(copy));
+            await _service.ResumeIncompleteDownloadsAsync(default);
+            Assert.True((await WaitForCompletion(job.OperationId)).Success);
+            Assert.Equal(2, saved);
+            Assert.Null(queue.Get(job.OperationId));
+            Assert.Equal(ValidMediaBytes(), await File.ReadAllBytesAsync(destination));
+            _clientFactory.VerifyNoOtherCalls();
+        }
+        finally { folder.Delete(true); }
+    }
+
+    [Fact]
+    public void BrokenDownloadRecordsArePreservedAndNeverAssumedEmpty()
+    {
+        var folder = Directory.CreateTempSubdirectory("fed-broken-");
+        var registry = Path.Combine(folder.FullName, "registry.json");
+        DownloadedFileRegistry.StorePathOverride = registry;
+        try
+        {
+            File.WriteAllText(registry, "{ broken");
+            var partial = Path.Combine(folder.FullName, "new.partial");
+            var final = Path.Combine(folder.FullName, "new.mkv");
+            File.WriteAllBytes(partial, ValidMediaBytes());
+            Assert.False(DownloadedFileRegistry.Available);
+            Assert.Throws<IOException>(() => DownloadedFileRegistry.Publish(partial, final, "friend", "job"));
+            Assert.True(File.Exists(partial));
+            Assert.False(File.Exists(final));
+            Assert.Equal("{ broken", File.ReadAllText(registry));
+            Assert.True(FederationLibraryManager.IsIneligibleForOutgoingShare(new Movie { Path = final }));
+            File.WriteAllText(registry, "[]");
+            DownloadedFileRegistry.Reset();
+            Assert.True(DownloadedFileRegistry.Available);
+            File.WriteAllText(final, "original");
+            Assert.Throws<IOException>(() => DownloadedFileRegistry.Publish(partial, final, "friend", "job"));
+            Assert.Equal("original", File.ReadAllText(final));
+            Assert.False(DownloadedFileRegistry.Contains(final));
+        }
+        finally
+        {
+            DownloadedFileRegistry.StorePathOverride = null;
+            DownloadedFileRegistry.Reset();
+            folder.Delete(true);
+        }
+    }
+
+    [Theory]
+    [InlineData("running")]
+    [InlineData("paused")]
+    public async Task LegacyReplacementNeverResumesOrRemovesFiles(string state)
+    {
+        var item = ConfigureQualityReplacement();
+        var transfers = 0;
+        var service = CreateQualityService((_, _) => { transfers++; return Task.CompletedTask; }, () => true);
+        var root = FederationDownloadService.GetDownloadsRoot();
+        Directory.CreateDirectory(root);
+        var job = new DownloadJob
+        {
+            OperationId = Guid.NewGuid().ToString("N"), Kind = DownloadJob.KindQualityReplace,
+            LocalItemId = item.Id.ToString(), ServerId = "server-1", RemoteItemId = "remote-1",
+            DedupeKey = "qreplace:" + item.Id, State = state, ItemName = item.Name,
+            DestinationPath = Path.Combine(root, "new.mkv"), PartialPath = Path.Combine(root, ".new.partial")
+        };
+        await File.WriteAllTextAsync(job.PartialPath, "kept");
+        var queue = new FederationDownloadQueue();
+        queue.Upsert(job);
+        service.HydrateProgressFromQueue();
+        await service.ResumeIncompleteDownloadsAsync(default);
+        service.PauseForServer("server-1", "offline");
+        service.ResumePausedForServer("server-1");
+        var held = Assert.IsType<DownloadJob>(queue.Get(job.OperationId));
+        Assert.Equal(DownloadJob.StatePaused, held.State);
+        Assert.Contains("Storage cleanup", held.PauseReason);
+        Assert.True(DownloadProgressTracker.Get(job.OperationId)!.Paused);
+        Assert.True(_plugin.Configuration.EnableQualityReplacementActions);
+        Assert.Equal(0, transfers);
+        Assert.Equal("kept", await File.ReadAllTextAsync(job.PartialPath));
+        _libraryManager.Verify(l => l.DeleteItem(It.IsAny<BaseItem>(), It.IsAny<DeleteOptions>()), Times.Never);
+        Assert.True(service.CancelDownload(job.OperationId).Success);
+        Assert.Null(queue.Get(job.OperationId));
+    }
+
+    [Fact]
     public void HydrateProgressFromQueue_RestoresPausedTransfer()
     {
         var itemId = Guid.NewGuid();

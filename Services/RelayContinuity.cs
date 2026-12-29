@@ -49,6 +49,12 @@ internal sealed class RelayContinuity
         _end = headers.ContentRange?.To ?? _total - 1;
     }
 
+    // A silent read is only worth abandoning early if we can verify the
+    // continuation. Unversioned streams keep the full idle allowance.
+    internal bool CanReopen(long offset, bool verifiedLocalFile)
+        => _end is long end && offset > 0 && offset <= end
+            && (verifiedLocalFile || _tag != null || !string.IsNullOrWhiteSpace(_stamp));
+
     internal void Prepare(HttpRequestMessage next)
     {
         // Only the upstream's own validator travels back to it. Preserve
