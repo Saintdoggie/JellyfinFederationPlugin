@@ -2,6 +2,16 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 2.1.2 · Seek reliability
+
+- [x] Refuse a known file mismatch on a bound app range. Test a fresh device retry with two different encodings and a failing owner.
+- [ ] Measure how each physical app reports a failed stop, including whether it supplies the session, source and Failed flag. Apps that omit those fields retain normal behavior.
+- [x] Check the displayed frame after a burst of jumps on an MP4 and a long-GOP MKV in Direct and Proxy modes.
+- [x] Retain the device's selected owner through a metadata refresh. Revalidate the selection before using it.
+- [x] Exercise a silent first read after a nonzero range and reject a changed file on retry.
+- [ ] Check the new timing path on a physical player. Test private links and a wider selection of subtitle, alternate-track and long-duration files. Measure full transcodes separately.
+- [ ] Measure fallback when the selected owner takes longer than the short head start and another owner is also slow.
+
 ## 2.1.1 · Browser seeks
 
 - [x] Reproduce a stalled backward seek on a merged movie and check decoded frames in both directions in Chromium. Keep the original stream available for compatible H.264/AAC files in Direct and Proxy mode.

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Check actual decoded frames while seeking a long-GOP movie in Jellyfin Web.
 
-Use --mode Direct and --mode Proxy. Two isolated owners share the same MP4
+Use --mode Direct and --mode Proxy. Add --mkv to exercise HLS remuxes
+and --burst to repeat skips. Two isolated owners share the same movie
 with a third server. An ordinary viewer opens the merged title, pauses, seeks
 both ways on the player controls and watches to the end. Requires Playwright.
 """
@@ -14,7 +15,7 @@ from federation_recovery_original_smoke import browser_routes
 from federation_standby_smoke import smoke
 
 
-def watch(receiver, friends, item, movie, mode):
+def watch(receiver, friends, item, movie, mode, burst):
     from playwright.sync_api import sync_playwright
 
     base = receiver['base']
@@ -30,13 +31,15 @@ def watch(receiver, friends, item, movie, mode):
             server = page.evaluate('ApiClient.serverId()')
             federation_browser.go(page, base, f'#/details?id={item}&serverId={server}')
             page.locator('.itemDetailPage:not(.hide)').first.wait_for()
-            ranges, playlists = [], []
+            ranges, playlists, segments = [], [], []
 
             def observe(response):
                 url = urlsplit(response.url)
                 path = url.path.lower()
                 if path.endswith('.m3u8'):
                     playlists.append(response.status)
+                if response.status == 200 and '/hls1/' in path and path.endswith('.mp4'):
+                    segments.append(url.netloc == urlsplit(base).netloc)
                 if response.status == 206 and ('/videos/' in path or '/plugins/federation/' in path):
                     ranges.append(url.netloc == urlsplit(base).netloc)
 
@@ -76,20 +79,29 @@ def watch(receiver, friends, item, movie, mode):
                 slider.wait_for()
                 page.wait_for_timeout(350)  # let the controls slide into place
                 box = slider.bounding_box()
-                before = page.evaluate('frameProbe.frames')
+                if burst and target == 12:
+                    for intermediate in (23, 70, 43):
+                        page.mouse.click(box['x'] + box['width'] * intermediate / 90, box['y'] + box['height'] / 2)
+                        page.wait_for_timeout(170)
+                before = page.evaluate('() => { frameProbe.start = performance.now(); return frameProbe.frames; }')
                 page.mouse.click(box['x'] + box['width'] * target / 90, box['y'] + box['height'] / 2)
                 # A player can advance its clock with a frozen picture.
                 page.wait_for_function("""([before, t]) => !frameProbe.video.seeking && !frameProbe.video.paused
                     && frameProbe.frames >= before + 2 && Math.abs(frameProbe.last - t) < 1.2""",
                                        arg=[before, target], timeout=13000)
-                print(f'SEEK PASS {mode} {target}s, displayed {page.evaluate("frameProbe.last"):.2f}s', flush=True)
+                elapsed = page.evaluate('Math.round(performance.now() - frameProbe.start)')
+                print(f'SEEK PASS {mode} {target}s, displayed {page.evaluate("frameProbe.last"):.2f}s in {elapsed} ms', flush=True)
                 page.wait_for_timeout(700)
             phase = 'play to end'
             page.wait_for_function('frameProbe.ended > 0', timeout=115000)
             qa.check(page.evaluate('frameProbe.ended === 1 && frameProbe.last > 89 && !frameProbe.errors')
                      and not errors, 'Playback did not finish cleanly')
-            qa.check(not playlists and ranges and all(local == (mode == 'Proxy') for local in ranges),
-                     'Expected original byte ranges on the selected route')
+            if movie.suffix == '.mkv':
+                qa.check(playlists and segments and all(local == (mode == 'Proxy') for local in segments),
+                         'Expected HLS remux on the selected route')
+            else:
+                qa.check(not playlists and ranges and all(local == (mode == 'Proxy') for local in ranges),
+                         'Expected original byte ranges on the selected route')
             print(f'PLAYBACK PASS {mode} paused, resumed, sought five times and reached final second', flush=True)
         except Exception:
             raise RuntimeError(f'{mode} playback failed during {phase}') from None
@@ -100,5 +112,7 @@ def watch(receiver, friends, item, movie, mode):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', choices=['Direct', 'Proxy'], default='Direct')
+    parser.add_argument('--mkv', action='store_true')
+    parser.add_argument('--burst', action='store_true')
     args = parser.parse_args()
-    smoke(recovery=lambda *fixture: watch(*fixture, args.mode), mode=args.mode, isolated=True)
+    smoke(recovery=lambda *fixture: watch(*fixture, args.mode, args.burst), mode=args.mode, isolated=True, mkv=args.mkv)

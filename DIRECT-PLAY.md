@@ -174,6 +174,70 @@ receiver. That is the gap this plan closes.
 Proxy mode friends and non-Jellyfin sources always go through the receiver by
 design; this plan is about Direct mode Jellyfin friends.
 
+## What happens on a skip in 2.1.2
+
+A static request for an already bound original can refresh the file metadata
+and its playback grant together. When both resolve within the short wait and
+the exact device binding and permissions still match, other copies do not
+need to answer. A new Smart selection can assign the item ID to one healthy
+equivalent copy when a probed primary failed. A concurrent lookup cannot
+restore a binding replaced by a new play or removed by Stop.
+
+For a nonzero original range without conditional headers, a silent first
+header request can retry after four seconds at the owner or six seconds at
+the receiver. A stalled first body read with a verifiable version can retry
+after three or four seconds respectively. The deadlines apply to the first
+attempt. They are not guarantees on time to picture. Encoders, cached data,
+conditional requests and capped transfers have separate constraints.
+
+### A second encoding after a failed play
+
+On a bound automatic static range, the request has to resolve to the selected
+owner, item and file with the same reported size and tag. A matching provider
+source is retained only inside the current request. If the selected file is
+missing, a 503 prevents Jellyfin’s stored default from silently taking its
+place. These checks use the identity information the peer supplied. They do
+not compare the entire file or guarantee an unchanged file behind stale metadata.
+
+On a new Auto request with Smart selection, a recent failed play can move a
+compatible alternative ahead of the failed choice. The app must report Failed
+on the stopped session. The plugin matches a known start on the same account,
+device, item, selector and session. A newer start supersedes the older one.
+The hint expires after 90 seconds. Keep the same edition, single sound track,
+language and stream number. The client negotiates a new play and supplies the
+resume position. A named copy never takes this shortcut. If an alternate is
+also unavailable the player can still show an error.
+
+Run `python3 scripts/federation_native_retry_smoke.py` for a stopped owner.
+Repeat with `--keep-online` for a player-reported failure on a reachable owner.
+The servers hold different encodings. Compare the bytes from the retry to the
+selected file and follow the static redirect for a subsequent seek.
+
+### Long gaps between keyframes
+
+A player seeking within a repackaged MKV needs the actual video boundaries.
+Jellyfin 12.4 reads cues from a local Matroska file. A signed relay address
+has no local file to inspect. In our 90-second fixture, Jellyfin used six-second
+entries while the actual intervals were roughly 10.42 seconds.
+
+For a supported Proxy owner, the receiver requests optional MKV cue times
+with the existing authorized playback metadata. The owner requires one visible
+local file and its own extraction setting. It uses available keyframe data
+or allows two concurrent metadata readers with up to 200 ms of waiting.
+The receiver checks the source, runtime, order and count (up to 8,192 cues).
+The optional adapter in Services/FederatedKeyframes.cs provides those times
+only for the exact main playlist request. A temporary fragment identifies
+the container to Jellyfin's extension check. Jellyfin decides whether to
+use the times for remuxing and writes the playlist. Re-encoding keeps the
+encoder's own timing. No keyframe data is written to the receiver's library.
+Older peers or unsupported extractors retain Jellyfin's normal behavior.
+
+Exercise a Release build on isolated servers using
+`python3 scripts/federation_seek_smoke.py --mode Proxy --mkv --burst`.
+Repeat in Direct mode and without --mkv. The test jumps quickly through
+23, 70 and 43 seconds on the way to 12. It verifies the destination against
+decoded frames and finishes playback.
+
 ## Facts established (do not re-derive)
 
 - In Jellyfin Web 12.4, disabling Direct Play can force HLS even for a playable

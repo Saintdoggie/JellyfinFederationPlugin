@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.Concurrent;
 using System.Linq;
 using MediaBrowser.Model.Dlna;
+using MediaBrowser.Model.Dto;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Filters;
 using Microsoft.Extensions.DependencyInjection;
@@ -36,16 +37,43 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <summary>The shared instance every playback path consults.</summary>
         internal static ViewerCopyBinding Shared { get; } = new();
 
+        // A stream offset belongs to a file, not a title. Keep the physical
+        // source separate from the Auto ID Jellyfin sends on subsequent seeks.
+        internal sealed record FileChoice(string Copy, string? Version, long? Size, string? Tag)
+        {
+            internal static FileChoice From(string copy, MediaSourceInfo file)
+                => new(copy, file.Id, file.Size, file.ETag);
+        }
+
+        private static readonly object RangeKey = new();
+        internal sealed record RangeGuard(Guid Item, FileChoice Expected)
+        {
+            internal MediaSourceInfo? Verified;
+        }
+
+        internal RangeGuard? GuardRange(HttpContext context, Guid user, string? device, Guid item)
+        {
+            if (!context.Request.Headers.ContainsKey("Range") || string.IsNullOrWhiteSpace(device)
+                || !_bound.TryGetValue(Scope(user, device, item), out var bound) || bound.File == null
+                || UtcNow() - bound.SeenUtc > ForgetAfter) return null;
+            var guard = new RangeGuard(item, bound.File);
+            context.Items[RangeKey] = guard;
+            return guard;
+        }
+
+        internal static RangeGuard? Guard(HttpContext? context, Guid item)
+            => context?.Items[RangeKey] is RangeGuard guard && guard.Item == item ? guard : null;
+
         /// <summary>Binds the title's own source id to a copy for this viewer's device.</summary>
-        internal void Bind(Guid userId, string? deviceId, Guid itemId, string copyKey, string? remoteMediaSourceId)
+        internal void Bind(Guid userId, string? deviceId, Guid itemId, string copyKey, string? remoteMediaSourceId, MediaSourceInfo? file = null)
         {
             var now = UtcNow();
-            _bound[Scope(userId, deviceId, itemId)] = new Bound(copyKey, remoteMediaSourceId, now);
+            _bound[Scope(userId, deviceId, itemId)] = new Bound(copyKey, remoteMediaSourceId, now, file == null ? null : FileChoice.From(copyKey, file));
             if (_bound.Count > Max)
             {
                 foreach (var stale in _bound.OrderBy(p => p.Value.SeenUtc).Take(_bound.Count - (Max * 3 / 4)).ToList())
                 {
-                    _bound.TryRemove(stale.Key, out _);
+                    _bound.TryRemove(stale);
                 }
             }
         }
@@ -54,20 +82,22 @@ namespace Jellyfin.Plugin.Federation.Services
         internal (string CopyKey, string? RemoteMediaSourceId)? Find(Guid userId, string? deviceId, Guid itemId)
         {
             var scope = Scope(userId, deviceId, itemId);
-            if (!_bound.TryGetValue(scope, out var bound))
+            // A skip can overlap a new play or stop. Touch or expire only
+            // the exact choice we read, never a newer binding for the device.
+            while (_bound.TryGetValue(scope, out var bound))
             {
-                return null;
+                var now = UtcNow();
+                if (now - bound.SeenUtc > ForgetAfter)
+                {
+                    if (_bound.TryRemove(new KeyValuePair<string, Bound>(scope, bound))) return null;
+                }
+                else if (_bound.TryUpdate(scope, bound with { SeenUtc = now }, bound))
+                {
+                    return (bound.CopyKey, bound.RemoteMediaSourceId);
+                }
             }
 
-            var now = UtcNow();
-            if (now - bound.SeenUtc > ForgetAfter)
-            {
-                _bound.TryRemove(scope, out _);
-                return null;
-            }
-
-            _bound[scope] = bound with { SeenUtc = now };
-            return (bound.CopyKey, bound.RemoteMediaSourceId);
+            return null;
         }
 
         /// <summary>Drops the binding, for example when its copy stopped answering.</summary>
@@ -82,7 +112,7 @@ namespace Jellyfin.Plugin.Federation.Services
             return userId.ToString("N") + "|" + (device.Length <= 128 ? device : device.Substring(0, 128)) + "|" + itemId.ToString("N");
         }
 
-        private sealed record Bound(string CopyKey, string? RemoteMediaSourceId, DateTime SeenUtc);
+        private sealed record Bound(string CopyKey, string? RemoteMediaSourceId, DateTime SeenUtc, FileChoice? File);
     }
 
     /// <summary>
@@ -110,6 +140,11 @@ namespace Jellyfin.Plugin.Federation.Services
         private static readonly object ResumeStartKey = new();
         private static readonly object DirectStreamKey = new();
         private static readonly object RateKey = new();
+        private static readonly object SingleAudioStartKey = new();
+
+        internal static (int Audio, long Limit)? SingleAudioStart(HttpContext? context)
+            => context != null && context.Items.TryGetValue(SingleAudioStartKey, out var start)
+                ? start as (int, long)? : null;
         private static readonly long? DefaultProfileRate = new DeviceProfile().MaxStreamingBitrate;
 
         // A rate limit still matters on a resume or an explicit track choice
@@ -141,6 +176,8 @@ namespace Jellyfin.Plugin.Federation.Services
             position = 0;
             long? start = null;
             bool? stream = null;
+            int? audio = null;
+            bool noSubtitles = false;
             var query = action.HttpContext.Request.Query;
             var playing = false;
             foreach (var name in new[] { "IsPlayback", "StartTimeTicks", "AudioStreamIndex", "SubtitleStreamIndex",
@@ -168,6 +205,16 @@ namespace Jellyfin.Plugin.Federation.Services
                     {
                         stream = stream != false && bool.TryParse(value, out var allowStream) && allowStream;
                     }
+                    else if (name == "AudioStreamIndex")
+                    {
+                        if (!int.TryParse(value, out var index) || index < 0 || (audio.HasValue && audio != index)) return false;
+                        audio = index;
+                    }
+                    else if (name == "SubtitleStreamIndex")
+                    {
+                        if (value != "-1") return false;
+                        noSubtitles = true;
+                    }
                     else if (name == "StartTimeTicks")
                     {
                         if (!long.TryParse(value, out var ticks) || ticks < 0 || (start.HasValue && ticks != start)) return false;
@@ -178,6 +225,14 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             position = start ?? 0;
+            if (audio.HasValue || noSubtitles)
+            {
+                // Web 12.4 names even a movie's sole sound track. This is
+                // usable only if that exact single track is verified live.
+                if (playing && position == 0 && stream != false && audio.HasValue && noSubtitles)
+                    action.HttpContext.Items[SingleAudioStartKey] = (audio.Value, limit);
+                return false;
+            }
             if (playing && stream == true) action.HttpContext.Items[DirectStreamKey] = true;
             return playing;
         }
@@ -188,6 +243,20 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <inheritdoc />
         public async System.Threading.Tasks.Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
         {
+            if (context.ActionArguments.TryGetValue("playbackStopInfo", out var body)
+                && body is MediaBrowser.Model.Session.PlaybackStopInfo { Failed: true } failed
+                && context.ActionDescriptor.RouteValues.TryGetValue("action", out var action) && action == "ReportPlaybackStopped")
+            {
+                try
+                {
+                    var services = context.HttpContext.RequestServices;
+                    if (services.GetService<MediaBrowser.Controller.Net.IAuthorizationContext>() is { } auth
+                        && await auth.GetAuthorizationInfo(context.HttpContext).ConfigureAwait(false) is
+                            { IsAuthenticated: true, User: { } user, DeviceId: { Length: > 0 and <= 128 } device })
+                        services.GetService<PlaybackContinuity>()?.FailedStop(new(user.Id, device), failed);
+                }
+                catch (Exception) { /* Optional recovery must never prevent a stop. */ }
+            }
             OnActionExecuting(context);
             var executed = await next().ConfigureAwait(false);
             OnActionExecuted(executed);

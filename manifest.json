@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "2.1.2.0",
+        "changelog": "Fix backward skips on eligible shared MKV movies in Proxy mode. Keep app seeks on the selected owner during metadata refresh, retry a silent original range sooner and avoid waiting on slow extra copies for single-track Web starts. Keep existing settings and access checks.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-29T21:28:51Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/2.1.2/Jellyfin.Federation.zip",
+        "checksum": "34e131ed4d1fa587f4655b7f881a3d70"
+      },
+      {
         "version": "2.1.1.0",
         "changelog": "Fix a freeze in Jellyfin Web after seeking backwards in a shared H.264/AAC MP4. Compatible files can now use byte ranges from the owner in Direct mode or the existing relay in Proxy mode. Keeps your library mappings, permissions and quality limits.",
         "targetAbi": "12.0.0.0",
@@ -801,6 +809,14 @@
     "owner": "Angablade",
     "category": "General",
     "versions": [
+      {
+        "version": "2.1.2.0",
+        "changelog": "Optional Plex integration for Federation 2.1.2.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-29T21:28:51Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/2.1.2/Jellyfin.FederationPlex.zip",
+        "checksum": "6ea274f60ad325aaa9a35461b314bdef"
+      },
       {
         "version": "2.1.1.0",
         "changelog": "Optional Plex integration for Federation 2.1.1.",

@@ -1034,11 +1034,16 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <summary>
         /// Gets playback information for a specific item.
         /// </summary>
-        public async Task<PlaybackInfoResponse?> GetPlaybackInfoAsync(
+        public Task<PlaybackInfoResponse?> GetPlaybackInfoAsync(
             string itemId,
             string? userId = null,
             CancellationToken cancellationToken = default,
             string? localActingUserId = null,
+            string? localActingUserName = null)
+            => GetPlaybackWithCuesAsync(itemId, false, cancellationToken, localActingUserId, localActingUserName);
+
+        internal async Task<PlaybackInfoResponse?> GetPlaybackWithCuesAsync(
+            string itemId, bool mkvCues, CancellationToken cancellationToken, string? localActingUserId,
             string? localActingUserName = null)
         {
             PlaybackMetadataCache.Slot? slot = null;
@@ -1052,7 +1057,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 // the identity too so reconfiguration cannot reuse an old response.
                 // Hash structured values; never put a raw credential in a cache key.
                 var identity = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
-                    new[] { _binding.Fingerprint, localActingUserId ?? string.Empty })));
+                    new[] { _binding.Fingerprint, localActingUserId ?? string.Empty, mkvCues ? "cues" : "" })));
                 slot = PlaybackInfoCache.Acquire(_binding.ServerId, itemId, identity);
                 await slot.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
                 entered = true;
@@ -1067,7 +1072,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     return slot.Retired ? null : slot.Response;
                 }
 
-                var url = $"/Plugins/Federation/Peer/PlaybackInfo/{itemId}";
+                var url = $"/Plugins/Federation/Peer/PlaybackInfo/{itemId}" + (mkvCues ? "?mkvCues=1" : "");
                 _logger.LogDebug("[Federation] Getting playback info for item {ItemId} from {ServerName}", itemId, _server.Name);
 
                 var metadataTimer = Stopwatch.StartNew();
@@ -1076,6 +1081,13 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 var content = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
                 var playbackInfo = JsonSerializer.Deserialize<PlaybackInfoResponse>(content, JsonOpts);
+                if (playbackInfo != null)
+                {
+                    if (mkvCues && Guid.TryParse(itemId, out var remoteId) && playbackInfo.MediaSources is [var file] && file != null)
+                        playbackInfo.Keyframes = FederatedKeyframes.Parse(playbackInfo.FederationCues, file, remoteId);
+                    // Never retain arbitrary peer JSON in the metadata cache.
+                    playbackInfo.FederationCues = default;
+                }
                 _logger.LogDebug("[Federation] Playback metadata lookup completed in {ElapsedMs} ms", metadataTimer.Elapsed.TotalMilliseconds);
                 _logger.LogInformation(
                     "[Federation] Playback info for item {ItemId} on {ServerName}: {SourceCount} source(s)",
@@ -3035,6 +3047,11 @@ namespace Jellyfin.Plugin.Federation.Services
     /// </summary>
     public class PlaybackInfoResponse
     {
+        [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        internal JsonElement FederationCues { get; set; }
+
+        internal Jellyfin.MediaEncoding.Keyframes.KeyframeData? Keyframes { get; set; }
+
         /// <summary>
         /// Gets or sets the media sources.
         /// </summary>

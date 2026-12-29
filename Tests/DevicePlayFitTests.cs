@@ -465,6 +465,26 @@ public class ViewerCopyBindingTests
         Assert.Null(binding.Find(user, "phone", item));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LookupCannotRestoreAnOldChoiceWhenAnotherPlayWins(bool forget)
+    {
+        var binding = new ViewerCopyBinding();
+        var user = Guid.NewGuid();
+        var item = Guid.NewGuid();
+        binding.Bind(user, "phone", item, "before", null);
+        binding.UtcNow = () =>
+        {
+            binding.UtcNow = () => DateTime.UtcNow;
+            if (forget) binding.Forget(user, "phone", item);
+            else binding.Bind(user, "phone", item, "after", null);
+            return DateTime.UtcNow;
+        };
+        binding.Find(user, "phone", item);
+        Assert.Equal(forget ? null : "after", binding.Find(user, "phone", item)?.CopyKey);
+    }
+
     [Fact]
     public void Forget_RemovesOnlyThatBinding()
     {

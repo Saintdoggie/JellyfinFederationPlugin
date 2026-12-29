@@ -71,6 +71,10 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <inheritdoc />
         public async Task<IReadOnlyList<MediaSourceInfo>> GetPlaybackMediaSources(BaseItem item, User user, bool allowMediaProbe, bool enablePathSubstitution, CancellationToken cancellationToken)
         {
+            // Jellyfin may resolve a relayed static range again after the
+            // redirect filter. Keep the file verified for this request alone.
+            if (item != null && ViewerCopyBinding.Guard(_httpContextAccessor?.HttpContext, item.Id)?.Verified is { } verified)
+                return new[] { verified };
             var sources = await _inner.GetPlaybackMediaSources(item, user, allowMediaProbe, enablePathSubstitution, cancellationToken).ConfigureAwait(false);
             sources = PreferProviderSources(item, sources);
             if (item != null && user != null && sources != null)

@@ -3330,8 +3330,16 @@
         routeTelemetry.observer = observer;
       } catch (_) { /* Browser timing is optional; no measurement is reported without it. */ }
     }
-    document.addEventListener('waiting', function () { routeTelemetry.waitingSince = Date.now(); }, true);
-    document.addEventListener('playing', function () { routeTelemetry.waitingSince = 0; }, true);
+    // Scrubbing and pausing are player actions, not evidence of a slow route.
+    document.addEventListener('waiting', function (event) {
+      var video = event.target;
+      if (video.tagName === 'VIDEO' && !video.seeking && !video.paused && video.currentTime > 0) routeTelemetry.waitingSince = Date.now();
+    }, true);
+    ['playing', 'seeking', 'pause', 'ended', 'emptied'].forEach(function (type) {
+      document.addEventListener(type, function (event) {
+        if (event.target.tagName === 'VIDEO') routeTelemetry.waitingSince = 0;
+      }, true);
+    });
     window.setInterval(flushRouteTelemetry, 15000);
   }
 
@@ -4551,9 +4559,69 @@
       subtitle: recoveryField(state, 'SubtitleStreamIndex') ?? -1 };
     return recoveryPlay;
   }
+  function playbackStamp(seconds) {
+    var total = Math.floor(seconds);
+    var hours = Math.floor(total / 3600);
+    var minutes = Math.floor(total / 60) % 60;
+    return (hours ? hours + ':' + String(minutes).padStart(2, '0') : minutes)
+      + ':' + String(total % 60).padStart(2, '0');
+  }
+
+  // Leave quick skips entirely to Jellyfin. For a slower seek, keep one
+  // unobtrusive target visible above the controls, with no polling or fetch.
+  var pendingSeek;
+  function clearSeek() {
+    if (!pendingSeek) return;
+    clearTimeout(pendingSeek.timer);
+    if (pendingSeek.node) pendingSeek.node.remove();
+    pendingSeek = null;
+  }
+  function seekFeedback(event) {
+    var video = event.target;
+    if (!video || video.tagName !== 'VIDEO') return;
+    if (event.type !== 'seeking') {
+      if (pendingSeek && pendingSeek.video === video) clearSeek();
+      return;
+    }
+    if (!loadingOverlayEnabled || window.NativeShell || document.hidden || !video.isConnected
+        || !Number.isFinite(video.currentTime) || video.currentTime < 0 || video.closest('.federation-adaptive-surface')) return;
+    var manager = window.__federationRecoveryManager;
+    var player = manager && manager.getCurrentPlayer();
+    var item = player && player.isLocalPlayer && manager.currentItem(player);
+    var id = normalizeId(item && item.Id);
+    if (!id || !federatedIds.has(id) || item.ServerId !== window.ApiClient.serverId()) return;
+    var message = 'Seeking to ' + playbackStamp(video.currentTime);
+    if (pendingSeek && pendingSeek.video === video && pendingSeek.id === id && pendingSeek.node) {
+      pendingSeek.node.textContent = message;
+      return;
+    }
+    clearSeek();
+    var state = pendingSeek = { video: video, id: id, epoch: sessionEpoch };
+    state.timer = setTimeout(function () {
+      if (pendingSeek !== state) return;
+      try {
+        if (!video.seeking || !video.isConnected || document.hidden || state.epoch !== sessionEpoch
+            || !loadingOverlayEnabled || manager.getCurrentPlayer() !== player
+            || normalizeId(manager.currentItem(player).Id) !== id) return clearSeek();
+        ensureThemeTokens();
+        var node = state.node = document.createElement('div');
+        node.id = 'federation-seek';
+        node.setAttribute('role', 'status');
+        node.style.cssText = 'position:fixed;inset-inline:0;bottom:24%;margin:auto;width:fit-content;max-width:90%;box-sizing:border-box;pointer-events:none;z-index:100003;padding:.45em .85em;border-radius:var(--fed-radius);background:var(--fed-osd-surface);border:1px solid var(--fed-osd-border);color:var(--fed-osd-text);font:500 15px/1.4 var(--fed-font);font-variant-numeric:tabular-nums;';
+        node.textContent = message;
+        (document.fullscreenElement || document.body).appendChild(node);
+        state.timer = setTimeout(clearSeek, 20000);
+      } catch (_) { clearSeek(); }
+    }, 900);
+  }
+  ['seeking', 'seeked', 'playing', 'ended', 'emptied', 'error', 'abort'].forEach(function (type) {
+    document.addEventListener(type, function (event) { try { seekFeedback(event); } catch (_) { clearSeek(); } }, true);
+  });
+  document.addEventListener('visibilitychange', clearSeek);
+  window.addEventListener('pagehide', clearSeek);
+
   function recoveryPanel(play, plan) {
-    var seconds = Math.floor(play.ticks / 10000000);
-    var stamp = Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
+    var stamp = playbackStamp(play.ticks / 10000000);
     var panel = document.createElement('div'); panel.id = 'federation-recovery';
     panel.style.cssText = 'position:fixed;inset-inline:1rem;bottom:12%;z-index:100005;margin:auto;width:fit-content;max-width:calc(100% - 2rem);display:flex;align-items:center;justify-content:center;gap:.5rem;flex-wrap:wrap;background:var(--fed-surface-raised);color:var(--fed-text);padding:1rem;border-radius:var(--fed-radius);';
     var status = document.createElement('span'); status.setAttribute('role', 'status');

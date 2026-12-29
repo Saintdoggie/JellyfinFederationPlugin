@@ -29,6 +29,7 @@ public sealed class PlaybackContinuity(ISessionManager sessions, RemoteTranscode
     private static readonly object ResumeKey = new();
     private readonly Dictionary<(Viewer Viewer, string Play), Offer> _offers = new();
     private readonly Dictionary<(Viewer Viewer, Guid Title), Hint> _history = new();
+    private readonly Dictionary<(Viewer Viewer, Guid Item), (Copy File, DateTime Until)> _failed = new();
     internal Func<DateTime> Now { get; set; } = () => DateTime.UtcNow;
 
     internal readonly record struct Viewer(Guid User, string Device);
@@ -38,6 +39,8 @@ public sealed class PlaybackContinuity(ISessionManager sessions, RemoteTranscode
     private sealed record Offer(Guid Item, Dictionary<Guid, Copy> Copies, DateTime Until)
     {
         internal Guid? Started;
+        internal bool Automatic;
+        internal DateTime ActiveUntil;
         internal long StartTicks;
         internal required Dictionary<Guid, Dictionary<int, Track>> Options;
     }
@@ -62,7 +65,7 @@ public sealed class PlaybackContinuity(ISessionManager sessions, RemoteTranscode
         var resume = context.Items.ContainsKey(ResumeKey)
             || (long.TryParse(RemoteMediaPath.QueryValue(context.Request.Query, "StartTimeTicks"), out var offset) && offset > 0);
         var hint = automatic ? Find(viewer, item, resume) : null;
-        var negotiation = new Negotiation(this, viewer, item.Id, hint);
+        var negotiation = new Negotiation(this, viewer, item.Id, hint, automatic);
         context.Items[NegotiationKey] = negotiation;
         return negotiation;
     }
@@ -83,7 +86,7 @@ public sealed class PlaybackContinuity(ISessionManager sessions, RemoteTranscode
         }
     }
 
-    internal sealed class Negotiation(PlaybackContinuity owner, Viewer viewer, Guid item, Hint? hint)
+    internal sealed class Negotiation(PlaybackContinuity owner, Viewer viewer, Guid item, Hint? hint, bool automatic)
     {
         internal readonly Dictionary<Guid, Copy> Copies = new();
         internal Hint? Preference => hint;
@@ -111,7 +114,7 @@ public sealed class PlaybackContinuity(ISessionManager sessions, RemoteTranscode
             lock (owner._gate)
             {
                 if (owner._offers.Count >= 512) owner._offers.Remove(owner._offers.MinBy(p => p.Value.Until).Key);
-                owner._offers[(viewer, play)] = new Offer(item, visible, owner.Now().AddMinutes(10)) { Options = tracks };
+                owner._offers[(viewer, play)] = new Offer(item, visible, owner.Now().AddMinutes(10)) { Options = tracks, Automatic = automatic };
             }
         }
     }
@@ -180,8 +183,32 @@ public sealed class PlaybackContinuity(ISessionManager sessions, RemoteTranscode
         sessions.PlaybackStart -= Start;
         sessions.PlaybackProgress -= Progress;
         sessions.PlaybackStopped -= Stop;
-        lock (_gate) { _offers.Clear(); _history.Clear(); }
+        lock (_gate) { _offers.Clear(); _history.Clear(); _failed.Clear(); }
         return Task.CompletedTask;
+    }
+
+    // Jellyfin drops the client's Failed flag before raising PlaybackStopped.
+    // Retain only a short-lived choice hint for the next fresh Auto negotiation.
+    internal void FailedStop(Viewer viewer, MediaBrowser.Model.Session.PlaybackStopInfo stop)
+    {
+        if (!stop.Failed || stop.PlaySessionId is not { Length: > 0 and <= 128 } play
+            || !Guid.TryParse(stop.MediaSourceId, out var id) || id != stop.ItemId) return;
+        lock (_gate)
+        {
+            if (!_offers.TryGetValue((viewer, play), out var offer) || !offer.Automatic
+                || offer.Item != id || offer.Started != id || offer.ActiveUntil <= Now()
+                || !offer.Copies.TryGetValue(id, out var file)
+                || handoffs.HandedOffTo(play) is { } host && host != file.Server) return;
+            if (_failed.Count >= 512) _failed.Remove(_failed.MinBy(e => e.Value.Until).Key);
+            _failed[(viewer, id)] = (file, Now().AddSeconds(90));
+            offer.Started = null;
+        }
+    }
+
+    internal Copy? RecentFailure(Viewer viewer, Guid item)
+    {
+        lock (_gate)
+            return _failed.TryGetValue((viewer, item), out var failed) && failed.Until > Now() ? failed.File : null;
     }
 
     private void Stop(object? sender, PlaybackStopEventArgs e)
@@ -200,16 +227,22 @@ public sealed class PlaybackContinuity(ISessionManager sessions, RemoteTranscode
         var key = (viewer, e.PlaySessionId);
         lock (_gate)
         {
-            if (!_offers.TryGetValue(key, out var offer) || offer.Until <= Now() || offer.Item != e.Item.Id
+            if (!_offers.TryGetValue(key, out var offer) || (start ? offer.Until : offer.ActiveUntil) <= Now() || offer.Item != e.Item.Id
                 || !offer.Copies.TryGetValue(id, out var copy)) return;
             if (start)
             {
+                foreach (var prior in _offers)
+                    if (prior.Key.Viewer == viewer && prior.Value.Item == offer.Item) prior.Value.Started = null;
+                offer.ActiveUntil = Now().AddMinutes(10);
                 offer.Started = id;
                 offer.StartTicks = e.PlaybackPositionTicks ?? 0;
                 return;
             }
             if (offer.Started != id || e.IsAutomated || e.IsPaused || e.PlaybackPositionTicks is not long ticks
                 || ticks <= offer.StartTicks || handoffs.HandedOffTo(e.PlaySessionId) is { } host && host != copy.Server) return;
+            offer.ActiveUntil = Now().AddMinutes(10);
+            if (_failed.TryGetValue((viewer, offer.Item), out var failed) && failed.File == copy)
+                _failed.Remove((viewer, offer.Item));
             Track? Selected(int? index) => index is int n && offer.Options[id].TryGetValue(n, out var track) ? track : null;
             var episode = e.Item as Episode;
             var hint = new Hint(e.Item.Id, episode?.SeriesId ?? Guid.Empty, episode?.ParentIndexNumber,

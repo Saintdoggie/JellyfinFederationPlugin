@@ -29,7 +29,8 @@ namespace Jellyfin.Plugin.Federation.Services
     /// ever redirects for an authenticated user who can see the item; everything
     /// else (anonymous, API-key, transcode, live stream, Proxy-mode source, a
     /// scheme change a player may refuse to follow) falls through to Jellyfin
-    /// unchanged. Any failure here also falls through.
+    /// unchanged. A previously bound static range with no matching file must
+    /// stop here, since the stored default may be a different encoding.
     /// </para>
     /// </remarks>
     public sealed class FederationDirectStreamRedirectFilter : IAsyncActionFilter
@@ -65,6 +66,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 try
                 {
                     var (target, route) = await ResolveRedirectAsync(context).ConfigureAwait(false);
+                    if (context.Result != null) return;
                     if (route != null)
                     {
                         // Jellyfin fetches a relayed original itself, without the
@@ -199,14 +201,28 @@ namespace Jellyfin.Plugin.Federation.Services
                 return (null, null);
             }
 
-            var sources = _mediaSources is FederationMediaSourceManager manager
-                && Guid.TryParse(requestedSource, out var selected) && selected == itemId
-                && FederationLibraryManager.GetFederationKey(item) != null
-                ? await manager.GetSelectedSourcesAsync(item, user, requestedSource!, false, context.HttpContext.RequestAborted).ConfigureAwait(false)
-                : await _mediaSources.GetPlaybackMediaSources(item, user, false, false, context.HttpContext.RequestAborted).ConfigureAwait(false);
-            var source = string.IsNullOrEmpty(requestedSource)
-                ? sources.FirstOrDefault()
-                : sources.FirstOrDefault(s => string.Equals(s.Id, requestedSource, StringComparison.OrdinalIgnoreCase));
+            var auto = (string.IsNullOrEmpty(requestedSource) || (Guid.TryParse(requestedSource, out var selected) && selected == itemId))
+                && FederationLibraryManager.GetFederationKey(item) != null;
+            var guard = auto ? ViewerCopyBinding.Shared.GuardRange(context.HttpContext, user.Id, info.DeviceId, itemId) : null;
+            MediaSourceInfo? source;
+            try
+            {
+                var sources = auto && _mediaSources is FederationMediaSourceManager manager && !string.IsNullOrEmpty(requestedSource)
+                    ? await manager.GetSelectedSourcesAsync(item, user, requestedSource, false, context.HttpContext.RequestAborted).ConfigureAwait(false)
+                    : await _mediaSources.GetPlaybackMediaSources(item, user, false, false, context.HttpContext.RequestAborted).ConfigureAwait(false);
+                source = string.IsNullOrEmpty(requestedSource)
+                    ? sources.FirstOrDefault()
+                    : sources.FirstOrDefault(s => string.Equals(s.Id, requestedSource, StringComparison.OrdinalIgnoreCase));
+            }
+            catch (Exception) when (guard != null) { source = null; }
+            if (guard != null && (source == null || !ReferenceEquals(guard.Verified, source)))
+            {
+                // Never send the old file's offset to a fallback owner. A
+                // fresh PlaybackInfo call can choose another copy safely.
+                context.HttpContext.Response.Headers.CacheControl = "private, no-store";
+                context.Result = new StatusCodeResult(StatusCodes.Status503ServiceUnavailable);
+                return (null, null);
+            }
             var target = RedirectTarget(source, RequestScheme(context.HttpContext.Request), context.HttpContext.Connection.RemoteIpAddress);
             return (target, ObservedRoute(source, target));
         }

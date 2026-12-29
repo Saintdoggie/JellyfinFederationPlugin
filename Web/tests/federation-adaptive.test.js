@@ -242,3 +242,28 @@ test('a late failure from the previous play cannot tear down the next player', a
   assert.equal(player.surface, current);
   player.cleanup();
 });
+
+test('a ranking request started before a skip cannot restart the old position', async t => {
+  const { dom } = fixture(); t.after(() => dom.window.close());
+  const w = dom.window;
+  const Player = await w.FederationAdaptivePlayer();
+  const player = new Player({});
+  const video = w.document.createElement('video');
+  Object.defineProperty(video, 'paused', { value:false });
+  const entry = player.active = { video, offset:0, confirmed:12 };
+  player.enabled = true;
+  player.policy = { currentId:'one', rejected:{} };
+  player.sameViewer = () => true;
+  player.emit = () => {};
+  player.bind(entry);
+  let finish, changes = 0;
+  player.sources = () => new Promise(resolve => { finish = resolve; });
+  player.adjustQuality = async () => { changes++; return true; };
+  const checking = player.evaluate();
+  video.dispatchEvent(new w.Event('seeking'));
+  assert.equal(entry.confirmed, 0);
+  finish([source('one')]);
+  await checking;
+  assert.equal(changes, 0);
+  assert.equal(player.evaluating, false);
+});

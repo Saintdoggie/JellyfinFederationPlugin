@@ -60,11 +60,11 @@ public sealed class PlaybackContinuityTests
         }
     };
 
-    private async Task OfferFirst()
+    private async Task OfferFirst(bool automatic = false)
     {
         await _memory.StartAsync(default);
         var ctx = Context();
-        var play = _memory.Begin(ctx, _viewer.User, _viewer.Device, _first, false)!;
+        var play = _memory.Begin(ctx, _viewer.User, _viewer.Device, _first, automatic)!;
         play.Copies.Add(_first.Id, _copy);
         Publish(ctx, new MediaBrowser.Model.MediaInfo.PlaybackInfoResponse { PlaySessionId = "play", MediaSources = [File(_first.Id, 2)] });
         _sessions.Raise(s => s.PlaybackStart += null, _play);
@@ -74,6 +74,33 @@ public sealed class PlaybackContinuityTests
     {
         _play.PlaybackPositionTicks = TimeSpan.FromSeconds(20).Ticks;
         _sessions.Raise(s => s.PlaybackProgress += null, _play);
+    }
+
+    [Theory]
+    [InlineData("valid", true)]
+    [InlineData("manual", false)]
+    [InlineData("other session", false)]
+    [InlineData("other device", false)]
+    [InlineData("other source", false)]
+    [InlineData("normal stop", false)]
+    [InlineData("expired", false)]
+    public async Task FailureHintRequiresExactActiveAutoSessionAndExpires(string scenario, bool retry)
+    {
+        var now = DateTime.UtcNow;
+        _memory.Now = () => now;
+        await OfferFirst(scenario != "manual");
+        if (scenario == "expired") now += TimeSpan.FromMinutes(12);
+        var report = new PlaybackStopInfo { ItemId = _first.Id,
+            PlaySessionId = scenario == "other session" ? "different" : "play",
+            MediaSourceId = (scenario == "other source" ? Guid.NewGuid() : _first.Id).ToString("N"),
+            Failed = scenario != "normal stop" };
+        _memory.FailedStop(scenario == "other device" ? _viewer with { Device = "phone" } : _viewer, report);
+        Assert.Equal(retry ? _copy : null, _memory.RecentFailure(_viewer, _first.Id));
+        Assert.Null(_memory.RecentFailure(_viewer with { User = Guid.NewGuid() }, _first.Id));
+        Assert.Null(_memory.RecentFailure(_viewer, Next.Id));
+        now += TimeSpan.FromSeconds(91);
+        Assert.Null(_memory.RecentFailure(_viewer, _first.Id));
+        await _memory.StopAsync(default);
     }
 
     [Fact]

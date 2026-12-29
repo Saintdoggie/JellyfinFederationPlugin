@@ -450,7 +450,7 @@
         ['timeupdate', 'pause', 'volumechange', 'waiting'].forEach((name) => video.addEventListener(name, () => {
           if (this.active !== entry) return;
           if (name === 'timeupdate' && !video.seeking && !video.error && !entry.error && video.readyState >= 2 && entry.confirmed !== video.currentTime + entry.offset) { entry.confirmed = video.currentTime + entry.offset; this.waitingAt = 0; if (!this.healthySince) this.healthySince = Date.now(); this.lastTime = this.currentTime(); }
-          if (name === 'waiting' && !this.waitingAt) {
+          if (name === 'waiting' && !video.seeking && !this.waitingAt) {
             this.waitingAt = Date.now(); this.healthySince = 0;
             // A short pause can heal on its own. A persistent stall should
             // not have to wait for the next ten-second ranking poll.
@@ -467,7 +467,11 @@
         video.addEventListener('playing', () => { if (this.active === entry) { this.waitingAt = 0; if (!this.healthySince) this.healthySince = Date.now(); this.emit('unpause'); } });
         video.addEventListener('seeking', () => {
           if (this.active !== entry) return;
-          this.waitingAt = 0; clearTimeout(entry.stallTimer);
+          // A ranking result for the old position cannot move the viewer
+          // back there or consume a recovery attempt after a deliberate skip.
+          entry.seekGeneration = (entry.seekGeneration || 0) + 1;
+          entry.confirmed = 0;
+          this.waitingAt = 0; this.healthySince = 0; clearTimeout(entry.stallTimer);
           this.cancelPreparation();
         });
         video.addEventListener('error', () => { if (this.active === entry) { entry.error = true; this.schedule(true); } });
@@ -482,11 +486,13 @@
       async evaluate() {
         if (!this.enabled || !this.active || this.active.reloadTimer != null || this.policy.pinned || this.preparing || this.evaluating || document.fullscreenElement === this.active.video
           || document.pictureInPictureElement === this.active.video || (this.paused() && !this.active.error)) return;
-        var revision = this.revision;
+        if (this.active.video.seeking) return;
+        var revision = this.revision, entry = this.active, seekGeneration = entry.seekGeneration;
         this.evaluating = true;
         try {
           var sources = await this.sources();
-          if (revision !== this.revision || !this.active || !this.sameViewer()) return;
+          if (revision !== this.revision || entry !== this.active || entry.video.seeking
+              || seekGeneration !== entry.seekGeneration || !this.sameViewer()) return;
           var failed = this.active.error || !sources.some((s) => field(s, 'Id') === this.policy.currentId)
             || (this.waitingAt && Date.now() - this.waitingAt > 3000 && bufferedAhead(this.active.video, this.active.video.currentTime) < 1);
           var current = sources.find((s) => field(s, 'Id') === this.policy.currentId);
@@ -508,7 +514,7 @@
           } else {
             if (healthyMs > 60000) this.failures = 0;
             if (current && await this.adjustQuality(current, false, healthyMs)) return;
-            if (next) await this.prepare(next, false);
+            if (next && entry === this.active && !entry.video.seeking && entry.seekGeneration === seekGeneration) await this.prepare(next, false);
           }
         } catch (_) { /* A ranking service outage must not stop a playable stream. */ }
         finally { if (revision === this.revision) this.evaluating = false; }
@@ -594,7 +600,7 @@
           this.disposeSource(current); this.refreshTrackControls(); this.emit('timeupdate');
           this.notice.textContent = 'Switched to ' + field(next, 'Name'); this.notice.style.display = 'block';
           clearTimeout(this.noticeTimer); this.noticeTimer = setTimeout(() => { if (this.notice) this.notice.style.display = 'none'; }, 4000);
-        } catch (_) { if (preparation.revision === this.revision && this.policy) this.policy.rejected[field(next, 'Id')] = Date.now() + 60000; }
+        } catch (_) { if (!preparation.cancelled && preparation.revision === this.revision && this.policy) this.policy.rejected[field(next, 'Id')] = Date.now() + 60000; }
         finally {
           clearTimeout(timeout);
           if (preparation.candidate) this.disposeSource(preparation.candidate);
@@ -614,7 +620,7 @@
         if (entry.hls) entry.hls.destroy();
         entry.video.pause(); entry.video.removeAttribute('src'); entry.video.load(); entry.video.remove(); this.stopEncoding(entry.session, entry.api);
       }
-      cancelPreparation() { if (this.preparing) this.preparing.abort.abort(); }
+      cancelPreparation() { if (this.preparing) { this.preparing.cancelled = true; this.preparing.abort.abort(); } }
       cleanup() {
         this.nextRecovery = 0; this.failures = 0; this.waitingAt = 0;
         this.revision++; this.evaluating = false;

@@ -150,6 +150,7 @@ namespace Jellyfin.Plugin.Federation.Configuration
             serviceCollection.AddSingleton<IStartupFilter, ConfigurationPageCompressionFixStartupFilter>();
 
             DecorateMediaSourceManager(serviceCollection);
+            FederationCueExtractor.Register(serviceCollection);
 
             serviceCollection.AddHostedService<FederationEntryPoint>();
             // Must be the same singleton EntryPoint/persistence consult: AddHostedService<T>()

@@ -326,3 +326,29 @@ test('adaptive startup has a hard retry budget even on large catalogues', async 
   await assert.rejects(player.recoverStartup(['b','c','d','e'].map(preparedSource), {}));
   assert.equal(attempts, 2);
 });
+
+test('slow seeks show only the latest target and disappear on resume or abandonment', async t => {
+  const h = await fixture(t, { sdk: true, method: 'DirectPlay' });
+  const label = () => h.w.document.getElementById('federation-seek');
+  Object.defineProperty(h.video, 'seeking', { value: true });
+  h.event('seeking');
+  await h.advance(350);
+  assert.equal(label(), null);
+  h.event('seeked');
+  await h.advance(1000);
+  assert.equal(label(), null);
+  h.video.currentTime = 3670;
+  h.event('seeking');
+  await h.advance(950);
+  assert.equal(label()?.textContent, 'Seeking to 1:01:10');
+  h.video.currentTime = 35;
+  h.event('seeking');
+  assert.equal(label()?.textContent, 'Seeking to 0:35');
+  h.event('playing');
+  assert.equal(label(), null);
+  h.event('seeking');
+  h.event('emptied');
+  await h.advance(1000);
+  assert.equal(label(), null);
+  assert.equal(h.plans.length, 0);
+});

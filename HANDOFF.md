@@ -5,6 +5,20 @@ the rules), then this file (what is going on now), then `TODO.md` (every open it
 newest release first). Keep this file current: update "State right now" whenever a
 release goes out or a piece of work stops half way.
 
+## 2.1.2 · Skips and playback feedback
+
+For MKV remuxes, run scripts/federation_seek_smoke.py with --mkv --burst in
+Direct and Proxy modes. Repeat with --burst for MP4. The Proxy fix relies on
+the host's optional IKeyframeExtractor interface. Check compatibility against
+the actual server when upgrading the SDK. Keep local files and encoded video
+on Jellyfin's normal path. Only an automatic, device-aware negotiation may
+choose a surviving copy after a failed primary. Do not reinterpret explicit
+tracks, editions or named sources as automatic picks.
+
+For a reported native failure, use scripts/federation_native_retry_smoke.py.
+Keep the retry preference scoped to a fresh Auto selection and the same
+device. Existing ranges must never be reinterpreted against another file.
+
 ## 2.1.1 · Backward seeks in Jellyfin Web
 
 The original-file path now includes a narrow Web case in FederationMediaSourceProvider.

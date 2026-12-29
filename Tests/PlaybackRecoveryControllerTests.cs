@@ -579,6 +579,41 @@ public sealed class PlaybackRecoveryControllerTests : IDisposable
     }
 
     [Theory]
+    [InlineData("AudioStreamIndex=1&SubtitleStreamIndex=-1", true)]
+    [InlineData("AudioStreamIndex=7&SubtitleStreamIndex=-1", false)]
+    [InlineData("AudioStreamIndex=1&SubtitleStreamIndex=2", false)]
+    [InlineData("AudioStreamIndex=1&SubtitleStreamIndex=-1&EnableDirectPlay=false", false)]
+    [InlineData("AudioStreamIndex=1&SubtitleStreamIndex=-1&StartTimeTicks=10000000", false)]
+    public async Task WebDetailsOnlySkipsDuplicatesForTheSoleMatchingTrack(string query, bool eligible)
+    {
+        _controller.Request.QueryString = new QueryString("?" + query);
+        NativePlayback("browser");
+        foreach (var peer in _peers.Values)
+            peer.Item.MediaSources![0].MediaStreams = peer.Item.MediaStreams!.Take(2).ToArray();
+        _provider.AlternateWait = TimeSpan.FromMilliseconds(25);
+        var slow = _peers["alternate"];
+        slow.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var play = _provider.GetMediaSources(_movie, default);
+            await slow.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            if (eligible)
+            {
+                var chosen = Assert.Single(await play.WaitAsync(TimeSpan.FromSeconds(2)));
+                Assert.StartsWith("https://origin.invalid/", chosen.Path);
+                Assert.True(chosen.SupportsDirectPlay);
+            }
+            else
+            {
+                Assert.NotEqual(1, FederationPlaybackProfileFilter.SingleAudioStart(_controller.HttpContext)?.Audio);
+                slow.Hold.SetResult();
+                Assert.Equal(2, (await play).Count());
+            }
+        }
+        finally { slow.Hold.TrySetResult(); }
+    }
+
+    [Theory]
     [InlineData("aliases", true)]
     [InlineData("proxy", true)]
     [InlineData("cap", false)]
@@ -810,6 +845,100 @@ public sealed class PlaybackRecoveryControllerTests : IDisposable
             Assert.Null(FederationMediaSourceManager.RequestedSourceId(_movie.Id));
         }
         finally { other.Hold.TrySetResult(); }
+    }
+
+    [Theory]
+    [InlineData("disabled")]
+    [InlineData("denied")]
+    [InlineData("changed bytes")]
+    public async Task AndroidNeverRedirectsOldOffsetToAnotherFile(string change)
+    {
+        NativePlayback("phone");
+        _peers["origin"].Status = HttpStatusCode.Forbidden;
+        var chosen = Assert.Single(await _provider.GetMediaSources(_movie, default));
+        Assert.StartsWith("https://alternate.invalid/", chosen.Path);
+        _peers["origin"].Status = HttpStatusCode.OK;
+        var alternate = _peers["alternate"];
+        RemoteServerClient.InvalidatePlaybackInfo("alternate", [alternate.Item.Id]);
+        if (change == "disabled") _plugin.Configuration.RemoteServers[1].Enabled = false;
+        if (change == "denied") alternate.Status = HttpStatusCode.Forbidden;
+        if (change == "changed bytes") alternate.Item.MediaSources![0].Size = 1234567;
+        var auth = new Mock<IAuthorizationContext>();
+        auth.Setup(a => a.GetAuthorizationInfo(It.IsAny<HttpContext>())).ReturnsAsync(_auth);
+        _library.Setup(l => l.GetItemById(_movie.Id)).Returns(_movie);
+        var inner = new Mock<IMediaSourceManager>();
+        inner.Setup(m => m.GetPlaybackMediaSources(_movie, _user, false, false, It.IsAny<CancellationToken>()))
+            .Returns(async () => (await _provider.GetMediaSources(_movie, default)).ToList());
+        var manager = new FederationMediaSourceManager(inner.Object);
+        var filter = new FederationDirectStreamRedirectFilter(auth.Object, null!, _library.Object, manager,
+            NullLogger<FederationDirectStreamRedirectFilter>.Instance);
+        var http = new DefaultHttpContext();
+        _controller.ControllerContext = new ControllerContext { HttpContext = http };
+        http.Request.Scheme = "https";
+        http.Request.Host = new HostString("receiver.invalid");
+        http.Request.QueryString = new QueryString("?static=true&MediaSourceId=" + chosen.Id);
+        http.Request.Headers.Range = "bytes=15000000-";
+        var mvc = new ActionContext(http, new Microsoft.AspNetCore.Routing.RouteData(),
+            new Microsoft.AspNetCore.Mvc.Abstractions.ActionDescriptor
+            { RouteValues = new Dictionary<string, string?> { ["controller"] = "Videos", ["action"] = "GetVideoStream" } });
+        var action = new Microsoft.AspNetCore.Mvc.Filters.ActionExecutingContext(mvc, [],
+            new Dictionary<string, object?> { ["static"] = true, ["itemId"] = _movie.Id, ["mediaSourceId"] = chosen.Id }, _controller);
+        await filter.OnActionExecutionAsync(action, () => throw new InvalidOperationException()).WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(503, Assert.IsType<StatusCodeResult>(action.Result).StatusCode);
+        Assert.Equal("private, no-store", http.Response.Headers.CacheControl);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task ExactSeekRefreshesExpiredMetadataWithoutWaitingOnAnotherOwner(int index)
+    {
+        NativePlayback("phone");
+        var src = _entry.GetSourcesSnapshot()[index];
+        _controller.Request.QueryString = new QueryString("?MediaSourceId=" + FederationMediaSourceProvider.BuildSourceId(src));
+        Assert.Single(await _provider.GetMediaSources(_movie, default));
+        ViewerCopyBinding.Shared.Bind(_user.Id, "web", _movie.Id, SourceCandidateFactory.Key(src), null);
+        RemoteServerClient.InvalidatePlaybackInfo(src.ServerId, [src.RemoteItemId]);
+        _controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+        var selected = _peers[src.ServerId];
+        var other = _peers[index == 0 ? "alternate" : "origin"];
+        selected.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        other.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inner = new Mock<IMediaSourceManager>();
+        inner.Setup(m => m.GetPlaybackMediaSources(_movie, null!, false, false, It.IsAny<CancellationToken>()))
+            .Returns(async () => (await _provider.GetMediaSources(_movie, default)).ToList());
+        try
+        {
+            var manager = new FederationMediaSourceManager(inner.Object);
+            var seek = manager.GetMediaSource(_movie, _movie.Id.ToString("N"), null!, false, default);
+            await selected.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            selected.Hold.SetResult();
+            var answer = await seek.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.StartsWith($"https://{src.ServerId}.invalid/", answer.Path);
+            Assert.False(other.Waiting.Task.IsCompleted);
+            Assert.False(other.GrantViewer.Task.IsCompleted);
+        }
+        finally { selected.Hold.TrySetResult(); other.Hold.TrySetResult(); }
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden)]
+    [InlineData(HttpStatusCode.NotFound)]
+    public async Task SmartStartWithFailedPrimaryKeepsTheSurvivorOnAndroidRange(HttpStatusCode failure)
+    {
+        NativePlayback("phone");
+        _peers["origin"].Status = failure;
+        var chosen = Assert.Single(await _provider.GetMediaSources(_movie, default));
+        Assert.StartsWith("https://alternate.invalid/", chosen.Path);
+        Assert.Equal(_movie.Id.ToString("N"), chosen.Id);
+        _peers["origin"].Status = HttpStatusCode.OK;
+        _controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+        _controller.Request.Headers.Range = "bytes=123456-";
+        var inner = new Mock<IMediaSourceManager>();
+        inner.Setup(m => m.GetPlaybackMediaSources(_movie, null!, false, false, It.IsAny<CancellationToken>()))
+            .Returns(async () => (await _provider.GetMediaSources(_movie, default)).ToList());
+        var next = await new FederationMediaSourceManager(inner.Object).GetMediaSource(_movie, chosen.Id, null!, false, default);
+        Assert.StartsWith("https://alternate.invalid/", next.Path);
     }
 
     [Fact]

@@ -90,6 +90,69 @@ public sealed class RelayHeaderTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("bytes=15-19", false, 4)]
+    [InlineData("bytes=0-", false, 30)]
+    [InlineData("bytes=15-19", true, 30)]
+    public async Task OnlyInitialUnconditionalSeekGetsTheShortHeaderDeadline(string range, bool conditional, int seconds)
+    {
+        _context.Request.Headers.Range = range;
+        if (conditional) _context.Request.Headers.IfRange = "\"old\"";
+        var attempts = new System.Collections.Generic.List<TimeSpan>();
+        FederationStreamHandler.HttpClientOverride = new HttpClient(new Upstream((_, token) =>
+        {
+            attempts.Add(_clock.Latest.Due);
+            if (attempts.Count == 1) _clock.Latest.Fire();
+            token.ThrowIfCancellationRequested();
+            return new HttpResponseMessage(HttpStatusCode.Forbidden);
+        }));
+        await _relay.HandleOriginalMediaGatewayAsync(Original, _context.Request, _context.Response, default, "key");
+        Assert.Equal(new[] { TimeSpan.FromSeconds(seconds), TimeSpan.FromSeconds(30) }, attempts);
+        Assert.Empty(_body.ToArray());
+    }
+
+    private sealed class SilentSeek : MemoryStream
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+        {
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SilentSeekReopensBeforeFirstByteOnlyForTheSameVersion(bool changed)
+    {
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        _relay.OriginalReadTimeout = TimeSpan.FromMilliseconds(40);
+        _context.Request.Headers.Range = "bytes=43-44";
+        int calls = 0;
+        string? range = null, tag = null;
+        FederationStreamHandler.HttpClientOverride = new HttpClient(new Upstream((request, _) =>
+        {
+            calls++;
+            range = request.Headers.Range?.ToString();
+            tag = request.Headers.IfRange?.EntityTag?.Tag;
+            var result = Partial(43, 44, [2, 3]);
+            if (calls == 1)
+            {
+                result.Content = new StreamContent(new SilentSeek());
+                result.Content.Headers.ContentLength = 2;
+                result.Content.Headers.ContentRange = new(43, 44, 100);
+            }
+            result.Headers.ETag = new(changed && calls > 1 ? "\"different\"" : "\"same\"");
+            return result;
+        }));
+        await _relay.HandleOriginalMediaGatewayAsync(Original, _context.Request, _context.Response, stop.Token, "key");
+        Assert.Equal(2, calls);
+        Assert.Equal("bytes=43-44", range);
+        Assert.Equal("\"same\"", tag);
+        Assert.Equal(changed ? Array.Empty<byte>() : new byte[] { 2, 3 }, _body.ToArray());
+        Assert.Equal(changed, _lifetime.Aborted);
+    }
+
     [Fact]
     public async Task SilentVersionedOriginalReopensAtExactByteBeforeTheNormalDeadline()
     {

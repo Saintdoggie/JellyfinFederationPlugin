@@ -34,7 +34,7 @@ def hls_version():
     return json.loads((qa.REPO / 'node_modules/hls.js/package.json').read_text())['version']
 
 
-def smoke(*, recovery=None, mode='Direct', isolated=False):
+def smoke(*, recovery=None, mode='Direct', isolated=False, mkv=False, alternate_encode=False):
     work = Path(tempfile.mkdtemp(prefix='federation-standby-qa-')); os.chmod(work, 0o700)
     suffix = secrets.token_hex(5)
     network = 'fed-standby-' + suffix
@@ -45,7 +45,7 @@ def smoke(*, recovery=None, mode='Direct', isolated=False):
         media = work / 'media'; media.mkdir()
         # The id in the name is what the receiver merges the two friends' copies on.
         movie = media / 'QA Standby (2026) [imdbid-tt9912345].mkv'
-        if recovery is not None:
+        if recovery is not None and not mkv:
             movie = movie.with_suffix('.mp4')
         qa.FFMPEG_PREFIX = ['podman', 'run', '--rm', '--security-opt', 'label=disable', '-v', f'{work}:{work}',
             '--entrypoint', '/usr/lib/jellyfin-ffmpeg/ffmpeg', qa.JELLYFIN_IMAGE]
@@ -54,15 +54,21 @@ def smoke(*, recovery=None, mode='Direct', isolated=False):
             # Preserve the long GOP used by the browser seek regression.
             *(['-g', '250'] if recovery is not None else []),
             '-c:a', 'aac', '-metadata:s:a:0', 'language=eng', '-y', movie])
+        if alternate_encode:
+            alternate = work / 'alternate'
+            alternate.mkdir()
+            qa.run(['ffmpeg', '-v', 'error', '-i', movie, '-vf', 'scale=854:480', '-c:v', 'libx264',
+                    '-preset', 'veryfast', '-b:v', '2200k', '-c:a', 'copy', '-y', alternate / movie.name])
         qa.run(['podman', 'network', 'create', *(['--internal'] if isolated else []), network])
         servers = []
         for name in names:
             config = work / name
             plugin = config / 'plugins/Federation'; plugin.mkdir(parents=True)
             shutil.copy(qa.REPO / 'bin/Release/net10.0/Jellyfin.Plugin.Federation.dll', plugin)
+            folder = alternate if alternate_encode and name == names[1] else media
             created.append(name)
             qa.run(['podman', 'run', '-d', '--name', name, '--network', network, '--security-opt', 'label=disable', '-e', 'FEDERATION_PLAYERS_REACH_PRIVATE=1',
-                '-p', '127.0.0.1::8096', '-v', f'{config}:/config', '-v', f'{media}:/media:ro', qa.JELLYFIN_IMAGE])
+                '-p', '127.0.0.1::8096', '-v', f'{config}:/config', '-v', f'{folder}:/media:ro', qa.JELLYFIN_IMAGE])
             base = 'http://' + qa.run(['podman', 'port', name, '8096/tcp'])
             qa.wait_for(lambda: qa.request(base, '/Startup/User'), 'Jellyfin did not start')
             qa.request(base, '/Startup/Configuration', data={'UICulture':'en-US','MetadataCountryCode':'US','PreferredMetadataLanguage':'en'}, expected=204)

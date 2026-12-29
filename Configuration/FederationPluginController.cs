@@ -5483,6 +5483,12 @@ namespace Jellyfin.Plugin.Federation.Api
             }
 
             _peerAccess.FilterSources(caller, RequestingRemoteUserId(), itemGuid, json);
+            if (Request.Query["mkvCues"] == "1")
+            {
+                await FederatedKeyframes.AttachAsync(HttpContext, _libraryManager, itemGuid, json).ConfigureAwait(false);
+                if (FederationTokenAuth.ResolveCaller(Request) != caller
+                    || !_peerAccess.IsItemVisible(caller, RequestingRemoteUserId(), itemGuid)) return NotFound();
+            }
             return new ContentResult
             {
                 Content = json.ToJsonString(),

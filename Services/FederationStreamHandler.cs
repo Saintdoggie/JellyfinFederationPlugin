@@ -722,12 +722,17 @@ namespace Jellyfin.Plugin.Federation.Services
         }
 
         private async Task<HttpResponseMessage> SendForHeadersAsync(HttpClient transport, HttpRequestMessage request,
-            bool localGateway, CancellationToken cancellationToken)
+            bool localGateway, CancellationToken cancellationToken, bool firstSeek = false)
         {
             // BuildDirectGatewayLoopbackUrl uses /stream.mp4 only for a capped
             // video conversion. A remote URL alone cannot select this budget.
             var converting = localGateway && request.RequestUri!.AbsolutePath.EndsWith("/stream.mp4", StringComparison.OrdinalIgnoreCase);
-            using var deadline = new CancellationTokenSource(converting ? ConversionHeaderTimeout : HeaderTimeout, _clock);
+            // A nonzero original seek can hit a stale keep-alive connection.
+            // Give only the first header attempt a short deadline. An encoder,
+            // cold start or repeat attempt keeps its normal allowance.
+            var timeout = converting ? ConversionHeaderTimeout
+                : firstSeek ? TimeSpan.FromSeconds(localGateway ? 4 : 6) : HeaderTimeout;
+            using var deadline = new CancellationTokenSource(timeout, _clock);
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
             var reply = await transport.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stop.Token).ConfigureAwait(false);
             if (stop.IsCancellationRequested)
@@ -885,7 +890,9 @@ namespace Jellyfin.Plugin.Federation.Services
                         var transport = privateFlex ? HttpClientOverride ?? FlexTransport.Client : ProxyHttpClient;
                         using var remoteResp = nextRange.Pending
                             ? await nextRange.TakeAsync(rangeStart).ConfigureAwait(false)
-                            : await SendForHeadersAsync(transport, remoteReq, internalRelayKey != null, cancellationToken).ConfigureAwait(false);
+                            : await SendForHeadersAsync(transport, remoteReq, internalRelayKey != null, cancellationToken,
+                                firstSeek: allowOverlap && !headersSent && consecutiveFailures == 0 && rangeStart > 0
+                                    && cache == null && playback?.Warm == null && remoteReq.Headers.Range is { Ranges.Count: 1 }).ConfigureAwait(false);
                         viewer?.Check();
                         var headersMs = attemptWatch.ElapsedMilliseconds;
                         var firstByteLogged = false;
@@ -1104,7 +1111,12 @@ namespace Jellyfin.Plugin.Federation.Services
                         async Task<(int Read, TimeSpan Elapsed)> ReadChunkAsync(byte[] target, CancellationToken token)
                         {
                             using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                            var canResume = recoverMedia && !privateFlex && firstByteWritten && consecutiveFailures == 0
+                            // A fresh nonzero range is already a seek. Its very
+                            // first read can stall before we have sent any bytes.
+                            var seekStart = allowOverlap && !firstByteWritten && rangeStart > 0
+                                && remoteResp.StatusCode == System.Net.HttpStatusCode.PartialContent
+                                && cache == null && resumeGuard == null && remoteResp.Content.Headers.ContentEncoding.Count == 0;
+                            var canResume = recoverMedia && !privateFlex && (firstByteWritten || seekStart) && consecutiveFailures == 0
                                 && cache?.Reading != true && expectedAttemptBytes > attemptBytesRead
                                 && continuity.CanReopen(rangeStart, fileStamp != null && currentStamp != null);
                             idleCts.CancelAfter(canResume
