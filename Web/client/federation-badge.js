@@ -908,6 +908,18 @@
       '.federation-adaptive-bar .emby-button{margin:0;}',
       '.federation-adaptive-bar select{max-width:min(16em,100%);min-width:0;}',
       '.federation-adaptive-bar[data-idle="1"]:not(:focus-within):not(:hover){opacity:0;pointer-events:none;}',
+      '.federation-adaptive-once{max-height:calc(100% - 6rem);overflow:auto;}',
+      '.federation-adaptive-once select{min-height:2.5em;min-width:min(8.5em,100%);text-overflow:ellipsis;padding-inline:.45em;background-color:var(--fed-osd-surface);color:var(--fed-osd-text);border:1px solid var(--fed-osd-border);border-radius:var(--fed-radius);}',
+      '.federation-adaptive-once label{display:flex;gap:.4em;align-items:center;min-height:2.5em;cursor:pointer;}',
+      '@media(max-width:55em){.federation-adaptive-once .emby-button{min-width:0;padding:.7em .6em;}.federation-adaptive-once select{flex:1 1 auto;}}',
+      '@media(max-height:25em){.federation-adaptive-once{font-size:.92em;}.federation-adaptive-once #federation-stream-info{padding-top:.45em;}.federation-adaptive-once #federation-stream-info p{margin-top:.25em;}}',
+      '.federation-stream-info[aria-expanded="true"]{outline:2px solid currentColor;outline-offset:-2px;}',
+      '#federation-stream-info{box-sizing:border-box;flex:1 0 100%;min-width:0;text-align:start;border-top:1px solid var(--fed-osd-border);padding:.75em .4em .25em;}',
+      '#federation-stream-info dl{display:flex;gap:1em;flex-wrap:wrap;margin:0;font-variant-numeric:tabular-nums;}',
+      '#federation-stream-info dl div{flex:1 1 auto;}',
+      '#federation-stream-info dt{font-size:.88em;color:var(--fed-osd-text-muted);}',
+      '#federation-stream-info dd{font-size:1.18em;font-weight:600;line-height:1.5;margin:0;white-space:nowrap;}',
+      '#federation-stream-info p{line-height:1.4;overflow-wrap:anywhere;margin:.65em 0 0;}',
 
       // "Download to this server" destination picker (solid colours). The
       // box is a jellyfin-web dialog (dialog formDialog, formDialogHeader,

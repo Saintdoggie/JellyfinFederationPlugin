@@ -79,6 +79,19 @@ namespace Jellyfin.Plugin.Federation.Services
         private readonly MediaBrowser.Common.Net.INetworkManager? _network;
         private readonly PlaybackRouteMetrics? _routeMetrics;
         private readonly FederationBandwidthAllocator? _bandwidth;
+        private readonly AdaptiveSourceRanking? _ranking;
+        private readonly LinkSpeedHistory? _speeds;
+        private static readonly object TrialKey = new();
+        private sealed class TrialRequest(HttpContext context) : IDisposable
+        {
+            public bool LocalAdmitted { get; set; }
+            public Action? Undo { get; set; }
+            public void Dispose()
+            {
+                context.Items.Remove(TrialKey);
+                Undo?.Invoke();
+            }
+        }
         private readonly MediaBrowser.Controller.SyncPlay.ISyncPlayManager? _sync;
         private readonly MediaBrowser.Controller.Session.ISessionManager? _sessions;
 
@@ -102,11 +115,14 @@ namespace Jellyfin.Plugin.Federation.Services
             PlaybackRouteMetrics? routeMetrics = null,
             FederationBandwidthAllocator? bandwidth = null,
             MediaBrowser.Controller.Session.ISessionManager? sessions = null,
-            MediaBrowser.Controller.SyncPlay.ISyncPlayManager? sync = null)
+            MediaBrowser.Controller.SyncPlay.ISyncPlayManager? sync = null,
+            AdaptiveSourceRanking? ranking = null, LinkSpeedHistory? speeds = null)
         {
             _sync = sync;
             _sessions = sessions;
             _bandwidth = bandwidth;
+            _ranking = ranking;
+            _speeds = speeds;
             _routeMetrics = routeMetrics;
             _directLinks = directLinks;
             _network = network;
@@ -149,7 +165,17 @@ namespace Jellyfin.Plugin.Federation.Services
                 return;
             }
 
-            if (Plugin.Instance?.Configuration?.UseFriendsTranscoders == false)
+            using var trial = IsTrial(path!, context.HttpContext.Request) ? new TrialRequest(context.HttpContext) : null;
+            if (trial != null)
+            {
+                if (Plugin.Instance?.Configuration is not { EnableAdaptivePlayback: true, UseSingleUpgrade: true })
+                {
+                    context.Result = new StatusCodeResult(StatusCodes.Status409Conflict);
+                    return;
+                }
+                context.HttpContext.Items[TrialKey] = trial;
+            }
+            if (Plugin.Instance?.Configuration?.UseFriendsTranscoders == false && trial == null)
             {
                 // Friends' servers are not asked to serve plays. What this server
                 // may not convert itself is still refused, not quietly converted.
@@ -294,7 +320,14 @@ namespace Jellyfin.Plugin.Federation.Services
                 RemoteServerClient.InvalidatePlaybackTokens(handoff.ServerId);
                 PeerPlaybackGrants.Forget(handoff.UserId, path.ItemId, handoff.SourceId);
                 PeerPlaybackGrants.ForgetDirect(handoff.UserId, path.ItemId, handoff.SourceId);
-                var fresh = await ResolveAsync(context, path).ConfigureAwait(false);
+                Handoff? fresh;
+                try { fresh = await ResolveAsync(context, path).ConfigureAwait(false); }
+                catch (FederationBandwidthExceededException)
+                {
+                    context.HttpContext.Response.Headers.CacheControl = "private, no-store";
+                    context.Result = new StatusCodeResult(StatusCodes.Status429TooManyRequests);
+                    return;
+                }
                 if (context.Result != null) return;
                 if (fresh != null)
                 {
@@ -356,6 +389,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 context.HttpContext.Response.Headers.CacheControl = "private, no-store";
                 context.Result = fetched;
+                if (trial != null) trial.Undo = null;
                 return;
             }
 
@@ -398,6 +432,9 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             HlsQualityLadder.ApplyRungUserAgent(context.HttpContext.Request);
             var executed = await next().ConfigureAwait(false);
+            if (context.HttpContext.Items[TrialKey] is TrialRequest trial && executed.Exception == null
+                && executed.Result is FileResult && !context.HttpContext.RequestAborted.IsCancellationRequested)
+                trial.Undo = null;
             if (path.Kind != RemoteMediaKind.HlsMaster
                 || executed.Exception != null
                 || executed.Result is not FileContentResult { FileContents.Length: > 0 and <= MaxPlaylistBytes } playlist
@@ -451,6 +488,11 @@ namespace Jellyfin.Plugin.Federation.Services
             return item != null && FederationLibraryManager.GetFederationKey(item) != null;
         }
 
+        internal static bool IsTrial(RemoteMediaPath path, HttpRequest request)
+            => path.Kind == RemoteMediaKind.HlsMaster && !path.Audio
+                && request.Query["federationPrepared"].ToString() == "1"
+                && request.Query["federationTrial"].ToString() == "1";
+
         internal static bool RequiresOwner(RemoteMediaPath path, HttpRequest request)
             => path.Kind == RemoteMediaKind.HlsMaster && !path.Audio
                 && RemoteMediaPath.QueryValue(request.Query, "federationPrepared") == "1"
@@ -472,6 +514,12 @@ namespace Jellyfin.Plugin.Federation.Services
                 {
                     StatusCode = StatusCodes.Status409Conflict
                 };
+
+            // A failed speculative handoff must never pull the original
+            // unless the receiving server checked that the whole file fits.
+            if (IsTrial(path, context.HttpContext.Request)
+                && context.HttpContext.Items[TrialKey] is not TrialRequest { LocalAdmitted: true })
+                return new ObjectResult(new { error = "trial-unavailable" }) { StatusCode = StatusCodes.Status409Conflict };
 
             if (LocalConversionBlocked(path))
             {
@@ -666,6 +714,12 @@ namespace Jellyfin.Plugin.Federation.Services
                 return null;
             }
 
+            if (IsTrial(path, request) && Plugin.Instance?.Configuration.UseFriendsTranscoders == false)
+            {
+                if (!RequiresOwner(path, request)) ApplyLocalConversionCap(context, path, server, source, user.Id, info);
+                return null;
+            }
+
             var issuer = PeerPlaybackGrants.Issuer.Capture(server);
             var pairing = PlaybackRecoverySessions.Pairing(server);
             var normalizedSourceId = string.IsNullOrEmpty(sourceId) ? item.Id.ToString("N") : sourceId;
@@ -801,7 +855,7 @@ namespace Jellyfin.Plugin.Federation.Services
             cap = _routeMetrics?.GetCapMbps(user.Id, info.DeviceId, server.Id, viaLink ? "direct-link" : FederatedRoute.FriendConverts, cap) ?? cap;
             if (reserve && path.StartsWork && _bandwidth != null)
             {
-                var allocation = _bandwidth.Allocate(server.Id, RemoteMediaPath.QueryValue(request.Query, "PlaySessionId"), cap, sharedCapacity, user.Id.ToString("N") + "|" + info.DeviceId);
+                var allocation = Allocate(path, request, server, source, user.Id, info.DeviceId, cap, sharedCapacity, !copyPlay);
                 if (!allocation.Accepted)
                 {
                     throw new FederationBandwidthExceededException();
@@ -1038,6 +1092,31 @@ namespace Jellyfin.Plugin.Federation.Services
             return null;
         }
 
+        private BandwidthAllocation Allocate(RemoteMediaPath path, HttpRequest request, RemoteServer server,
+            FederatedSource source, Guid userId, string? deviceId, int? cap, int? sharedCapacity, bool ownerConverts)
+        {
+            var session = RemoteMediaPath.QueryValue(request.Query, "PlaySessionId");
+            if (!IsTrial(path, request))
+                return _bandwidth!.Allocate(server.Id, session, cap, sharedCapacity, FederationBandwidthAllocator.ViewerKey(userId, deviceId));
+
+            // The estimate may have changed since the browser inspected Sources.
+            var capacity = _ranking?.BudgetFor(server.Id, _federationManager.BandwidthMonitor, _speeds, sharedCapacity)
+                ?? sharedCapacity;
+            var minimum = 1;
+            if (!ownerConverts || !HlsQualityLadder.VideoIsConverted(request.Query, source.Bitrate))
+            {
+                // A local encode or a copy play still transfers the full file.
+                var bitrate = source.Bitrate is > 0 ? source.Bitrate.Value
+                    : source.MediaStreams?.Where(s => s.BitRate is > 0).Sum(s => (long)s.BitRate!.Value) ?? 0;
+                if (bitrate <= 0) return new(false, null);
+                minimum = (int)Math.Min(int.MaxValue, Math.Ceiling(bitrate / 1_000_000d));
+            }
+            var result = _bandwidth!.AllocateTrial(server.Id, session, userId, deviceId, cap, capacity, minimum);
+            if (result.UndoTrial != null && request.HttpContext.Items[TrialKey] is TrialRequest trial)
+                trial.Undo = result.UndoTrial;
+            return result;
+        }
+
         private void ApplyLocalConversionCap(ActionExecutingContext context, RemoteMediaPath path, RemoteServer server, FederatedSource source, Guid userId, AuthorizationInfo info)
         {
             var request = context.HttpContext.Request;
@@ -1048,13 +1127,14 @@ namespace Jellyfin.Plugin.Federation.Services
             cap = _routeMetrics?.GetCapMbps(userId, info.DeviceId, server.Id, FederatedRoute.Relay, cap) ?? cap;
             if (path.StartsWork && _bandwidth != null)
             {
-                var allocation = _bandwidth.Allocate(server.Id, RemoteMediaPath.QueryValue(request.Query, "PlaySessionId"), cap, sharedCapacity, userId.ToString("N") + "|" + info.DeviceId);
+                var allocation = Allocate(path, request, server, source, userId, info.DeviceId, cap, sharedCapacity, false);
                 if (!allocation.Accepted)
                 {
                     throw new FederationBandwidthExceededException();
                 }
 
                 cap = allocation.CapMbps;
+                if (context.HttpContext.Items[TrialKey] is TrialRequest trial) trial.LocalAdmitted = true;
             }
 
             var query = LocalConversionQuery(request.Query, cap,

@@ -1945,3 +1945,139 @@ test('poster summary shows only valid counts and opens the lookup switch without
     assert.equal(q('#fedChkTmdbCovers').checked, false);
     assert.equal(calls.some(c => c.route === 'Configuration' && c.options.method === 'POST'), false);
 });
+
+test('the resolution preset saves one cap and height without collecting unrelated fields or library edits', async t => {
+    const writes = [];
+    const ui = await page(t, () => snapshot, {
+        Configuration: () => ({
+            RemoteServers:[{...friendRow('peer','Peer'), WanCapMode:2, WanMaxHeight:0, WanMaxBitrateMbps:33}],
+            LibraryMappings:[{LocalLibraryName:'Movies', MediaType:'Movie', AutoManaged:false, RemoteLibrarySources:[]}]
+        }),
+        'Servers/peer': options => { writes.push(JSON.parse(options.body)); return {success:true}; }
+    });
+    const {q,w} = ui;
+    q('#fedTabLibraries').click();
+    const draft = q('.fedMapName');
+    draft.value = 'Unconfirmed';
+    draft.dispatchEvent(new w.Event('input', {bubbles:true}));
+    q('#fedTabFriends').click();
+    openConnection(q, 0);
+    q('.fedSrvName').value = 'Unsubmitted name';
+    const preset = q('[data-fed-action="use-upload-preset"]');
+    for (const [upload, expected] of [[2,360], [3,480], [5,720], [10,1080], [44,2160], [16,1080]]) {
+        enterUpload(ui, 0, String(upload));
+        assert.equal(preset.textContent, 'Use ' + Math.floor(upload * .8) + ' Mbps + ' + expected + 'p');
+    }
+    assert.match(q('#fedBudgetResult0').textContent, /12 Mbps.*1080p/);
+    assert.equal(q('#fedWanHeight0').value, '0');
+    assert.equal(writes.length, 0);
+    preset.click(); preset.click();
+    await settle();
+    assert.equal(writes.length, 1);
+    assert.deepEqual([writes[0].WanCapMode,writes[0].WanMaxBitrateMbps,writes[0].WanMaxHeight], [1,12,1080]);
+    assert.equal(writes[0].Name, 'Peer');
+    assert.equal(writes[0].ShareAllLibraries, undefined);
+    assert.equal(writes[0].RemoteUserAccessRules, undefined);
+    assert.equal(q('.fedSrvName').value, 'Unsubmitted name');
+    assert.equal(q('.fedMapName').value, 'Unconfirmed');
+    assert.equal(q('#fedBtnSave').disabled, false);
+    assert.equal(q('#fedWanHeight0').value, '1080');
+    assert.match(q('.fed-budget-save').textContent, /Saved 12 Mbps and 1080p/);
+    assert.ok(!ui.calls.some(c => c.options.method === 'POST'));
+});
+
+test('the resolution preset respects stricter saved and edited heights and cannot apply a stale offer', async t => {
+    const writes = [];
+    const ui = await page(t, () => snapshot, {
+        Configuration: () => ({RemoteServers:[{...friendRow('peer','Peer'), WanMaxHeight:720}]}),
+        'Servers/peer': options => { writes.push(JSON.parse(options.body)); return {success:true}; }
+    });
+    openConnection(ui.q, 0);
+    const height = ui.q('#fedWanHeight0');
+    const preset = ui.q('[data-fed-action="use-upload-preset"]');
+    enterUpload(ui, 0, '16');
+    assert.equal(preset.textContent, 'Use 12 Mbps + 720p');
+    height.value = '0';
+    enterUpload(ui, 0, '16');
+    assert.equal(preset.textContent, 'Use 12 Mbps + 720p');
+    height.value = '480';
+    preset.click();
+    assert.equal(preset.textContent, 'Use 12 Mbps + 480p');
+    assert.equal(writes.length, 0);
+    preset.click();
+    await settle();
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].WanMaxHeight, 480);
+    enterUpload(ui, 0, '0');
+    assert.equal(preset.disabled, true);
+});
+
+test('a rejected resolution preset restores prior limits without retrying them in a queued edit', async t => {
+    const gate = deferredReply(), writes = [];
+    const ui = await page(t, () => snapshot, {
+        Configuration: () => ({RemoteServers:[{...friendRow('peer','Peer'), WanCapMode:2, WanMaxBitrateMbps:33, WanMaxHeight:1440}]}),
+        'Servers/peer': options => {
+            writes.push(JSON.parse(options.body));
+            return writes.length === 1 ? gate.response : {success:true};
+        }
+    });
+    openConnection(ui.q, 0);
+    enterUpload(ui, 0, '16');
+    const preset = ui.q('[data-fed-action="use-upload-preset"]');
+    preset.click();
+    chooseServerField(ui, 0, 'Pri', '4');
+    gate.finish({success:false});
+    await settle(); await settle();
+    const limits = body => [body.WanCapMode,body.WanMaxBitrateMbps,body.WanMaxHeight];
+    assert.deepEqual(writes.map(limits), [[1,12,1080], [2,33,1440]]);
+    assert.equal(writes[1].Priority, 4);
+    assert.equal(ui.q('#fedWanHeight0').value, '1440');
+    assert.equal(ui.q('#fedWanMode0').value, '2');
+    assert.match(ui.q('.fed-budget-save').textContent, /Could not save/);
+    preset.click();
+    await settle();
+    assert.deepEqual(limits(writes[2]), [1,12,1080]);
+    assert.match(ui.q('.fed-budget-save').textContent, /Saved/);
+});
+
+test('only a recent matching link snapshot can prefill the preset, without a speed test or automatic save', async t => {
+    const start = Date.now(), captured = new Date(start - 1000).toISOString();
+    const speed = {source:'Link', stale:false, mbps:16, atUtc:new Date(start - 20000).toISOString()};
+    const row = {reachability:'Online', stale:false, confirming:false, serverId:id, throughput:speed};
+    let friends = [row];
+    const ui = await page(t, () => ({capturedUtc:captured,friends}), {
+        Configuration: () => ({RemoteServers:[friendRow(id,'Peer')]}),
+        Availability: () => [{serverId:id, reachability:'Online'}]
+    });
+    const {q,w,calls} = ui;
+    openConnection(q, 0);
+    const fill = q('[data-fed-action="preview-link-rate"]');
+    assert.equal(fill.hidden, false);
+    assert.equal(q('#fedUpload0').value, '');
+    const count = calls.length;
+    fill.click();
+    assert.equal(calls.length, count);
+    assert.equal(q('#fedUpload0').value, '16');
+    assert.match(q('#fedBudgetResult0').textContent, /server-to-server.*12 Mbps.*1080p/);
+    for (const invalid of [
+        {...row, stale:true}, {...row, confirming:true}, {...row, reachability:'Offline'}, {...row, serverId:'other'},
+        {...row, throughput:{...speed, source:'Relay'}}, {...row, throughput:{...speed, stale:true}},
+        {...row, throughput:{...speed, atUtc:new Date(start - 3600001).toISOString()}},
+        {...row, throughput:{...speed, atUtc:new Date(start + 60000).toISOString()}}
+    ]) {
+        friends = [invalid];
+        q('#fedHealthRefresh').click();
+        await settle();
+        assert.equal(fill.hidden, true);
+        assert.equal(q('#fedUpload0').value, '');
+    }
+    friends = [row];
+    q('#fedHealthRefresh').click();
+    await settle();
+    fill.click();
+    w.Date.now = () => start + 310000;
+    q('[data-fed-action="use-upload-preset"]').click();
+    assert.equal(q('#fedUpload0').value, '');
+    assert.equal(fill.hidden, true);
+    assert.ok(!calls.some(c => c.options.method === 'PUT' || c.options.method === 'POST'));
+});

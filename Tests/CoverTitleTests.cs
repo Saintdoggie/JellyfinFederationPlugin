@@ -119,6 +119,132 @@ public class CoverTitleTests
         }, 0, type);
 
     [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("...")]
+    [InlineData("Unknown")]
+    [InlineData("Untitled (2023)")]
+    public void MissingDisplayNameUsesExactOriginalTitleOnlyForArt(string display)
+    {
+        var target = Film(display);
+        var donor = Film("Northern Lights II", "123");
+        target.Metadata.OriginalTitle = "Northern.Lights.II";
+        var index = new MoviePosterIndex([target, donor]);
+        var source = target.SingleSource();
+        var request = TmdbCoverLookup.For(target);
+        Assert.Same(donor, index.Match(target));
+        Assert.Same(source, target.SingleSource());
+        Assert.True(MovieIdentity.Untagged(target));
+        Assert.Equal(display, target.Metadata.Name);
+        Assert.Equal(request, TmdbCoverLookup.For(target));
+        target.Metadata.OriginalTitle = "Norhtern Lights II";
+        Assert.Null(index.Match(target));
+        target.Metadata.OriginalTitle = "Northern Lights";
+        Assert.Null(index.Match(target));
+    }
+
+    [Theory]
+    [InlineData("Northern Lights [2022]")]
+    [InlineData("Northern Lights II")]
+    [InlineData("Northern Lights Extended Cut")]
+    [InlineData("Northern Lights [tmdbid-123] [tmdbid-456]")]
+    [InlineData("https://example.com/video")]
+    [InlineData("Northern Lights [2023")]
+    public void AnOriginalTitleCannotRescueConflictingOrUnsafeLabels(string display)
+    {
+        var target = Film(display);
+        target.Metadata.OriginalTitle = "Northern Lights";
+        var donor = Film("Northern Lights", "123");
+        Assert.Null(new MoviePosterIndex([target, donor]).Match(target));
+    }
+
+    [Fact]
+    public void TwoLocalizedTitlesNeedIdenticalOriginalsAndCompatibleRuntime()
+    {
+        var target = Film("Aurores boréales");
+        var donor = Film("Nordlichter", "123");
+        target.Metadata.OriginalTitle = donor.Metadata.OriginalTitle = "Northern Lights";
+        var index = new MoviePosterIndex([target, donor]);
+        Assert.Same(donor, index.Match(target));
+        target.Metadata.OriginalTitle = "Northen Lights";
+        Assert.Null(index.Match(target));
+        target.Metadata.OriginalTitle = "Northern Lights";
+        target.Metadata.RunTimeTicks += 6 * TimeSpan.TicksPerSecond;
+        Assert.Null(index.Match(target));
+        target.Metadata.RunTimeTicks = null;
+        Assert.Null(index.Match(target));
+    }
+
+    [Fact]
+    public void MoviePremiereCanSupplyMissingYearButCannotOverrideAConflict()
+    {
+        var target = Film("");
+        var donor = Film("Northern Lights", "123");
+        target.Metadata.OriginalTitle = donor.Metadata.Name;
+        target.Metadata.ProductionYear = null;
+        var index = new MoviePosterIndex([donor]);
+        Assert.Null(index.Match(target));
+        target.Metadata.PremiereDate = new DateTime(2023, 8, 1);
+        Assert.Same(donor, index.Match(target));
+        target.Metadata.ProductionYear = 2022;
+        Assert.Null(index.Match(target));
+    }
+
+    private FederatedCacheEntry Series(string name, string? id = null, string mapping = "TV")
+    {
+        var entry = Film(name, id, mapping, "Series");
+        entry.Metadata.PremiereDate = new DateTime(2023, 5, 12);
+        entry.Metadata.RunTimeTicks = null;
+        return entry;
+    }
+
+    [Fact]
+    public void SeriesNeedsUniqueIdentifiedDonorInSameLibraryAndRechecksChanges()
+    {
+        var target = Series("Untitled");
+        var donor = Series("Northern Lights", "123");
+        target.Metadata.OriginalTitle = "Northern Lights";
+        var index = new MoviePosterIndex([target, donor, Series("Northern Lights", "111", "Kids"),
+            Film("Northern Lights", "222", "TV"), Series("Northern Lights")]);
+        Assert.Same(donor, index.Match(target));
+        Assert.Null(TmdbCoverLookup.For(target));
+        Assert.Null(new MoviePosterIndex([target, donor, Series("Northern Lights", "456")]).Match(target));
+        donor.Metadata.PremiereDate = new DateTime(2023, 5, 13);
+        Assert.Null(index.Match(target));
+    }
+
+    [Theory]
+    [InlineData("Northen Lights", 5, 12)]
+    [InlineData("Northern Lights 2", 5, 12)]
+    [InlineData("Northern Lights", 5, 13)]
+    [InlineData("Northern Lights", 0, 0)]
+    [InlineData("Northern Lights", 1, 1)]
+    [InlineData("Unknown", 5, 12)]
+    public void SeriesCannotRelyOnFuzzyNamesYearOnlyOrDefaultDates(string name, int month, int day)
+    {
+        var target = Series(name);
+        var donor = Series("Northern Lights", "123");
+        target.Metadata.PremiereDate = month == 0 ? null : new DateTime(2023, month, day);
+        if (month < 2) donor.Metadata.PremiereDate = target.Metadata.PremiereDate;
+        Assert.Null(new MoviePosterIndex([target, donor]).Match(target));
+    }
+
+    [Theory]
+    [InlineData("Movie")]
+    [InlineData("Series")]
+    public void OriginalTitlesNeverBridgeConflictingProviderIds(string kind)
+    {
+        var target = kind == "Movie" ? Film("", "123") : Series("", "123");
+        var donor = kind == "Movie" ? Film("Northern Lights", "123") : Series("Northern Lights", "123");
+        target.Metadata.OriginalTitle = "Northern Lights";
+        target.Metadata.ProviderIds!["Imdb"] = "tt9912345";
+        donor.Metadata.ProviderIds!["Imdb"] = "tt9912346";
+        Assert.Null(new MoviePosterIndex([target, donor]).Match(target));
+        target.Metadata.ProviderIds = null;
+        Assert.Null(new MoviePosterIndex([target, donor]).Match(target)); // source still has an ID
+    }
+
+    [Theory]
     [InlineData("Movie")]
     [InlineData("Series")]
     public void MatchingIdsSurviveGarbledNamesButNeverCrossTypeMappingOrEdition(string type)

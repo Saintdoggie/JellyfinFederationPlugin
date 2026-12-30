@@ -2,6 +2,14 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 2.6.0 · Shared connections, early recovery and poster repair
+
+- [x] Estimate spare capacity per friend. Admit speculative upgrades without reducing other reservations. Release only the matching trial on rejection, discard or stop.
+- [x] Prepare a backup while a sustained slowdown drains the active Web buffer. Keep the sharper copy on recovery and check the playback clock before a necessary return.
+- [x] Show Stream info from the visible decoder. Honor Data Saver during automatic upgrades. Preview an upload and height preset without changing unrelated settings.
+- [x] Repair more movie and series posters from existing original titles and premiere dates, preserving local identity and manual covers.
+- [ ] Check the timing of audible transitions on actual speakers, real household uplinks, long HDR films, subtitle rendering and different browser decoder limits.
+
 ## 2.5.0 · Start small, upgrade once
 
 - [x] Offer a single buffered upgrade to a genuinely sharper copy on a different Direct owner. Check current permission, file identity, edition, tracks, actual decoded dimensions and the playback clock. Decline a local conversion fallback for an upgrade that requires owner-side compression.

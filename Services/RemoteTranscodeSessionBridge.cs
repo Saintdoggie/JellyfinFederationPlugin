@@ -74,6 +74,8 @@ namespace Jellyfin.Plugin.Federation.Services
             var serverId = _handoffs.TakePing(e.PlaySessionId, e.IsPaused);
             if (serverId != null)
             {
+                if (!e.IsPaused && e.Session is { } viewer)
+                    _bandwidth?.ObserveProgress(serverId, e.PlaySessionId, viewer.UserId, viewer.DeviceId);
                 Send(serverId, e.PlaySessionId, "ping", e.IsPaused);
                 SaveLog(serverId, e.PlaySessionId, e.Item?.Id ?? Guid.Empty, final: false);
             }

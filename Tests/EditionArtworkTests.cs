@@ -403,6 +403,30 @@ public sealed class EditionArtworkTests : IDisposable
     }
 
     [Fact]
+    public async Task OriginalTitlePosterIsLocalOnlyAndRetiredWhenPermissionChanges()
+    {
+        var (raw, _, online) = Lookup(Hit());
+        _plugin.Configuration.EnableTmdbCovers = true;
+        raw.Metadata.Name = string.Empty;
+        raw.Metadata.OriginalTitle = "Northern Lights";
+        raw.Metadata.ProductionYear = 2023;
+        _entry.Metadata.Name = "Northern Lights";
+        _entry.Metadata.ProductionYear = 2023;
+        _entry.Metadata.ProviderIds = new() { ["Tmdb"] = "123" };
+        _entry.Metadata.RunTimeTicks = raw.Metadata.RunTimeTicks;
+        _entry.SingleSource()!.PrimaryImageAspectRatio = 0.67;
+        var index = new MoviePosterIndex([raw, _entry]);
+        Assert.True(await _service.SyncPrimaryImageAsync(_movie, raw, index, default));
+        Assert.StartsWith("matched:", _movie.GetProviderId(FederationArtworkService.PrimaryImageTagProviderId));
+        Block(_first);
+        Assert.True(await _service.SyncPrimaryImageAsync(_movie, raw, index, default));
+        Assert.Equal("placeholder:1", _movie.GetProviderId(FederationArtworkService.PrimaryImageTagProviderId));
+        Assert.Equal(raw.Key, _movie.GetProviderId("FederationKey"));
+        Assert.False(_movie.ProviderIds.ContainsKey("Tmdb"));
+        online.VerifyNoOtherCalls();
+    }
+
+    [Fact]
     public async Task CoverLookupSkipsWideDonorsAndKeepsPermittedPostersDuringAnOutage()
     {
         var (raw, _, _) = Lookup();

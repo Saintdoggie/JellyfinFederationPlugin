@@ -71,7 +71,7 @@ namespace Jellyfin.Plugin.Federation.Services
         private static readonly HashSet<string> DroppedQueryKeys = new(StringComparer.OrdinalIgnoreCase)
         {
             "api_key", "apikey", "x-emby-token", "x-mediabrowser-token", "token", "accesstoken",
-            "userid", "liveStreamId", "deviceProfileId", "federationOwnerOnly"
+            "userid", "liveStreamId", "deviceProfileId", "federationOwnerOnly", "federationTrial"
         };
 
         /// <summary>

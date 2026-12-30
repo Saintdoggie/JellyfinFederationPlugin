@@ -17,9 +17,11 @@ the release checklist; `AGENTS.md` describes the code. No personal data here: us
 
 ## State right now
 
-The release baseline is 2.5.0. [Start small, upgrade once](docs/ONE-UPGRADE.md) is a separate, opt-in Web mode. Keep its preparation and one-way switching logic out of original-file range handling. A trial requiring owner conversion uses the receiver-only federationOwnerOnly marker on a prepared Web master request. It can only decline local fallback. The authorization and source checks still apply to every play.
+The release baseline is 2.6.0. [Start small, upgrade once](docs/ONE-UPGRADE.md) is a separate, opt-in Web mode. Keep its preparation and one-way switching logic out of original-file range handling. A trial requiring owner conversion uses the receiver-only federationOwnerOnly marker on a prepared Web master request. It can only decline local fallback. The authorization and source checks still apply to every play.
 
-When testing this mode use scripts/federation_single_upgrade_smoke.py in all three modes. The test shapes only the high owner's responses in Chromium. The fallback case simulates a decoder error, while the other two cases check the visible playhead and decoded heights.
+Only automatic upgrades add federationTrial=1 to a prepared video master. TrialHeadroomMbps is the free portion of a known budget. A null value means there is no reliable estimate. The last Sources check sends X-Federation-Trial-Session so only the current viewer and device can account for a reservation they already hold. Preserve the atomic admission check and exact cleanup on failed or discarded trials.
+
+Run scripts/federation_single_upgrade_smoke.py normally and with each option in scripts/README.md. Check both sustained and temporary loss of throughput after the upgrade. The backup may start before the buffer empties but must never cause repeated quality changes. Keep the shared-connection and audio checks separate from the normal case.
 
 The older work log below records previous
 experiments and assumptions. Use [pairing](docs/PAIRING.md) for the current

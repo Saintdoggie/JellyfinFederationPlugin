@@ -104,9 +104,11 @@ The two-server fixture covers HEVC with TrueHD and DTS, 4K original-file deliver
 
 ## State right now (2026-12-30, Saintdoggie repository)
 
-Version 2.5.0 adds the opt-in **Start small, upgrade once** mode for Jellyfin Web. See docs/ONE-UPGRADE.md for setup and bandwidth limits. Keep manual choices pinned and exclude resumes from automatic upgrades. When an upgrade requires conversion at the owner, do not fall back to converting the original on the receiver.
+Version 2.6.0 keeps the 2.5.0 **Start small, upgrade once** mode opt-in for Jellyfin Web. See docs/ONE-UPGRADE.md for setup, the connection preset, Stream info and bandwidth limits. Keep manual choices pinned and exclude resumes from automatic upgrades. When an upgrade requires conversion at the owner, never fall back to converting the original on the receiver.
 
-Run scripts/federation_single_upgrade_smoke.py in its default mode, then with --slow and --fallback separately. Check the small picture stays visible until the second decoder is ready, the clock stays aligned and a return to the starter ends comparisons. These are short synthetic clips with silent audio. Check long movies, audio, subtitles and household connections separately. Preserve the opt-in default when upgrading from 2.4.0.
+Run each case in scripts/README.md separately. Protect an existing viewer’s allocation when preparing another stream. Keep the cleanup request bound to the exact viewer, device and trial session. Pausing, seeking or recovering throughput during a backup must not change the visible picture. The synthetic tone test checks the browser audio graph. Verify real films, physical speakers, long streams and home connections separately.
+
+For local original-title artwork, guard the separate movie and series buckets. Series require exact normalized titles and a full, non-January-1 premiere date. Check CoverTitleTests, EditionArtworkTests and scripts/federation_cover_smoke.py. A borrowed poster must survive an ordinary refresh, respect a new manual image and stop being used after a permission change.
 
 For 2.3.0 and 2.4.0 library work, keep artwork guesses separate from playback identity. Check library drafts after partial replies and verify the per-file permissions on batched image requests. TODO.md lists outstanding device and library coverage.
 

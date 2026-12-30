@@ -34,7 +34,8 @@ def hls_version():
     return json.loads((qa.REPO / 'node_modules/hls.js/package.json').read_text())['version']
 
 
-def smoke(*, recovery=None, mode='Direct', isolated=False, mkv=False, alternate_encode=False, single_upgrade=False):
+def smoke(*, recovery=None, mode='Direct', isolated=False, mkv=False, alternate_encode=False,
+          single_upgrade=False, signal=False, extended=False):
     work = Path(tempfile.mkdtemp(prefix='federation-standby-qa-')); os.chmod(work, 0o700)
     suffix = secrets.token_hex(5)
     network = 'fed-standby-' + suffix
@@ -50,13 +51,15 @@ def smoke(*, recovery=None, mode='Direct', isolated=False, mkv=False, alternate_
         qa.FFMPEG_PREFIX = ['podman', 'run', '--rm', '--security-opt', 'label=disable', '-v', f'{work}:{work}',
             '--entrypoint', '/usr/lib/jellyfin-ffmpeg/ffmpeg', qa.JELLYFIN_IMAGE]
         if single_upgrade:
-            # High-rate 4K test pattern, silent AAC, same timeline as the small encode.
+            # Synthetic non-musical tone for the audio test only. All other
+            # one-upgrade cases have a silent AAC track on both copies.
+            audio = 'sine=frequency=600:sample_rate=48000' if signal else 'anullsrc=r=48000:cl=stereo'
             qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=3840x2160:rate=24',
-                    '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', '48', '-c:v', 'libx264',
+                    '-f', 'lavfi', '-i', audio, '-t', '138' if extended else '48', '-c:v', 'libx264',
                     '-threads', '6', '-preset', 'ultrafast', '-b:v', '100M', '-minrate', '100M',
                     '-maxrate', '100M', '-bufsize', '40M', '-x264-params',
                     'nal-hrd=cbr:force-cfr=1:keyint=48:min-keyint=48:scenecut=0',
-                    '-c:a', 'aac', '-metadata:s:a:0', 'language=eng', '-y', movie])
+                    '-c:a', 'aac', '-ac', '2', '-metadata:s:a:0', 'language=eng', '-y', movie])
         else:
             qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=24', '-f', 'lavfi', '-i',
                 'sine=frequency=440:sample_rate=48000', '-t', '90', '-c:v', 'libx264', '-preset', 'veryfast', '-b:v', '6M',

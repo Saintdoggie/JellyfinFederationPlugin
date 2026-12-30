@@ -44,6 +44,7 @@ public sealed class PeerPlaybackGrantsTests : IDisposable
     private readonly FederationMediaSourceProvider _provider;
     private readonly FederationRemoteTranscodeFilter _filter;
     private readonly List<Uri> _requests = new();
+    private readonly FederationBandwidthAllocator _bandwidth = new();
 
     public PeerPlaybackGrantsTests()
     {
@@ -51,7 +52,7 @@ public sealed class PeerPlaybackGrantsTests : IDisposable
         _plugin.Configuration.UseFriendsTranscoders = true;
         _user.AddDefaultPermissions();
         var auth = new Mock<IAuthorizationContext>();
-        auth.Setup(a => a.GetAuthorizationInfo(_http)).ReturnsAsync(new AuthorizationInfo { User = _user, IsAuthenticated = true });
+        auth.Setup(a => a.GetAuthorizationInfo(_http)).ReturnsAsync(new AuthorizationInfo { User = _user, IsAuthenticated = true, DeviceId = "web" });
         var library = new Mock<ILibraryManager>();
         library.Setup(l => l.GetItemById(_movie.Id)).Returns(_movie);
         library.Setup(l => l.GetItemById<BaseItem>(_movie.Id, _user)).Returns(_movie);
@@ -69,7 +70,8 @@ public sealed class PeerPlaybackGrantsTests : IDisposable
         _provider = new FederationMediaSourceProvider(NullLogger<FederationMediaSourceProvider>.Instance, manager,
             Mock.Of<IHttpContextAccessor>(a => a.HttpContext == _http), auth.Object, access);
         _filter = new FederationRemoteTranscodeFilter(auth.Object, Mock.Of<IUserManager>(), library.Object,
-            Mock.Of<IMediaSourceManager>(), manager, access, new RemoteTranscodeHandoffs(), NullLogger<FederationRemoteTranscodeFilter>.Instance);
+            Mock.Of<IMediaSourceManager>(), manager, access, new RemoteTranscodeHandoffs(), NullLogger<FederationRemoteTranscodeFilter>.Instance,
+            bandwidth: _bandwidth);
         _filter.Send = (request, _) =>
         {
             _requests.Add(request.RequestUri!);
@@ -193,11 +195,66 @@ public sealed class PeerPlaybackGrantsTests : IDisposable
         Assert.Equal(StatusCodes.Status409Conflict, Assert.IsType<StatusCodeResult>(response.Result).StatusCode);
     }
 
-    private async Task<ActionExecutingContext> Play(string route, string sourceId)
+    [Theory]
+    [InlineData(7)]
+    [InlineData(10)]
+    public async Task UpgradeMasterUsesOnlySpareBandwidthAndNeverForwardsTheTrialHint(int occupied)
+    {
+        _owner.WanCapMode = WanCapMode.Manual;
+        _owner.WanMaxBitrateMbps = 10;
+        _plugin.Configuration.EnableAdaptivePlayback = true;
+        _plugin.Configuration.UseSingleUpgrade = true;
+        _peer.Converts = true;
+        var offered = Assert.Single(await _provider.GetMediaSources(_movie, default));
+        _bandwidth.Allocate(_owner.Id, "live", occupied, 10, "another-viewer");
+        var action = await Play("conversion", offered.Id, "&PlaySessionId=trial&VideoBitrate=10000000&AudioBitrate=200000"
+            + "&AllowVideoStreamCopy=false&federationPrepared=1&federationTrial=1&federationOwnerOnly=1");
+        if (occupied == 10)
+        {
+            Assert.Equal(429, Assert.IsType<ObjectResult>(action.Result).StatusCode);
+            Assert.Empty(_requests);
+        }
+        else
+        {
+            Assert.IsType<FileContentResult>(action.Result);
+            var uri = Assert.Single(_requests);
+            Assert.DoesNotContain("federationTrial", uri.Query);
+            Assert.DoesNotContain("federationOwnerOnly", uri.Query);
+            Assert.Contains("VideoBitrate=2650000", uri.Query);
+            Assert.Equal(10, _bandwidth.ReservedMbps(_owner.Id));
+        }
+        _bandwidth.Release(_owner.Id, "trial");
+        Assert.Equal(occupied, _bandwidth.ReservedMbps(_owner.Id));
+    }
+
+    [Fact]
+    public async Task FailedUpgradeMasterReturnsOnlyItsOwnSpareShare()
+    {
+        _owner.WanCapMode = WanCapMode.Manual;
+        _owner.WanMaxBitrateMbps = 10;
+        _plugin.Configuration.EnableAdaptivePlayback = true;
+        _plugin.Configuration.UseSingleUpgrade = true;
+        _peer.Converts = true;
+        var offered = Assert.Single(await _provider.GetMediaSources(_movie, default));
+        _bandwidth.Allocate(_owner.Id, "live", 7, 10, "another-viewer");
+        var during = 0;
+        _filter.Send = (_, _) =>
+        {
+            during = _bandwidth.ReservedMbps(_owner.Id);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway));
+        };
+        var result = await Play("conversion", offered.Id, "&PlaySessionId=trial&VideoBitrate=10000000&AudioBitrate=200000"
+            + "&AllowVideoStreamCopy=false&federationPrepared=1&federationTrial=1&federationOwnerOnly=1");
+        Assert.Equal(10, during);
+        Assert.Equal(502, Assert.IsType<StatusCodeResult>(result.Result).StatusCode);
+        Assert.Equal(7, _bandwidth.ReservedMbps(_owner.Id));
+    }
+
+    private async Task<ActionExecutingContext> Play(string route, string sourceId, string extra = "")
     {
         _http.Request.Method = "GET";
         _http.Request.Path = route == "subtitle" ? $"/Videos/{_movie.Id:N}/{sourceId}/Subtitles/3/Stream.vtt" : $"/Videos/{_movie.Id:N}/master.m3u8";
-        _http.Request.QueryString = new QueryString($"?MediaSourceId={sourceId}&TranscodeReasons=ContainerNotSupported");
+        _http.Request.QueryString = new QueryString($"?MediaSourceId={sourceId}&TranscodeReasons=ContainerNotSupported" + extra);
         var descriptor = new ActionDescriptor { RouteValues = new Dictionary<string, string?> { ["controller"] = "Videos" } };
         var context = new ActionExecutingContext(new ActionContext(_http, new RouteData(), descriptor), [], new Dictionary<string, object?>(), this);
         await _filter.OnActionExecutionAsync(context, () => Task.FromResult(new ActionExecutedContext(context, [], this)));

@@ -689,7 +689,11 @@
                 #federationConfigPage .fed-upload-budget > summary { cursor:pointer; font-weight:600; }
                 #federationConfigPage .fed-upload-budget .fed-input { display:block; max-width:15em; width:100%; margin:.4em 0; box-sizing:border-box; }
                 #federationConfigPage .fed-upload-budget .fed-hint { margin:.6em 0; }
-                #federationConfigPage .fed-upload-budget button { margin:.4em 0 0; }
+                #federationConfigPage .fed-budget-actions { display:flex; gap:.5em; flex-wrap:wrap; margin-block:.6em; }
+                #federationConfigPage .fed-upload-budget button { margin:0; max-width:100%; white-space:normal; }
+                #federationConfigPage .fed-budget-actions button { flex:1 1 10em; }
+                #federationConfigPage .fed-upload-budget button:focus-visible { outline:2px solid var(--fed-accent); outline-offset:2px; }
+                #federationConfigPage .fed-budget-save:not(:empty) { margin-top:.5em; font-weight:600; }
                 #federationConfigPage [data-privacy-peer] { min-width:0; overflow-wrap:anywhere; }
                 #federationConfigPage [data-privacy-peer] fieldset { min-width:0; border:1px solid var(--fed-border-soft); margin:1em 0; padding:1em; }
                 #federationConfigPage [data-privacy-peer] .fed-label { display:block; margin:.75em 0; }
@@ -1398,7 +1402,8 @@
                                 <p class="fieldDescription" id="fedSingleUpgradeHelp">Also enables adaptive playback. When you play from the beginning on Auto, start with a smaller copy if available. Upgrade only after the better copy has buffered enough to play smoothly. Manual picks stay on the chosen copy.</p>
                                 <details class="fed-more">
                                     <summary>What if the upload is slow?</summary>
-                                    <p class="fieldDescription">The other server may convert the higher-quality copy to fit its upload speed. If it can’t keep up, the smaller copy keeps playing. After an emergency fallback, the player won’t try another upgrade during this play.</p>
+                                    <p class="fieldDescription">The other server may convert the sharper copy to fit its available upload. The player skips the trial if your browser reports Data Saver. Open Stream info in the player to see the actual picture and buffer.</p>
+                                    <p class="fieldDescription">If the buffer keeps shrinking after an upgrade, the player can prepare a lighter copy. A refill keeps the sharper picture. After an emergency return to the lighter copy, the player won’t try another upgrade during this play.</p>
                                 </details>
                                 <p class="fed-hint" id="fedAdaptiveMode" role="status" aria-live="polite"></p>
                             </div>
@@ -3882,13 +3887,59 @@
                     function uploadBudget(server, i) {
                         if (server.Kind || server.Paired || server.ViaLinkedServerId) { return ''; }
                         return '<details class="fed-upload-budget" id="fedUploadBudget' + i + '" data-id="' + escapeHtml(server.Id) + '"'
-                            + (server.StreamingMode === 1 ? ' hidden' : '') + '><summary>Estimate a manual cap</summary>'
+                            + (server.StreamingMode === 1 ? ' hidden' : '') + '><summary>Estimate a manual cap and resolution</summary>'
                             + '<p class="fed-hint" id="fedBudgetHelp' + i + '">Enter the full upload available from the server with the file. Simultaneous conversions share the cap. The estimate leaves 20% free and rounds down.</p>'
                             + '<label for="fedUpload' + i + '">Available upload (Mbps)</label>'
                             + '<input class="emby-input fed-input fed-upload-rate" id="fedUpload' + i + '" type="text" inputmode="decimal" autocomplete="off" maxlength="16" placeholder="e.g. 16" aria-describedby="fedBudgetHelp' + i + ' fedBudgetResult' + i + '" />'
                             + '<p class="fed-hint fed-budget-result" id="fedBudgetResult' + i + '" role="status" aria-live="polite"></p>'
-                            + '<button type="button" class="emby-button raised" data-fed-action="use-upload-budget" aria-describedby="fedBudgetAction' + i + '" hidden disabled></button>'
-                            + '<p class="fed-hint" id="fedBudgetAction' + i + '">Entering a speed only previews the estimate. Choose Use to switch this friend to Manual and save the cap.</p></details>';
+                            + '<div class="fed-budget-actions">'
+                            + '<button type="button" class="emby-button button-flat" data-fed-action="use-upload-budget" aria-describedby="fedBudgetAction' + i + '" hidden disabled></button>'
+                            + '<button type="button" class="emby-button raised" data-fed-action="use-upload-preset" aria-describedby="fedBudgetAction' + i + '" hidden disabled></button></div>'
+                            + '<button type="button" class="emby-button button-flat" data-fed-action="preview-link-rate" hidden>Fill from recent link reading</button>'
+                            + '<p class="fed-hint" id="fedBudgetAction' + i + '">Choose Use to save a Manual cap. The bitrate-only option keeps the current height limit. The other option applies both limits.</p>'
+                            + '<div class="fed-budget-save" role="status" aria-live="polite"></div></details>';
+                    }
+
+                    function budgetLink(box, fill) {
+                        var id = box.dataset.id;
+                        var i = serverIndex(id);
+                        var server = currentConfig.RemoteServers[i];
+                        var input = box.querySelector('.fed-upload-rate');
+                        var address = q('.fedSrvUrl[data-i="' + i + '"]');
+                        var sample = server && server.Enabled !== false && !box.hidden && availabilityState[id] !== 'Offline'
+                            && address && address.value.trim() === server.Url
+                            && fedHealth.recentLink(id);
+                        box.querySelector('[data-fed-action="preview-link-rate"]').hidden = !sample;
+                        if (input.linkSample && sample && input.linkSample.at === sample.at && input.linkSample.mbps === sample.mbps) {
+                            input.linkSample = sample;
+                        }
+                        if (input.linkSample && input.linkSample !== sample) {
+                            input.linkSample = null;
+                            input.value = '';
+                            previewUploadBudget(box);
+                            box.querySelector('.fed-budget-result').textContent = 'Link reading expired. Enter the available upload to estimate again.';
+                        }
+                        if (fill && sample && dashboardActive()) {
+                            input.linkSample = sample;
+                            input.value = String(sample.mbps);
+                            previewUploadBudget(box);
+                        }
+                    }
+
+                    function refreshBudgetLinks() {
+                        if (!activePage || !fedHealth) { return; }
+                        activePage.querySelectorAll('.fed-upload-budget').forEach(function (box) { budgetLink(box, false); });
+                    }
+
+                    function budgetHeight(box, cap) {
+                        var i = serverIndex(box.dataset.id);
+                        var field = q('#fedWanHeight' + i);
+                        if (!field || !field.value || !field.validity.valid) { return null; }
+                        // These are conservative starting points for converted
+                        // video. Never increase a saved or newly edited ceiling.
+                        var suggested = cap >= 35 ? 2160 : cap >= 8 ? 1080 : cap >= 4 ? 720 : cap >= 2 ? 480 : 360;
+                        var stored = currentConfig.RemoteServers[i].WanMaxHeight;
+                        return Math.min(suggested, stored > 0 ? stored : suggested, Number(field.value) || suggested);
                     }
 
                     function previewUploadBudget(box) {
@@ -3898,6 +3949,12 @@
                         var cap = Math.floor(speed * 0.8);
                         // A zero manual cap is uncapped. Never suggest or apply it.
                         var valid = cap >= 1 && cap <= 2147483647;
+                        var height = valid && budgetHeight(box, cap);
+                        var preset = box.querySelector('[data-fed-action="use-upload-preset"]');
+                        preset.hidden = preset.disabled = !height;
+                        preset.dataset.cap = valid ? String(cap) : '';
+                        preset.dataset.height = height ? String(height) : '';
+                        preset.textContent = height ? 'Use ' + cap + ' Mbps + ' + height + 'p' : '';
                         var action = box.querySelector('[data-fed-action="use-upload-budget"]');
                         action.hidden = action.disabled = !valid;
                         action.dataset.cap = valid ? String(cap) : '';
@@ -3905,7 +3962,8 @@
                         input.setAttribute('aria-invalid', raw && !valid ? 'true' : 'false');
                         var text = '';
                         if (valid) {
-                            text = 'Suggested cap is ' + cap + ' Mbps for this connection.';
+                            text = input.linkSample ? 'Recent server-to-server reading. Player speeds may differ. ' : '';
+                            text += 'Suggested cap is ' + cap + ' Mbps' + (height ? ' with up to ' + height + 'p for conversions.' : '. Check the height field.');
                             // For the original alone, subtract the two hours of
                             // download during playback from the full transfer time.
                             var minutes = Math.floor(120 * (100 - speed) / speed);
@@ -3933,20 +3991,38 @@
                         var route = q('#fedMode' + i);
                         // Autofill can change the number without an input event.
                         // Never save a different rate from the one on the button.
+                        var withHeight = button.dataset.fedAction === 'use-upload-preset';
                         var offered = button.dataset.cap;
+                        var offeredHeight = button.dataset.height;
+                        var fromReading = box.querySelector('.fed-upload-rate').linkSample;
+                        budgetLink(box, false);
+                        if (fromReading && !box.querySelector('.fed-upload-rate').linkSample) { return; }
                         var cap = previewUploadBudget(box);
-                        if (!route || route.value !== '0' || !cap || offered !== String(cap)) { return; }
+                        var height = q('#fedWanHeight' + i);
+                        if (!route || route.value !== '0' || !cap || offered !== String(cap)
+                            || !height || (withHeight && (!offeredHeight || offeredHeight !== button.dataset.height))) { return; }
                         var edit = serverWrites.get(id);
                         var pending = edit && (edit.next || edit.active);
                         var current = pending ? pending.body : server;
                         var mode = q('.fedSrvWanMode[data-i="' + i + '"]');
                         var bitrate = q('.fedSrvWanBitrate[data-i="' + i + '"]');
                         if (!mode || !bitrate) { return; }
+                        var before = [mode.value, bitrate.value, height.value];
                         mode.value = '1';
                         bitrate.value = String(cap);
-                        if (current.WanCapMode !== 1 || current.WanMaxBitrateMbps !== cap) {
-                            saveServerDetails(i, false, false);
-                        }
+                        if (withHeight) { height.value = offeredHeight; }
+                        var status = box.querySelector('.fed-budget-save');
+                        if (current.WanCapMode !== 1 || current.WanMaxBitrateMbps !== cap
+                            || (withHeight && current.WanMaxHeight !== Number(offeredHeight))) {
+                            if (saveServerDetails(i, false, false, withHeight ? 'both' : 'cap')) {
+                                status.textContent = 'Saving limits…';
+                            } else {
+                                mode.value = before[0];
+                                bitrate.value = before[1];
+                                height.value = before[2];
+                                status.textContent = 'Check the server details before saving.';
+                            }
+                        } else if (!pending) { status.textContent = 'These limits are already saved.'; }
                     }
 
                     function renderFriendAdvanced(server, i) {
@@ -3982,8 +4058,8 @@
                         html += '</select></div>';
                         html += '<div class="fed-input-container"><label class="fed-label" for="fedWanBitrate' + i + '">Manual bitrate, Mbps (Manual mode only)</label>';
                         html += '<input id="fedWanBitrate' + i + '" type="number" min="0" class="emby-input fed-input fedSrvWanBitrate" data-i="' + i + '" value="' + (server.WanMaxBitrateMbps || 0) + '" /></div>';
-                        html += '<div class="fed-input-container"><label class="fed-label">Max height, px (Direct mode only, 0 = no cap)</label>';
-                        html += '<input type="number" min="0" class="emby-input fed-input fedSrvWanHeight" data-i="' + i + '" value="' + (server.WanMaxHeight === undefined || server.WanMaxHeight === null ? 1080 : server.WanMaxHeight) + '" /></div>';
+                        html += '<div class="fed-input-container"><label class="fed-label" for="fedWanHeight' + i + '">Max height, px (Direct mode only, 0 = no cap)</label>';
+                        html += '<input id="fedWanHeight' + i + '" type="number" min="0" class="emby-input fed-input fedSrvWanHeight" data-i="' + i + '" value="' + (server.WanMaxHeight === undefined || server.WanMaxHeight === null ? 1080 : server.WanMaxHeight) + '" /></div>';
                         html += '</div>';
                         html += '<p class="fed-hint">' + (server.Kind === 1
                             ? 'Use <strong>Manual</strong> for a Plex bitrate limit.'
@@ -4412,6 +4488,21 @@
                     var fedHealth = (function () {
                         var owner, box, summary, local, rows, refresh, pending;
                         var stats, statsRequest;
+                        var linkRates = new Map(), linkExpiry;
+                        function recentLink(id) {
+                            var sample = linkRates.get(key(id));
+                            return sample && sample.expires > Date.now() && current() ? sample : null;
+                        }
+                        function expireLinks() {
+                            clearTimeout(linkExpiry);
+                            var now = Date.now(), next = Infinity;
+                            linkRates.forEach(function (sample, id) {
+                                if (!sample || sample.expires <= now) { linkRates.delete(id); }
+                                else { next = Math.min(next, sample.expires); }
+                            });
+                            if (Number.isFinite(next)) { linkExpiry = setTimeout(expireLinks, next - now); }
+                            refreshBudgetLinks();
+                        }
                         function clearStats() {
                             if (statsRequest) { statsRequest.abort(); statsRequest = null; }
                             if (!stats) { return; }
@@ -4578,6 +4669,16 @@
                                 add(line, 'h4', name + ': ' + state + (stale && state === 'Offline' ? ' (stale check)' : ''));
                                 var id = key(field(row, 'serverId'));
                                 if (id) {
+                                    // Only a dated link sample on a confirmed live connection.
+                                    // A short relay transfer measures a different route.
+                                    var reading = field(row, 'throughput');
+                                    var at = time(field(reading, 'atUtc')), rate = field(reading, 'mbps');
+                                    // Trust a health snapshot for up to five minutes
+                                    // and a link sample for at most one hour.
+                                    var usable = !linkRates.has(id) && state === 'Online' && field(reading, 'source') === 'Link'
+                                        && field(reading, 'stale') === false && at <= now && now <= Date.now()
+                                        && Number.isFinite(rate) && rate > 0 && rate < 100000;
+                                    linkRates.set(id, usable ? {mbps:rate, at:at, expires:Math.min(now + 300000, at + 3600000)} : null);
                                     var find = add(line, 'button', 'Find in Friends');
                                     find.type = 'button';
                                     find.className = 'emby-button button-flat fed-health-find';
@@ -4617,6 +4718,8 @@
                         }
                         function stop() {
                             if (pending) { pending.abort(); pending = null; }
+                            linkRates.clear();
+                            expireLinks();
                             if (box) {
                                 rows.textContent = local.textContent = summary.textContent = '';
                                 refresh.onclick = null;
@@ -4657,10 +4760,16 @@
                             refresh.setAttribute('aria-disabled', 'true');
                             var timeout = setTimeout(function () { request.abort(); }, 10000);
                             fedFetch('/Plugins/Federation/Health', { cache: 'no-store', signal: request.signal }).then(readJson).then(function (data) {
-                                if (pending === request && current()) { render(data); }
+                                if (pending === request && current()) {
+                                    linkRates.clear();
+                                    render(data);
+                                    expireLinks();
+                                }
                             }).catch(function () {
                                 if (pending !== request || !current()) { return; }
                                 rows.textContent = local.textContent = '';
+                                linkRates.clear();
+                                expireLinks();
                                 summary.textContent = 'Snapshot unavailable. Check administrator access and refresh.';
                             }).finally(function () {
                                 clearTimeout(timeout);
@@ -4687,11 +4796,12 @@
                             refresh.onclick = function () { load(); };
                             load();
                         }
-                        return { start: start, stop: stop, reload: function () { load(true); }, current: current };
+                        return { start: start, stop: stop, reload: function () { load(true); }, current: current, recentLink:recentLink };
                     })();
                     /* End Federation health dashboard. */
 
                     function renderFriendHealth() {
+                        refreshBudgetLinks();
                         qa('[data-server-health]').forEach(function (el) {
                             var id = el.getAttribute('data-server-health');
                             var server = currentConfig.RemoteServers.find(function (s) { return s.Id === id; });
@@ -4755,7 +4865,7 @@
                         .catch(function (e) { if (statusEl) { statusEl.textContent = 'Recheck failed: ' + (e && e.message ? e.message : 'unknown error'); } });
                     }
 
-                    function collectServer(i) {
+                    function collectServer(i, savedOnly) {
                         var s = currentConfig.RemoteServers[i];
                         var out = {
                             Id: s.Id,
@@ -4771,6 +4881,7 @@
                             WanMaxBitrateMbps: s.WanMaxBitrateMbps || 0,
                             WanMaxHeight: (s.WanMaxHeight === undefined || s.WanMaxHeight === null) ? 1080 : s.WanMaxHeight
                         };
+                        if (savedOnly) { return out; }
                         var n = q('.fedSrvName[data-i="' + i + '"]');
                         var u = q('.fedSrvUrl[data-i="' + i + '"]');
                         var ui = q('.fedSrvUser[data-i="' + i + '"]');
@@ -4863,6 +4974,30 @@
                         return fields;
                     }
 
+                    function finishBudgetSave(i, job, next, success) {
+                        if (!job.budget || (next && next.budget)) { return; }
+                        var box = q('#fedUploadBudget' + i);
+                        if (!success) {
+                            // A queued name or priority edit can have inherited
+                            // these limits. Avoid retrying a failed preset implicitly.
+                            var saved = currentConfig.RemoteServers[i];
+                            function restore(field, name, fallback) {
+                                var value = saved[name] == null ? fallback : saved[name];
+                                if (next && next.body[name] === job.body[name]) { next.body[name] = value; }
+                                if (field && field.value === String(job.body[name])) { field.value = String(value); }
+                            }
+                            restore(q('#fedWanMode' + i), 'WanCapMode', 0);
+                            restore(q('#fedWanBitrate' + i), 'WanMaxBitrateMbps', 0);
+                            if (job.budget === 'both') { restore(q('#fedWanHeight' + i), 'WanMaxHeight', 1080); }
+                        }
+                        if (box) {
+                            previewUploadBudget(box);
+                            box.querySelector('.fed-budget-save').textContent = success
+                                ? 'Saved ' + job.body.WanMaxBitrateMbps + ' Mbps' + (job.budget === 'both' ? ' and ' + job.body.WanMaxHeight + 'p.' : '.')
+                                : 'Could not save the limits. Check the connection and try again.';
+                        }
+                    }
+
                     function drainServerWrite(edit) {
                         if (edit.active || !edit.next || configSaving) { return; }
                         var id = edit.id;
@@ -4890,6 +5025,7 @@
                             var fields = confirmedDetails(job);
                             var recheck = row.Url !== fields.Url || (job.setEnabled && row.Enabled !== fields.Enabled);
                             Object.assign(row, fields);
+                            finishBudgetSave(i, job, edit.next, true);
                             // A GET that was sent before our acknowledgement may
                             // contain the old values, even when it returns later.
                             if (configRead) {
@@ -4920,6 +5056,7 @@
                         }).catch(function (err) {
                             var i = currentIndex();
                             if (i < 0) { return; }
+                            finishBudgetSave(i, job, edit.next, false);
                             // If a switch failed, a later ordinary edit cannot
                             // perform it or claim it succeeded.
                             if (job.setEnabled && !(edit.next && edit.next.setEnabled)) {
@@ -4947,7 +5084,7 @@
                         }
                     }
 
-                    function saveServerDetails(i, setEnabled, through) {
+                    function saveServerDetails(i, setEnabled, through, budget) {
                         var saved = currentConfig.RemoteServers[i];
                         if (!saved || !saved.Id) { return; }
                         var owner = serverEditor();
@@ -4956,6 +5093,14 @@
                         var edit = serverWrites.get(id);
                         if (edit && !currentServerEditor(edit.owner)) { return; }
                         var body = collectServer(i);
+                        if (budget) {
+                            // Apply only the reviewed fields over the last queued
+                            // or confirmed server edit, never other unsaved inputs.
+                            var queued = edit && (edit.next || edit.active);
+                            var limits = { WanCapMode:body.WanCapMode, WanMaxBitrateMbps:body.WanMaxBitrateMbps };
+                            if (budget === 'both') { limits.WanMaxHeight = body.WanMaxHeight; }
+                            body = Object.assign({}, queued ? queued.body : collectServer(i, true), limits);
+                        }
                         if (!body.Url && saved.Kind !== 3) {
                             if (edit) { edit.error = 'Enter a server address to save changes.'; }
                             setServerStatus(i, 'Enter a server address to save changes.', 'err');
@@ -4970,9 +5115,14 @@
                             body.Enabled = previous ? !previous.body.Enabled : saved.Enabled === false;
                         }
                         if (setEnabled || edit.error === 'Enter a server address to save changes.') { edit.error = null; }
-                        edit.next = { body: body, setEnabled: setEnabled || !!(edit.next && edit.next.setEnabled) };
+                        var pending = edit.next;
+                        if (!budget && pending && pending.budget && pending.body.WanCapMode === body.WanCapMode
+                            && pending.body.WanMaxBitrateMbps === body.WanMaxBitrateMbps
+                            && pending.body.WanMaxHeight === body.WanMaxHeight) { budget = pending.budget; }
+                        edit.next = { body: body, budget:budget, setEnabled:setEnabled || !!(pending && pending.setEnabled) };
                         setServerStatus(i, 'Saving…', 'info');
                         drainServerWrite(edit);
+                        return true;
                     }
 
                     var syncChecks = new Map();
@@ -10545,6 +10695,8 @@
 
                         page.addEventListener('input', function (e) {
                             if (e.target && e.target.classList.contains('fed-upload-rate')) {
+                                e.target.linkSample = null;
+                                e.target.closest('.fed-upload-budget').querySelector('.fed-budget-save').textContent = '';
                                 previewUploadBudget(e.target.closest('.fed-upload-budget'));
                                 return;
                             }
@@ -10644,7 +10796,11 @@
                             var i = parseInt(t.getAttribute('data-i') || '0', 10);
                             var friendId = t.getAttribute('data-id');
                             switch (t.getAttribute('data-fed-action')) {
+                                case 'preview-link-rate':
+                                    budgetLink(t.closest('.fed-upload-budget'), true);
+                                    break;
                                 case 'use-upload-budget':
+                                case 'use-upload-preset':
                                     applyUploadBudget(t);
                                     break;
                                 case 'switch-tab':
@@ -11449,6 +11605,12 @@
                                         if (guide) { guide.innerHTML = friendRouteGuide(t.value === '1'); }
                                         var budget = q('#fedUploadBudget' + si);
                                         if (budget) { budget.hidden = t.value !== '0'; }
+                                    }
+                                    var estimate = q('#fedUploadBudget' + si);
+                                    if (estimate) {
+                                        estimate.querySelector('.fed-budget-save').textContent = '';
+                                        budgetLink(estimate, false);
+                                        if (t.classList.contains('fedSrvWanHeight')) { previewUploadBudget(estimate); }
                                     }
                                     saveServerDetails(si, t.classList.contains('fedSrvEnabled'), false);
                                     return;

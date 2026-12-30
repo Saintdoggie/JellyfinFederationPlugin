@@ -115,6 +115,17 @@ public sealed class AdaptiveSourceRanking
         return (int)Math.Floor(Math.Min(measured * 0.8, capMbps is > 0 ? capMbps.Value : int.MaxValue));
     }
 
+    internal int? BudgetFor(string serverId, WanBandwidthMonitor monitor, LinkSpeedHistory? speeds, int? capMbps)
+    {
+        var now = _clock.GetUtcNow().UtcDateTime;
+        // An average can include two weeks of history. Require a current
+        // sample, and let a newly slower connection lower the estimate.
+        double? link = speeds?.LatestSample(serverId, now) is { } sample
+            && now - sample.Utc <= LinkSpeedHistory.SettledInterval + LinkSpeedHistory.LearningInterval
+            ? Math.Min(sample.Mbps, monitor.GetMeasuredLinkMbps(serverId) ?? sample.Mbps) : null;
+        return BudgetMbps(serverId, link, capMbps);
+    }
+
     public double Score(RemoteServer server, long bitrate, int height, int? capMbps)
     {
         var reliability = 0.85;

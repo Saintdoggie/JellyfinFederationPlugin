@@ -9,9 +9,17 @@ export JELLYFIN_TEST_IMAGE=docker.io/jellyfin/jellyfin:12.4
 python3 scripts/federation_single_upgrade_smoke.py
 python3 scripts/federation_single_upgrade_smoke.py --slow
 python3 scripts/federation_single_upgrade_smoke.py --fallback
+python3 scripts/federation_single_upgrade_smoke.py --drop
+python3 scripts/federation_single_upgrade_smoke.py --recover
+python3 scripts/federation_single_upgrade_smoke.py --busy
+python3 scripts/federation_single_upgrade_smoke.py --saver
+python3 scripts/federation_single_upgrade_smoke.py --signal
+python3 scripts/federation_single_upgrade_smoke.py --extended
 ```
 
-Two disposable owners share a synthetic 4K movie at about 100 Mbps and a 480p encode of the same clip with an ordinary viewer on a third server. The browser limits the high owner to 16 Mbps or 1 Mbps. The receiving server uses a 12 Mbps manual cap and 1080p limit. Check a single upgrade, the manual selector, rejection of an unsustainable trial and a locked emergency fallback after a simulated decoder failure. Only the active player's clock and dimensions count.
+Two disposable owners share a synthetic 4K movie at about 100 Mbps and a 480p encode of the same clip with an ordinary viewer on a third server. The browser limits the high owner to 16 Mbps or 1 Mbps. The receiving server uses a 12 Mbps manual cap and 1080p limit. Check a single upgrade, the manual selector, rejection of an unsustainable trial and a locked emergency fallback after a simulated decoder failure. Only the active player's clock and dimensions count. Set FEDERATION_QA_SHOTS to an existing temporary directory to save the Stream info toolbar at three sizes.
+
+After the upgrade, --drop reduces the link to 1 Mbps, while --recover restores the link after the backup begins buffering. Check that the first case returns once without a visible wait and the second keeps the sharper picture. The --busy case starts a second viewer and checks the first viewer’s capacity returns on stop. The --saver case simulates the browser Data Saver signal and checks that the high owner never starts. The --signal case replaces the silence with a single generated tone. It measures complete silent windows in the mixed Web Audio graph before the output device, sends silence to the destination, and rejects a gap of 150 ms or more. It cannot verify physical speaker or lip sync behavior. The --extended case generates a 138-second clip and checks that playback progress keeps the reservation active past 90 seconds. Allow about 2 GB of temporary disk space for this case.
 
 ## Poster repair and the standard layout
 
@@ -23,7 +31,7 @@ python3 scripts/federation_cover_smoke.py
 python3 scripts/federation_layout_smoke.py
 ```
 
-Both use disposable servers on an isolated network. The first checks image bytes, poster summaries, a bracketed provider ID, noisy titles, a separate sequel and a manual replacement. The second compares grouped and classic catalogs, changes the layout, takes one owner offline, retries it through the dashboard and verifies the saved destination after a restart. Neither enables online searches.
+Both use disposable servers on an isolated network. The first checks image bytes, poster summaries, a bracketed provider ID, translated and missing display names, noisy titles, a separate sequel and a manual replacement. The second compares grouped and classic catalogs, changes the layout, takes one owner offline, retries it through the dashboard and verifies the saved destination after a restart. Neither enables online searches.
 
 ## Flex login smoke test
 
