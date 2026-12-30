@@ -69,7 +69,9 @@ namespace Jellyfin.Plugin.Federation
             // existing federation-cache.json (see GetDefaultCachePath) - would
             // both need revisiting together, not just this one.
             ApiKeyProtector.Initialize(Path.Combine(DataFolderPath, "keys"));
+            var newInstall = !File.Exists(ConfigurationFilePath);
             DecryptConfigurationInPlace();
+            if (newInstall) Configuration.UseJellyfinLayout = true;
 
             _logger.LogInformation("=== Jellyfin Federation Plugin v{Version} Initialized ===", Version);
         }

@@ -775,6 +775,10 @@ namespace Jellyfin.Plugin.Federation.Services
             var selfUrl = (config.ServerUrl ?? string.Empty).TrimEnd('/');
             var direct = config.RemoteServers.Where(s => !s.IsThroughLink).ToList();
             var mine = config.RemoteServers.Where(s => s.ViaLinkedServerId == linked.Id).ToList();
+            // Each exact source may already have its own destination. Respect
+            // disabled mappings as well, so a refresh cannot re-enable one.
+            var assigned = config.LibraryMappings.SelectMany(m => m.RemoteLibrarySources ?? [])
+                .Select(s => (s.ServerId, s.RemoteLibraryId)).ToHashSet();
             var keep = new HashSet<string>(StringComparer.Ordinal);
             var changed = 0;
 
@@ -853,12 +857,8 @@ namespace Jellyfin.Plugin.Federation.Services
                         continue;
                     }
 
+                    if (!assigned.Add((row.Id, lib.Id))) continue;
                     var mapping = MappingFor(config, lib.MediaType);
-                    if (mapping.RemoteLibrarySources.Any(s => s.ServerId == row.Id && s.RemoteLibraryId == lib.Id))
-                    {
-                        continue;
-                    }
-
                     mapping.RemoteLibrarySources.Add(new RemoteLibrarySource { ServerId = row.Id, ServerName = row.Name, RemoteLibraryId = lib.Id, RemoteLibraryName = lib.Name ?? string.Empty });
                     if (!mapping.RemoteServerIds.Contains(row.Id))
                     {

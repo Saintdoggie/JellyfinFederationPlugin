@@ -196,3 +196,31 @@ test('an open sharing panel resolves saved IDs once and treats titles as text', 
     assert.equal(draft.ExcludedItems[1].name, 'removed');
     assert.equal(requests, 1);
 });
+
+test('a setup save error retains choices and a pending request cannot be submitted twice', async t => {
+    const { window, root, calls } = setup(409);
+    t.after(() => window.close());
+    const begin = html.indexOf('function renderOnboarding(server)');
+    const end = html.indexOf('\n                    }\n', html.indexOf('function finishOnboarding(', begin)) + '\n                    }'.length;
+    const server = { Id:'peer', Name:'Friend', ShareAllLibraries:false, SharingRevision:'opened', SharedLibraryFolderIds:[] };
+    let skipped = 0;
+    Object.assign(window, { q:() => root, pickerLibs:[], pickerUnavailableServerIds:[],
+        localLibrariesCache:[{id:'movies',name:'Movies'}], escapeHtml:String, onboardCurrentId:'peer',
+        pickerLoaded:true, onboardRevision:0, libraryRevision:0, librariesDirty:false, savingLibraries:false,
+        pendingLibrarySave:null, dashboardActive:()=>true, currentConfig:{RemoteServers:[server]},
+        showNextOnboarding(){ skipped++; }, loadConfiguration:assert.fail, showError:assert.fail });
+    window.eval(html.slice(begin, end) + '\nwindow.draw = renderOnboarding; window.done = finishOnboarding;');
+    window.draw(server);
+    const choice = root.querySelector('.fedOnbShare');
+    choice.checked = true;
+    window.done(true);
+    window.done(true);
+    window.done(false);
+    assert.equal(calls.length, 1);
+    assert.equal(choice.disabled, true);
+    await settle();
+    assert.equal(skipped, 0);
+    assert.equal(choice.disabled, false);
+    assert.equal(choice.checked, true);
+    assert.match(root.querySelector('[role=alert]').textContent, /Could not save/);
+});

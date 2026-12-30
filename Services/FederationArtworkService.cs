@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -10,6 +11,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Caching.Memory;
 
 namespace Jellyfin.Plugin.Federation.Services
 {
@@ -24,6 +26,8 @@ namespace Jellyfin.Plugin.Federation.Services
         private static readonly HttpClient ImageHttpClient = new(FederationHttp.Handler()) { Timeout = TimeSpan.FromSeconds(20) };
         private static readonly TimeSpan FlexPosterSpacing = TimeSpan.FromMilliseconds(250);
         private static readonly TimeSpan FailedFlexPosterCooldown = TimeSpan.FromHours(6);
+        private readonly SemaphoreSlim _lookupGate = new(2, 2);
+        private readonly MemoryCache _recentLookups = new(new MemoryCacheOptions { SizeLimit = 16_384 });
         private static readonly TimeSpan PosterBudget = TimeSpan.FromSeconds(30);
         // Larger than the number of attempts the pacing gate permits in six hours.
         private const int MaxFailedFlexPosters = 100_000;
@@ -64,37 +68,130 @@ namespace Jellyfin.Plugin.Federation.Services
             CancellationToken cancellationToken)
             => SyncPrimaryImageAsync(item, entry, null, cancellationToken);
 
-        internal async Task<bool> SyncPrimaryImageAsync(BaseItem item, FederatedCacheEntry entry,
+        internal Task<bool> SyncPrimaryImageAsync(BaseItem item, FederatedCacheEntry entry,
             MoviePosterIndex? covers, CancellationToken cancellationToken)
         {
-            if (PersonalArt(item)) return false;
+            cancellationToken.ThrowIfCancellationRequested();
+            // Unchanged single-source covers need neither an ordered copy of
+            // the sources nor a checksum of the local path. Nothing is written.
+            // Recheck permission even on a hit, so revoked artwork is retired.
+            if (entry.SingleSource() is { } only && !IsStill(entry, only)
+                && SourceTag(entry, only) is { Length: > 0 } tag
+                && item.HasImage(ImageType.Primary, 0)
+                && SamePoster(item.GetProviderId(PrimaryImageTagProviderId), only, tag)
+                && Permitted(_federationManager, entry, only, requireOnline: false))
+                return Task.FromResult(false);
+            return RefreshAsync(item, entry, covers, cancellationToken);
+        }
+
+        private static bool SamePoster(string? marker, FederatedSource source, string tag)
+        {
+            var n = source.ServerId.Length;
+            return marker != null && marker.Length == n + 34 + tag.Length
+                && marker[n] == ':' && marker[n + 33] == ':'
+                && marker.StartsWith(source.ServerId, StringComparison.Ordinal)
+                && marker.EndsWith(tag, StringComparison.Ordinal)
+                && Guid.TryParseExact(marker.AsSpan(n + 1, 32), "N", out var id) && id == source.RemoteItemId;
+        }
+
+        private static bool IsStill(FederatedCacheEntry entry, FederatedSource source) =>
+            entry.ItemType is "Movie" or "Series" && source.PrimaryImageAspectRatio >= 1;
+
+        // Keep the online budget fair even when a library is much larger
+        // than the miss cache or the sync interval exceeds the retry delay.
+        internal IEnumerable<(BaseItem Item, FederatedCacheEntry Entry)> InRefreshOrder(
+            List<(BaseItem Item, FederatedCacheEntry Entry)> candidates)
+        {
+            if (candidates.Count < 2 || Plugin.Instance?.Configuration.EnableTmdbCovers != true
+                || !_recentLookups.TryGetValue<string>(("cursor", candidates[0].Entry.MappingName), out var key))
+                return candidates;
+            var offset = candidates.FindIndex(c => c.Entry.Key == key) + 1;
+            return offset == 0 || offset == candidates.Count ? candidates : candidates.Skip(offset).Concat(candidates.Take(offset));
+        }
+
+        private static bool CanLend(FederatedCacheEntry donor, FederatedSource source, bool replacingFrame)
+            => source.LinkedRevision == null && !string.IsNullOrWhiteSpace(SourceTag(donor, source))
+                && !IsStill(donor, source) && (!replacingFrame || source.PrimaryImageAspectRatio is > 0 and < 1)
+                && !EditionIdentity.Conflicts(donor.Metadata.ProviderIds, source.ProviderIds);
+
+        private bool CanLookUp(FederatedCacheEntry entry, bool requireOnline)
+        {
+            var sources = entry.GetSourcesSnapshot();
+            return sources.Length > 0 && sources.All(s => Permitted(_federationManager, entry, s, requireOnline));
+        }
+
+        private async Task<bool> RefreshAsync(BaseItem item, FederatedCacheEntry entry,
+            MoviePosterIndex? covers, CancellationToken cancellationToken)
+        {
+            if (PersonalArt(item))
+            {
+                // Jellyfin keeps provider IDs when an admin uploads a new
+                // poster. A stale placeholder marker hides Flex cards forever.
+                if (item.GetProviderId(PrimaryImageTagProviderId) != "placeholder:1") return false;
+                item.ProviderIds.Remove(PrimaryImageTagProviderId);
+                item.ProviderIds.Remove(ImageStamp);
+                return true;
+            }
+            // A movie's "Primary" can be a frame automatically extracted by
+            // Jellyfin. Try the item's own posters first, then a confirmed cover,
+            // then its original frame. Leave episode thumbnails alone.
+            List<FederatedSource>? stills = null;
             foreach (var source in ArtworkSources(entry))
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (covers != null && IsStill(entry, source))
+                {
+                    (stills ??= []).Add(source);
+                    continue;
+                }
                 var result = await TryPosterAsync(item, entry, source, cancellationToken).ConfigureAwait(false);
                 if (result.HasValue) return result.Value;
             }
 
-            // Use a unique, permitted catalog poster only when this movie
-            // has no usable art of its own. Both entries must stay eligible.
             var marker = item.GetProviderId(PrimaryImageTagProviderId);
             var borrowed = marker?.StartsWith("matched:", StringComparison.Ordinal) == true;
-            if (covers != null && (borrowed || marker == "placeholder:1" || !item.HasImage(ImageType.Primary, 0))
-                && covers.Match(entry) is { } donor)
+            var searched = marker?.StartsWith("tmdb:", StringComparison.Ordinal) == true;
+            var repair = borrowed || searched || marker == "placeholder:1" || !item.HasImage(ImageType.Primary, 0)
+                || stills?.Any(s => marker?.StartsWith($"{s.ServerId}:{s.RemoteItemId:N}:", StringComparison.Ordinal) == true) == true;
+            if (covers != null && repair && covers.Match(entry) is { } donor && entry.SingleSource() is { } original)
             {
-                bool TargetCurrent() => covers.Match(entry) == donor
-                    && entry.GetSourcesSnapshot() is [var original] && Permitted(_federationManager, entry, original, false);
+                bool TargetCurrent() => entry.SingleSource() == original && covers.Match(entry) == donor
+                    && Permitted(_federationManager, entry, original, false);
                 if (TargetCurrent())
                 {
                     foreach (var source in ArtworkSources(donor))
                     {
-                        if (string.IsNullOrEmpty(source.PrimaryImageTag) || source.LinkedRevision != null) continue;
+                        if (!CanLend(donor, source, stills != null)) continue;
                         var result = await TryPosterAsync(item, donor, source, cancellationToken, TargetCurrent).ConfigureAwait(false);
                         if (result.HasValue) return result.Value;
                     }
-                    if (borrowed && donor.GetSourcesSnapshot().Any(s =>
-                        marker == $"matched:{s.ServerId}:{s.RemoteItemId:N}:{s.PrimaryImageTag}"
+                    // Keep a valid cached poster if a refreshed tag could
+                    // not be downloaded from the same permitted donor.
+                    if (borrowed && TargetCurrent() && donor.GetSourcesSnapshot().Any(s => CanLend(donor, s, stills != null)
+                        && marker!.StartsWith($"matched:{s.ServerId}:{s.RemoteItemId:N}:", StringComparison.Ordinal)
                         && Permitted(_federationManager, donor, s, false))) return false;
+                }
+            }
+
+            if (repair && (searched || Plugin.Instance?.Configuration.EnableTmdbCovers == true)
+                && entry.GetPrimarySource() is { } target && TmdbCoverLookup.For(entry) is { } lookup
+                && CanLookUp(entry, false))
+            {
+                var signature = lookup.Marker(target);
+                if (marker == signature && item.HasImage(ImageType.Primary, 0)) return false;
+                if (covers != null && Plugin.Instance?.Configuration.EnableTmdbCovers == true
+                    && !_recentLookups.TryGetValue(signature, out _) && CanLookUp(entry, true) && covers.TryReserveLookup()
+                    && await TryLookupAsync(item, entry, target, lookup, signature, covers, cancellationToken).ConfigureAwait(false))
+                    return true;
+            }
+
+            if (stills != null)
+            {
+                foreach (var still in stills)
+                {
+                    if (!Permitted(_federationManager, entry, still)) continue;
+                    var result = await TryPosterAsync(item, entry, still, cancellationToken).ConfigureAwait(false);
+                    if (result.HasValue) return result.Value;
                 }
             }
 
@@ -125,6 +222,46 @@ namespace Jellyfin.Plugin.Federation.Services
             }
         }
 
+        private async Task<bool> TryLookupAsync(BaseItem item, FederatedCacheEntry entry, FederatedSource source,
+            TmdbCoverLookup lookup, string signature, MoviePosterIndex covers, CancellationToken cancellationToken)
+        {
+            bool Current() => Plugin.Instance?.Configuration.EnableTmdbCovers == true
+                && entry.GetPrimarySource() == source && CanLookUp(entry, true)
+                && TmdbCoverLookup.For(entry) == lookup && !PersonalArt(item);
+            await _lookupGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var timeLeft = covers.RemainingLookupTime;
+                if (timeLeft <= TimeSpan.Zero || !Current()) return false;
+                using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                budget.CancelAfter(timeLeft < TimeSpan.FromSeconds(6) ? timeLeft : TimeSpan.FromSeconds(6));
+                _recentLookups.Set(("cursor", entry.MappingName), entry.Key, new MemoryCacheEntryOptions().SetSize(1)
+                    .SetSlidingExpiration(TimeSpan.FromDays(30)));
+                using var response = await lookup.FetchAsync(_providerManager, Current, budget.Token).ConfigureAwait(false);
+                using var bytes = new MemoryStream();
+                var mime = await ReadPosterAsync(response, bytes, budget.Token).ConfigureAwait(false);
+                budget.Token.ThrowIfCancellationRequested();
+                if (!Current()) return false;
+                if (mime == null)
+                {
+                    _recentLookups.Set(signature, true, new MemoryCacheEntryOptions().SetSize(1).SetAbsoluteExpiration(TimeSpan.FromHours(12)));
+                    return false;
+                }
+                bytes.Position = 0;
+                await _providerManager.SaveImage(item, bytes, mime, ImageType.Primary, null, budget.Token).ConfigureAwait(false);
+                MarkPoster(item, signature);
+                return true;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception)
+            {
+                _recentLookups.Set(signature, true, new MemoryCacheEntryOptions().SetSize(1).SetAbsoluteExpiration(TimeSpan.FromMinutes(15)));
+                _logger.LogDebug("[Federation] Optional cover lookup unavailable for {ItemId}", item.Id);
+                return false;
+            }
+            finally { _lookupGate.Release(); }
+        }
+
         private const string ImageStamp = "FederationPosterStamp";
 
         // A user can replace a mirrored poster without clearing its provider id.
@@ -146,16 +283,20 @@ namespace Jellyfin.Plugin.Federation.Services
         // A poster imported by Jellyfin is shared, not private to the person
         // initiating a refresh. Never import viewer-restricted artwork.
         internal static bool Permitted(FederationLibraryManager manager, FederatedCacheEntry entry, FederatedSource source, bool requireOnline = true)
-            => manager.GetServer(source.ServerId) is { Enabled: true } server && !LinkCatalog.IsHiddenLinkedSource(server)
-                && (!requireOnline || FederationItemPersistenceService.AvailabilityOverride?.IsOffline(server.Id) != true)
-                && !Hidden(entry.Key) && !Hidden(entry.SplitFromKey)
-                && !Hidden(manager.Cache.TryGetLocalKeyForRemoteItem(source.ServerId, source.RemoteItemId))
-                && manager.Cache.GetEntryByKey(entry.Key)?.GetSourcesSnapshot().Contains(source) == true
-                && RemoteAccessControlService.IsAllowedForEveryConfiguredUser(server, entry.MappingName,
-                    source.RemoteItemId, entry.Metadata.OfficialRating, manager.Cache);
-
-        private static bool Hidden(string? key) => key != null &&
-            Plugin.Instance?.Configuration.HiddenFederatedItemIds?.Contains(key, StringComparer.OrdinalIgnoreCase) == true;
+        {
+            if (manager.GetServer(source.ServerId) is not { Enabled: true } server || LinkCatalog.IsHiddenLinkedSource(server)
+                || requireOnline && FederationItemPersistenceService.AvailabilityOverride?.IsOffline(server.Id) == true
+                || manager.Cache.GetEntryByKey(entry.Key)?.ContainsSource(source) != true) return false;
+            if (Plugin.Instance?.Configuration.HiddenFederatedItemIds is { Count: > 0 } hidden)
+            {
+                var owner = manager.Cache.TryGetLocalKeyForRemoteItem(source.ServerId, source.RemoteItemId);
+                if (hidden.Contains(entry.Key, StringComparer.OrdinalIgnoreCase)
+                    || entry.SplitFromKey != null && hidden.Contains(entry.SplitFromKey, StringComparer.OrdinalIgnoreCase)
+                    || owner != null && owner != entry.Key && hidden.Contains(owner, StringComparer.OrdinalIgnoreCase)) return false;
+            }
+            return RemoteAccessControlService.IsAllowedForEveryConfiguredUser(server, entry.MappingName,
+                source.RemoteItemId, entry.Metadata.OfficialRating, manager.Cache);
+        }
 
         // Prefer actual tagged artwork of the correct shape over an unknown
         // thumbnail or frame. Keep configured source priority as the tiebreaker.
@@ -360,13 +501,17 @@ namespace Jellyfin.Plugin.Federation.Services
 
             // Read at most the cap, so a friend can't stream an endless body into memory.
             using var body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            var buffer = new byte[81920];
-            int read;
-            while ((read = await body.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+            var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+            try
             {
-                if (stream.Length + read > MaxPosterBytes) return null;
-                stream.Write(buffer, 0, read);
+                int read;
+                while ((read = await body.ReadAsync(buffer.AsMemory(0, 64 * 1024), cancellationToken).ConfigureAwait(false)) > 0)
+                {
+                    if (stream.Length + read > MaxPosterBytes) return null;
+                    stream.Write(buffer, 0, read);
+                }
             }
+            finally { ArrayPool<byte>.Shared.Return(buffer); }
 
             return stream.Length > 0 ? mimeType : null;
         }
@@ -418,7 +563,11 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 var server = _federationManager.GetServer(source.ServerId);
                 if (server == null || !Permitted(_federationManager, entry, source)) continue;
-                if (FlexPrivacy.IsFlex(server) && entry.ItemType == "Episode") continue;
+                // The account adapter rejects known landscape covers after a
+                // separate network detail read. Avoid the request and its pacing
+                // delay altogether when the catalog already tells us the shape.
+                if (FlexPrivacy.IsFlex(server) && (entry.ItemType == "Episode"
+                    || entry.ItemType is "Movie" or "Series" or "Season" && source.PrimaryImageAspectRatio >= 1)) continue;
                 var tagged = !string.IsNullOrWhiteSpace(source.PrimaryImageTag)
                     || (ReferenceEquals(source, entry.GetPrimarySource()) && !string.IsNullOrWhiteSpace(entry.Metadata.PrimaryImageTag));
                 if (_externalCatalogs.For(server) != null

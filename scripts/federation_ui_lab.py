@@ -37,7 +37,7 @@ class Lab:
         self.created = []
         self.servers = []
 
-    def up(self, dedup=True):
+    def up(self, dedup=True, *, isolated=False, extra_movies=None):
         work, names = self.work, self.names
         qa.FFMPEG_PREFIX = ['podman', 'run', '--rm', '--security-opt', 'label=disable', '-v', f'{work}:{work}',
             '--entrypoint', '/usr/lib/jellyfin-ffmpeg/ffmpeg', qa.JELLYFIN_IMAGE]
@@ -49,7 +49,8 @@ class Lab:
             media = work / ('media-' + name); media.mkdir()
             for title, imdb in titles:
                 shutil.copy(seed, media / f'{title} [imdbid-{imdb}].mkv')
-        qa.run(['podman', 'network', 'create', self.network])
+        extras = extra_movies(work / ('media-' + names[0]), seed) if extra_movies else 0
+        qa.run(['podman', 'network', 'create', *(['--internal'] if isolated else []), self.network])
         for name in names:
             config = work / name
             plugin = config / 'plugins/Federation'; plugin.mkdir(parents=True)
@@ -73,6 +74,8 @@ class Lab:
             qa.request(base, '/Users/New', admin, {'Name':'qa-viewer'})
             viewer = qa.request(base, '/Users/AuthenticateByName', auth_header, {'Username':'qa-viewer','Pw':''})
             settings = qa.request(base, '/Plugins/Federation/Configuration', admin)
+            # This lab exercises the optional server tabs and source overlays.
+            settings['UseJellyfinLayout'] = False
             settings['ServerUrl'] = f'http://{name}:8096'
             settings['InternalServerUrl'] = 'http://127.0.0.1:8096'
             qa.request(base, '/Plugins/Federation/Configuration', admin, settings)
@@ -86,10 +89,13 @@ class Lab:
             tries = [0]
             def scanned():
                 tries[0] += 1
-                if tries[0] % 45 == 0:
+                if tries[0] % (8 if isolated else 45) == 0:
                     # The scan started with the library sometimes ends before it saw the files.
                     qa.request(server['base'], '/Library/Refresh', server['admin'], data={}, expected=204)
-                return len([m for m in self.movies(server['base'], server['admin']) if m.get('ProviderIds', {}).get('Imdb')]) == count or None
+                rows = self.movies(server['base'], server['admin'])
+                if extras and server == friend:
+                    return len(rows) == count + extras and all(m.get('RunTimeTicks') for m in rows)
+                return len([m for m in rows if m.get('ProviderIds', {}).get('Imdb')]) == count or None
             qa.wait_for(scanned, 'A server did not scan its titles', 300)
         qa.check(qa.request(base, '/Plugins/Federation/Friends/Send', admin, {'Url': friend['host']})['success'], 'Friend request failed')
         pending = qa.request(friend['base'], '/Plugins/Federation/Friends', friend['admin'])['incoming'][0]['Id']
@@ -107,7 +113,7 @@ class Lab:
         settings['EnableDedup'] = dedup
         qa.request(base, '/Plugins/Federation/Configuration', admin, settings)
         qa.request(base, '/Plugins/Federation/ProvisionLibraries', admin, {})
-        expected = len(HERE_ONLY + SHARED) + len(FRIEND_ONLY) + (0 if dedup else len(SHARED))
+        expected = len(HERE_ONLY + SHARED) + len(FRIEND_ONLY) + extras + (0 if dedup else len(SHARED))
         def refreshed():
             qa.request(base, '/Plugins/Federation/Refresh', admin, {})
             return len(self.movies(base, admin)) == expected or None

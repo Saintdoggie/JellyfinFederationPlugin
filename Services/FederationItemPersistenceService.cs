@@ -51,6 +51,7 @@ namespace Jellyfin.Plugin.Federation.Services
         private readonly WatchProgressService? _progress;
         private readonly FederationArtworkService? _artworkService;
         private readonly SemaphoreSlim _reconcileGate = new(1, 1);
+        private long? _lastFolderScan;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="FederationItemPersistenceService"/> class.
@@ -185,6 +186,33 @@ namespace Jellyfin.Plugin.Federation.Services
             }
         }
 
+        private async Task<(Folder Library, Folder Parent)?> WaitForPhysicalFolderAsync(
+            LibraryMapping mapping, Guid libraryId, CancellationToken token)
+        {
+            // The reconciliation gate serializes these requests. One scan
+            // covers all new paths. A broken mount must not trigger a loop.
+            if (_lastFolderScan.HasValue && System.Diagnostics.Stopwatch.GetElapsedTime(_lastFolderScan.Value) < TimeSpan.FromMinutes(1))
+                return null;
+            var root = LibraryProvisioningService.GetFederationRoot();
+            if (string.IsNullOrEmpty(root) || !_libraryManager.GetVirtualFolders().Any(folder =>
+                string.Equals(folder.Name, mapping.LocalLibraryName, StringComparison.OrdinalIgnoreCase)
+                && LibraryProvisioningService.IsFederationFolder(folder, root))) return null;
+            token.ThrowIfCancellationRequested();
+            _lastFolderScan = System.Diagnostics.Stopwatch.GetTimestamp();
+            _libraryManager.QueueLibraryScan();
+            for (int attempt = 0; attempt < 20; attempt++)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(500), token).ConfigureAwait(false);
+                if (Plugin.Instance?.Configuration.LibraryMappings?.Any(m => m.Enabled && m.AutoProvision
+                    && string.Equals(m.LocalLibraryName, mapping.LocalLibraryName, StringComparison.OrdinalIgnoreCase)) != true)
+                    return null;
+                var current = _libraryManager.GetUserRootFolder().Children.OfType<CollectionFolder>()
+                    .FirstOrDefault(f => f.Id == libraryId && string.Equals(f.Name, mapping.LocalLibraryName, StringComparison.OrdinalIgnoreCase));
+                if (current?.GetPhysicalFolders().FirstOrDefault() is Folder parent) return (current, parent);
+            }
+            return null;
+        }
+
         // Best-effort callers keep the Task API; sync needs to distinguish a completed
         // reconciliation from a skipped or failed write before recording success.
         internal async Task<bool> TryReconcileMappingAsync(
@@ -211,10 +239,6 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 var desired = _federationManager.GetEntriesForMapping(mapping.LocalLibraryName).ToList();
 
-                // Friends' per-user rules, captured once for this pass: which local
-                // users each item must be hidden from (see FederationVisibilityService).
-                var visibility = _visibility?.TakeSnapshot(Plugin.Instance?.Configuration);
-
                 // A Library (CollectionFolder) does not query its own children by
                 // ParentId. Its Children/GetRecursiveChildren is overridden to union
                 // the children of its *physical folders* - one real Folder row per
@@ -233,15 +257,24 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 if (libraryFolder is CollectionFolder && ReferenceEquals(itemParent, libraryFolder))
                 {
-                    // No physical folder found - anything created here would repeat
-                    // the pre-0.0.9 invisible-items bug (see the comment above).
-                    // Usually means the library was never fully provisioned with a
-                    // media path yet.
-                    _logger.LogWarning(
-                        "[Federation] Library {Name} has no physical folder yet; items would not be visible if created. Check that it was provisioned correctly.",
-                        mapping.LocalLibraryName);
-                    return false;
+                    // AddMediaPath alone does not register a physical folder
+                    // when the original library had no local media. Wait for
+                    // Jellyfin to register our newly attached shadow folder.
+                    if (desired.Count == 0 || !mapping.Enabled || !mapping.AutoProvision
+                        || await WaitForPhysicalFolderAsync(mapping, libraryFolder.Id, cancellationToken).ConfigureAwait(false)
+                            is not { } ready)
+                    {
+                        _logger.LogWarning("[Federation] Waiting for a physical folder for {Name}. Retry after Jellyfin finishes scanning.",
+                            mapping.LocalLibraryName);
+                        return false;
+                    }
+                    (libraryFolder, itemParent) = ready;
+                    desired = _federationManager.GetEntriesForMapping(mapping.LocalLibraryName).ToList();
                 }
+
+                // Friends' per-user rules, captured once for this pass: which local
+                // users each item must be hidden from (see FederationVisibilityService).
+                var visibility = _visibility?.TakeSnapshot(Plugin.Instance?.Configuration);
 
                 var complete = true;
 
@@ -648,13 +681,14 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
                     var playable = SourceForRestamp(entry, config, offlineServerIds);
                     sourceMetadataChanged |= RestoreSeason(x.Item, playable, existingSeasonIds);
+                    var copyChanged = false;
                     if (playable != null)
                     {
                         var remoteId = playable.RemoteItemId.ToString();
                         var tags = FederationLibraryManager.AppendServerTag(x.Item.Tags ?? Array.Empty<string>(), _federationManager.GetServer(playable.ServerId)?.Name);
-                        if (x.Item.GetProviderId("FederationSource") != playable.ServerId
-                            || x.Item.GetProviderId("FederationRemoteId") != remoteId
-                            || !(x.Item.Tags ?? Array.Empty<string>()).SequenceEqual(tags))
+                        copyChanged = x.Item.GetProviderId("FederationSource") != playable.ServerId
+                            || x.Item.GetProviderId("FederationRemoteId") != remoteId;
+                        if (copyChanged || !(x.Item.Tags ?? Array.Empty<string>()).SequenceEqual(tags))
                         {
                             x.Item.SetProviderId("FederationSource", playable.ServerId);
                             x.Item.SetProviderId("FederationRemoteId", remoteId);
@@ -734,10 +768,13 @@ namespace Jellyfin.Plugin.Federation.Services
                     // time. Comparing and restamping it here, the same way Path already
                     // self-heals below, fixes it going forward without a full
                     // delete/recreate - so watch progress on the item is preserved.
-                    var playbackRuntime = playable?.RunTimeTicks ?? entry.Metadata.RunTimeTicks;
-                    if (playbackRuntime.HasValue && x.Item.RunTimeTicks != playbackRuntime)
+                    var media = FederationLibraryManager.MediaForSource(entry, playable);
+                    // Preserve a duration Jellyfin probed for this very file,
+                    // but never carry the previous copy's duration across a switch.
+                    if (playable != null && x.Item.RunTimeTicks != media.Runtime
+                        && (media.Runtime.HasValue || copyChanged || x.Item.RunTimeTicks == entry.Metadata.RunTimeTicks))
                     {
-                        x.Item.RunTimeTicks = playbackRuntime;
+                        x.Item.RunTimeTicks = media.Runtime;
                         changed = true;
                     }
 
@@ -780,21 +817,17 @@ namespace Jellyfin.Plugin.Federation.Services
                     // transient outage must never erase the last usable tracks.
                     if (playable == null || !offlineServerIds.Contains(playable.ServerId))
                     {
-                        var cachedStreams = playable?.MediaStreams
-                            ?? (ReferenceEquals(playable, entry.GetPrimarySource()) ? entry.Metadata.MediaStreams : null)
-                            ?? Array.Empty<MediaStream>();
+                        var cachedStreams = media.Streams ?? Array.Empty<MediaStream>();
                         var matches = streamPage != null && x.Item is Video or MediaBrowser.Controller.Entities.Audio.Audio
                             ? ReconcileStreams.Same(streamPage[x.Item.Id], cachedStreams)
                             : System.Text.Json.JsonSerializer.Serialize(x.Item.GetMediaStreams())
                                 .Equals(System.Text.Json.JsonSerializer.Serialize(cachedStreams), StringComparison.Ordinal);
-                        if (!matches) _federationManager.TryPersistMediaStreams(x.Item, entry);
+                        if (!matches) _federationManager.TryPersistSelectedStreams(x.Item, cachedStreams);
                     }
 
-                    var playbackContainer = playable?.Container
-                        ?? (ReferenceEquals(playable, entry.GetPrimarySource()) ? entry.Metadata.Container : null);
-                    if (x.Item.Container != playbackContainer)
+                    if (x.Item.Container != media.Container)
                     {
-                        x.Item.Container = playbackContainer;
+                        x.Item.Container = media.Container;
                         changed = true;
                     }
 
@@ -889,7 +922,8 @@ namespace Jellyfin.Plugin.Federation.Services
                         foreach (var (item, entry, _) in tierList)
                         {
                             artworkCandidates.Add((item, entry));
-                            _federationManager.TryPersistMediaStreams(item, entry);
+                            if (FederationLibraryManager.IsStreamableType(entry.ItemType))
+                                _federationManager.TryPersistMediaStreams(item, entry);
                             var people = FederationLibraryManager.ToPersonInfos(entry);
                             if (people.Count > 0)
                             {
@@ -907,11 +941,12 @@ namespace Jellyfin.Plugin.Federation.Services
                 if (_artworkService != null && artworkCandidates.Count > 0)
                 {
                     var artworkUpdated = new List<BaseItem>();
-                    var covers = dedupKeys.Count > 0 && artworkCandidates.Any(c => MoviePosterIndex.NeedsMatch(c.Entry))
-                        ? new MoviePosterIndex(artworkCandidates.Select(c => c.Entry)) : null;
+                    // Cover hints never merge titles. Include identified copies which
+                    // are already owned locally and lack a separate imported card.
+                    var covers = new MoviePosterIndex(desired.Where(e => !hiddenKeys.Contains(e.Key)));
                     // Only allocate workers for active downloads. A slow batch
                     // must not create a waiting task for every title in a library.
-                    await Parallel.ForEachAsync(artworkCandidates,
+                    await Parallel.ForEachAsync(_artworkService.InRefreshOrder(artworkCandidates),
                         new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = cancellationToken },
                         async (candidate, token) =>
                         {
@@ -1021,6 +1056,17 @@ namespace Jellyfin.Plugin.Federation.Services
             PluginConfiguration? config,
             HashSet<string>? offlineServerIds = null)
         {
+            // One copy needs no list, source array, sorting, or speed ranking.
+            if (config?.RemoteServers is not { Count: > 0 } servers) return null;
+            if (entry.SingleSource() is { } only)
+            {
+                if (offlineServerIds?.Contains(only.ServerId) == true) return null;
+                foreach (var server in servers)
+                    if (string.Equals(server.Id, only.ServerId, StringComparison.OrdinalIgnoreCase))
+                        return server.Enabled ? only : null;
+                return null;
+            }
+
             var playable = new List<(FederatedSource Source, RemoteServer Server)>();
             foreach (var candidate in entry.GetSourcesSnapshot())
             {

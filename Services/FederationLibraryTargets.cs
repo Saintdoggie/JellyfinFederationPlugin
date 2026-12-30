@@ -46,27 +46,45 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <see cref="DefaultName"/>.
         /// </summary>
         public static string Resolve(string mediaType, IEnumerable<VirtualFolderInfo>? localFolders)
+            => Resolve(mediaType, localFolders, null);
+
+        // The picker can place the same media type in several local libraries.
+        // Preserve a compatible choice even if Jellyfin reorders its folders.
+        // An obsolete remote section name still uses the first compatible folder.
+        private static string Resolve(string mediaType, IEnumerable<VirtualFolderInfo>? localFolders, string? preferred)
         {
             var wanted = CollectionTypeFor(mediaType);
+            // Also honor the dedicated Jellyfin folders offered in the picker.
+            // Keep the historical defaults when no destination was selected.
+            CollectionTypeOptions? alternate = Normalize(mediaType) switch
+            {
+                "video" => CollectionTypeOptions.homevideos,
+                "musicvideo" => CollectionTypeOptions.musicvideos,
+                _ => null
+            };
+            string? first = null;
             if (wanted != null && localFolders != null)
             {
-                var match = localFolders.FirstOrDefault(folder =>
-                    folder != null
-                    && !string.IsNullOrWhiteSpace(folder.Name)
-                    && !IsLegacySplitName(folder.Name)
-                    && folder.CollectionType == wanted);
-                if (match != null)
+                foreach (var folder in localFolders)
                 {
-                    return match.Name;
+                    if (folder == null || string.IsNullOrWhiteSpace(folder.Name) || IsLegacySplitName(folder.Name))
+                        continue;
+
+                    if (string.Equals(folder.Name, preferred, StringComparison.OrdinalIgnoreCase)
+                        && (folder.CollectionType == wanted || alternate.HasValue && folder.CollectionType == alternate))
+                        return folder.Name;
+                    if (folder.CollectionType != wanted) continue;
+                    if (preferred == null) return folder.Name;
+                    first ??= folder.Name;
                 }
             }
 
-            return DefaultName(mediaType);
+            return first ?? DefaultName(mediaType);
         }
 
         /// <summary>
-        /// Rewrites auto-managed and legacy split mappings onto existing
-        /// Movies/Shows folders and merges duplicates. Returns retired local
+        /// Rewrites obsolete auto-managed and legacy split mappings onto existing
+        /// compatible folders and merges duplicates. Returns retired local
         /// names so leftover virtual folders can be removed. When
         /// <paramref name="cache"/> is provided, catalog keys and MappingName
         /// follow the new local library name so prune/upsert keep hitting the
@@ -87,7 +105,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     continue;
                 }
 
-                var target = Resolve(mapping.MediaType, localFolders);
+                var target = Resolve(mapping.MediaType, localFolders, mapping.LocalLibraryName);
                 if (string.Equals(mapping.LocalLibraryName, target, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;

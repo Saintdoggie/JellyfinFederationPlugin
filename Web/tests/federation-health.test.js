@@ -452,7 +452,7 @@ test('Basic and Advanced reuse every saved control and preserve a search and pre
     assert.equal(q('#fedSettingsBasic').getAttribute('aria-pressed'), 'true');
     assert.equal(q('#fedChkSmartSourceSelection').checked, true);
     assert.equal(q('#fedChkFastStart').checked, false);
-    assert.equal(panel.querySelectorAll('[data-basic] input').length, 4);
+    assert.equal(panel.querySelectorAll('[data-basic] input').length, 6);
     assert.equal(w.getComputedStyle(q('#fedSettingsFilterBar')).display, 'none');
     q('#fedSettingsAdvanced').click();
     assert.equal(panel.dataset.settingsView, 'advanced');
@@ -1437,4 +1437,127 @@ test('removal disables repeated clicks and distinguishes delayed library cleanup
     await settle(); await settle();
     assert.match(ui.q('#fedFriendStatus').textContent,/Libraries will update/);
     assert.equal(ui.q('[data-fed-action="manage-friend"]'),null);
+});
+
+test('choose a compatible destination without autosaving the library or resetting appearance preferences', async t => {
+    const saved = [];
+    const { q, w } = await page(t, () => snapshot, {
+        Configuration: options => {
+            if (options.method === 'POST') saved.push(JSON.parse(options.body));
+            return { RemoteServers: [{ Id:'n', Name:'North', Enabled:true }], LibraryMappings:[],
+                ShowPlaybackServerLabel:true, ShowFederatedCloudBadges:true, UseJellyfinLayout:true, ...saved.at(-1) };
+        },
+        LocalLibraries: () => [
+            { name:'Films', collectionType:'movies' }, { name:'Family & friends', collectionType:'movies' },
+            { name:'Drama', collectionType:'tvshows' }
+        ],
+        GetRemoteLibraries: () => ({success:true, servers:[{ serverId:'n', serverName:'North', libraries:[
+            { id:'cinema', name:'Movies', collectionType:'movies' }
+        ]}]})
+    });
+    q('#fedTabLibraries').click();
+    await settle();
+    q('.fedPickLib').click();
+    const select = q('.fedPickDest');
+    assert.deepEqual([...select.options].map(o => o.value), ['Films', 'Family & friends']);
+    select.value = 'Family & friends';
+    select.dispatchEvent(new w.Event('change', {bubbles:true}));
+    assert.equal(saved.length, 0);
+    q('#fedTabAdvanced').click();
+    assert.equal(q('#fedChkPlaybackServerLabel').disabled, true);
+    assert.equal(q('#fedChkCloudBadge').disabled, true);
+    q('#fedChkJellyfinLayout').click();
+    assert.equal(q('#fedChkPlaybackServerLabel').disabled, false);
+    assert.equal(q('#fedChkCloudBadge').checked, true);
+    q('#fedChkTmdbCovers').click();
+    await new Promise(resolve => w.setTimeout(resolve, 600));
+    assert.equal(saved.length, 1);
+    assert.deepEqual(saved[0].LibraryMappings, []);
+    assert.equal(saved[0].UseJellyfinLayout, false);
+    assert.equal(saved[0].EnableTmdbCovers, true);
+    q('#fedTabLibraries').click();
+    q('#fedBtnSave').click();
+    await settle();
+    assert.equal(saved[1].LibraryMappings[0].LocalLibraryName, 'Family & friends');
+});
+
+test('first connection keeps the chosen destination for a library retry without resubmitting sharing', async t => {
+    let accepted = false;
+    const server = {...friendRow('north','North'), ShareAllLibraries:false, SharingRevision:'opened'};
+    const local = ['Films', 'Cinema', 'Family & friends'].map((name, i) =>
+        ({id:'local-' + i, name, collectionType:'movies'}));
+    const sent = [];
+    let mappings = [{LocalLibraryName:'Films', MediaType:'Movie', AutoManaged:false, RemoteLibrarySources:[]}];
+    const { q, w, intervals, calls } = await page(t, () => snapshot, {
+        Configuration: options => {
+            if (options.method === 'POST') {
+                sent.push(JSON.parse(options.body).LibraryMappings);
+                if (sent.length === 1) throw new Error('Library save interrupted');
+                mappings = sent[1];
+            }
+            return {RemoteServers:accepted ? [server] : [], LibraryMappings:mappings};
+        },
+        Friends: () => accepted ? {connectedIds:['north'], incoming:[], outgoing:[]}
+            : {connectedIds:[], incoming:[], outgoing:[{Id:'a', RemoteServerName:'North', RemoteServerUrl:server.Url}]},
+        LocalLibraries: () => local,
+        GetRemoteLibraries: () => ({success:true, servers:[{serverId:'north', serverName:'North', libraries:[
+            {id:'movies', name:'Features', collectionType:'movies'},
+            {id:'other', name:'Other', collectionType:'unknown'}
+        ]}]}),
+        'Friends/north/Sharing': () => ({success:true})
+    });
+    const now = Date.now() + 20000;
+    w.Date.now = () => now;
+    accepted = true;
+    intervals.find(i => i.fn.toString().includes('loadFriendRequests(true)')).fn();
+    await settle(); await settle();
+    const destination = q('#fedOnboardRoot select.fedOnbDest');
+    assert.deepEqual([...destination.options].map(o => o.value), ['Cinema', 'Family & friends']);
+    assert.equal(q('.fedOnbRecv[data-library="other"]').disabled, true);
+    destination.value = 'Family & friends';
+    destination.dispatchEvent(new w.Event('change', {bubbles:true}));
+    assert.equal(sent.length, 0);
+    q('[data-fed-action="onboard-save"]').click();
+    await settle(); await settle();
+    assert.equal(sent.length, 1);
+    assert.match(q('#fedErrorContainer').textContent, /Library save interrupted/);
+    q('#fedTabLibraries').click();
+    assert.equal(q('.fedPickLib').checked, true);
+    assert.equal(q('.fedPickDest').value, 'Family & friends');
+    assert.equal(q('#fedBtnSave').disabled, false);
+    q('#fedBtnSave').click();
+    await settle(); await settle();
+    assert.equal(sent.length, 2);
+    assert.deepEqual(sent[1], sent[0]);
+    assert.deepEqual(mappings.map(m => m.LocalLibraryName), ['Films', 'Family & friends']);
+    assert.deepEqual(mappings[1].RemoteLibrarySources.map(s => s.RemoteLibraryId), ['movies']);
+    const shares = calls.filter(c => c.route === 'Friends/north/Sharing');
+    assert.equal(shares.length, 1);
+    assert.equal(JSON.parse(shares[0].options.body).ShareAll, false);
+    assert.deepEqual(JSON.parse(shares[0].options.body).FolderIds, []);
+    assert.equal(q('#fedBtnSave').disabled, true);
+});
+
+test('a draft custom mapping cannot claim the same destination as a selected library', async t => {
+    const { q, w, calls } = await page(t, () => snapshot, {
+        Configuration: () => ({RemoteServers:[friendRow('north','North')],
+            LibraryMappings:[{LocalLibraryName:'Specials', MediaType:'Movie', AutoManaged:false, RemoteLibrarySources:[]}]}),
+        LocalLibraries: () => [{id:'one', name:'Movies', collectionType:'movies'}, {id:'two', name:'Family', collectionType:'movies'}],
+        GetRemoteLibraries: () => ({success:true, servers:[{serverId:'north', serverName:'North',
+            libraries:[{id:'features', name:'Features', collectionType:'movies'}]}]})
+    });
+    q('#fedTabLibraries').click();
+    await settle();
+    q('.fedPickLib').click();
+    const destination = q('.fedPickDest');
+    destination.value = 'Family';
+    destination.dispatchEvent(new w.Event('change', {bubbles:true}));
+    const custom = q('.fedMapName');
+    custom.value = 'family';
+    custom.dispatchEvent(new w.Event('input', {bubbles:true}));
+    q('#fedBtnSave').click();
+    await settle();
+    assert.match(q('#fedErrorContainer').textContent, /Features.*custom mapping/);
+    assert.equal(q('#fedBtnSave').disabled, false);
+    assert.ok(!calls.some(c => c.route === 'Configuration' && c.options.method === 'POST'));
 });

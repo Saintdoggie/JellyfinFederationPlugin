@@ -3,7 +3,9 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Jellyfin.Data;
 using Jellyfin.Data.Enums;
+using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Plugin.Federation.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
@@ -103,17 +105,25 @@ namespace Jellyfin.Plugin.Federation.Services
                 {
                     var info = await _authorization.GetAuthorizationInfo(context.HttpContext).ConfigureAwait(false);
                     var viewer = info is { IsAuthenticated: true } ? info.UserId : Guid.Empty;
+                    var standard = viewer != Guid.Empty && Plugin.Instance?.Configuration.UseJellyfinLayout == true
+                        && info?.User != null && !info.User.HasPermission(PermissionKind.IsAdministrator);
                     if (value is JellyfinPlaybackInfo playback)
                     {
                         LabelPlayback(context, playback, viewer, info?.DeviceId);
                     }
                     else if (value is BaseItemDto dto)
                     {
-                        if (HasOwnSource(dto)) Visit(dto, _libraryManager.GetItemById(dto.Id), viewer);
+                        var hasSource = HasOwnSource(dto);
+                        if (hasSource || standard && HasDisplayTag(dto))
+                        {
+                            var item = _libraryManager.GetItemById(dto.Id);
+                            if (standard) HideDisplayTags(dto, item);
+                            if (hasSource) Visit(dto, item, viewer);
+                        }
                     }
                     else if (Page(value) is { } items)
                     {
-                        VisitPage(context, items, viewer);
+                        VisitPage(context, items, viewer, standard);
                     }
                 }
             }
@@ -136,24 +146,40 @@ namespace Jellyfin.Plugin.Federation.Services
         private static bool HasOwnSource(BaseItemDto dto)
             => dto.Id != Guid.Empty && dto.MediaSources?.Any(s => Guid.TryParse(s.Id, out var id) && id == dto.Id) == true;
 
-        private void VisitPage(ResultExecutingContext context, IEnumerable<BaseItemDto> items, Guid viewer)
+        private static bool HasDisplayTag(BaseItemDto dto) => dto.Id != Guid.Empty
+            && dto.Tags?.Contains(FederationLibraryManager.FederationTagName) == true;
+
+        // Keep the tags in the database for visibility and source queries.
+        // Do not remove them from an administrator's metadata edit form.
+        private static void HideDisplayTags(BaseItemDto dto, BaseItem? item)
+        {
+            if (dto.Tags is not { Length: > 0 } tags || FederationLibraryManager.GetFederationKey(item) == null) return;
+            dto.Tags = tags.Where(t => t != FederationLibraryManager.FederationTagName
+                && !t.StartsWith(FederationLibraryManager.ServerTagPrefix, StringComparison.Ordinal)
+                && !FederationVisibilityService.IsHiddenTag(t)).ToArray();
+        }
+
+        private void VisitPage(ResultExecutingContext context, IEnumerable<BaseItemDto> items, Guid viewer, bool standard)
         {
             var config = Plugin.Instance?.Configuration;
             // Do not add a full-library query when a client requests a lightweight
             // export. Source-bearing rows can still be labelled in bounded batches.
             var countVersions = viewer != Guid.Empty && OwnedTitleFriendCopies.Listed(config) && _federation.Cache.Count != 0
                 && items.TryGetNonEnumeratedCount(out var size) && size <= FederationBrowseItems.BatchSize;
-            var cards = items.Where(dto => dto != null && dto.Id != Guid.Empty && (HasOwnSource(dto)
-                || (countVersions && dto.Type is BaseItemKind.Movie or BaseItemKind.Episode && dto.MediaSources is not { Length: > 0 })));
+            bool NeedsCount(BaseItemDto dto) => countVersions && dto.Type is BaseItemKind.Movie or BaseItemKind.Episode
+                && dto.MediaSources is not { Length: > 0 };
+            var cards = items.Where(dto => dto != null && dto.Id != Guid.Empty
+                && (HasOwnSource(dto) || NeedsCount(dto) || standard && HasDisplayTag(dto)));
             foreach (var (dto, item) in FederationBrowseItems.Resolve(context, _libraryManager, cards))
             {
+                if (standard) HideDisplayTags(dto, item);
                 if (dto.MediaSources is { Length: > 0 })
                 {
-                    Visit(dto, item, viewer);
+                    if (HasOwnSource(dto)) Visit(dto, item, viewer);
                     continue;
                 }
 
-                if (item == null) continue;
+                if (item == null || !NeedsCount(dto)) continue;
                 var key = FederationLibraryManager.GetFederationKey(item);
                 var entry = key == null ? OwnedTitleFriendCopies.FindEntry(_federation.Cache, config!, item)
                     : _federation.Cache.GetEntryByKey(key);
@@ -246,9 +272,12 @@ namespace Jellyfin.Plugin.Federation.Services
                 list[list.IndexOf(own)] = own = fallback;
             }
 
+            // A title can have multiple owners even if only one is currently
+            // permitted. Keep that remaining source identifiable on a fallback.
             hasAuto = available.Count > 1;
             own.Name = hasAuto ? "Auto"
-                : EditionIdentity.Describe(CopyLabel(own.MediaStreams, own.Bitrate, server.Name), primary?.TimelineName);
+                : EditionIdentity.Describe(CopyLabel(own.MediaStreams, own.Bitrate, server.Name,
+                    showServer: Plugin.Instance?.Configuration.UseJellyfinLayout != true || list.Count > 1 || entry.SourceCount > 1), primary?.TimelineName);
             if (hasAuto)
             {
                 var labels = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { own.Name };
@@ -446,7 +475,7 @@ namespace Jellyfin.Plugin.Federation.Services
         }
 
         /// <summary>Formats a source without exposing its path, address, credential, or raw server metadata.</summary>
-        internal static string CopyLabel(IEnumerable<MediaBrowser.Model.Entities.MediaStream>? streams, long? fileBitrate, string serverName)
+        internal static string CopyLabel(IEnumerable<MediaBrowser.Model.Entities.MediaStream>? streams, long? fileBitrate, string serverName, bool showServer = true)
         {
             var video = streams?
                 .Where(m => m.Type == MediaBrowser.Model.Entities.MediaStreamType.Video)
@@ -481,8 +510,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 parts.Add(video.Codec.Trim().ToUpperInvariant());
             }
 
-            parts.Add(ServerAbbreviation(serverName));
-            return string.Join(" · ", parts);
+            if (showServer) parts.Add(ServerAbbreviation(serverName));
+            return parts.Count == 0 ? "Original" : string.Join(" · ", parts);
         }
 
         /// <summary>Multi-word names become initials; useful one-word names such as VPS stay intact.</summary>

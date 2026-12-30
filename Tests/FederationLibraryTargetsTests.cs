@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using Jellyfin.Plugin.Federation.Configuration;
 using Jellyfin.Plugin.Federation.Services;
 using MediaBrowser.Model.Dto;
@@ -35,6 +36,85 @@ public class FederationLibraryTargetsTests
 
         Assert.Equal("Shows", FederationLibraryTargets.Resolve("Series", folders));
         Assert.Equal("Movies", FederationLibraryTargets.Resolve("Movie", folders));
+    }
+
+    [Fact]
+    public void Collapse_KeepsTwoMovieDestinationsAndTheirCacheKeysAcrossSaveAndRestart()
+    {
+        var folders = new[]
+        {
+            new VirtualFolderInfo { Name = "Movies", CollectionType = CollectionTypeOptions.movies },
+            new VirtualFolderInfo { Name = "Family", CollectionType = CollectionTypeOptions.movies }
+        };
+        var config = new PluginConfiguration();
+        var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+        var ids = new[] { Guid.NewGuid(), Guid.NewGuid() };
+        for (int i = 0; i < folders.Length; i++)
+        {
+            var name = folders[i].Name!;
+            config.LibraryMappings.Add(new LibraryMapping
+            {
+                LocalLibraryName = name, MediaType = "Movie", AutoManaged = true,
+                RemoteLibrarySources = { new RemoteLibrarySource { ServerId = "peer", RemoteLibraryId = ids[i].ToString("N") } }
+            });
+            // Even a movie with the same provider ID in both libraries has
+            // separate items, permissions and progress in each destination.
+            cache.UpsertByProviderId(name, "imdb", "tt1234567", MakeItem("Film"), "peer", ids[i], 0, "Movie");
+        }
+
+        Assert.Empty(FederationLibraryTargets.Collapse(config, folders, cache));
+        var saved = JsonSerializer.Serialize(config.LibraryMappings);
+        var reloaded = new PluginConfiguration { LibraryMappings = JsonSerializer.Deserialize<List<LibraryMapping>>(saved)! };
+        Array.Reverse(folders);
+        Assert.Empty(FederationLibraryTargets.Collapse(reloaded, folders, cache));
+        Assert.Equal(0, FederationLibraryTargets.RemapStaleCacheEntries(reloaded, folders, cache));
+        Assert.Equal(2, reloaded.LibraryMappings.Count);
+        for (int i = 0; i < ids.Length; i++)
+        {
+            var name = i == 0 ? "Movies" : "Family";
+            var mapping = reloaded.LibraryMappings[i];
+            Assert.Equal(name, mapping.LocalLibraryName);
+            Assert.Equal(ids[i].ToString("N"), Assert.Single(mapping.RemoteLibrarySources).RemoteLibraryId);
+            Assert.Equal(name + "/imdb:tt1234567", cache.TryGetLocalKeyForRemoteItem("peer", ids[i]));
+        }
+    }
+
+    [Theory]
+    [InlineData("Video", CollectionTypeOptions.homevideos, CollectionTypeOptions.movies)]
+    [InlineData("MusicVideo", CollectionTypeOptions.musicvideos, CollectionTypeOptions.music)]
+    public void Collapse_HonorsDedicatedVideoDestinationWithoutChangingLegacyFallback(
+        string mediaType, CollectionTypeOptions dedicated, CollectionTypeOptions fallback)
+    {
+        var folders = new[]
+        {
+            new VirtualFolderInfo { Name = "Original", CollectionType = fallback },
+            new VirtualFolderInfo { Name = "Clips", CollectionType = dedicated }
+        };
+        var mapping = new LibraryMapping { AutoManaged = true, LocalLibraryName = "Clips", MediaType = mediaType };
+        var config = new PluginConfiguration { LibraryMappings = { mapping } };
+        Assert.Empty(FederationLibraryTargets.Collapse(config, folders));
+        Assert.Equal("Clips", mapping.LocalLibraryName);
+        Assert.Equal("Original", FederationLibraryTargets.Resolve(mediaType, folders.Reverse()));
+    }
+
+    [Theory]
+    [InlineData("family shows", "Series", "family shows")]
+    [InlineData("Family Shows", "Movie", "Movies")]
+    [InlineData("Federated Shows", "Series", "Shows")]
+    [InlineData("Old section", "Series", "Shows")]
+    public void Collapse_PrefersOnlyCompatibleNonLegacyFolders(string saved, string mediaType, string expected)
+    {
+        var folders = StockFolders().Concat(new[]
+        {
+            new VirtualFolderInfo { Name = "Family Shows", CollectionType = CollectionTypeOptions.tvshows },
+            new VirtualFolderInfo { Name = "Federated Shows", CollectionType = CollectionTypeOptions.tvshows }
+        });
+        var mapping = new LibraryMapping { AutoManaged = true, LocalLibraryName = saved, MediaType = mediaType };
+        var config = new PluginConfiguration { LibraryMappings = { mapping } };
+        var retired = FederationLibraryTargets.Collapse(config, folders);
+        Assert.Equal(expected, mapping.LocalLibraryName);
+        if (saved == expected) Assert.Empty(retired);
+        else Assert.Equal(saved, Assert.Single(retired));
     }
 
     [Fact]

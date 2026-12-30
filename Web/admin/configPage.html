@@ -370,12 +370,19 @@
                 #federationConfigPage .fed-info-close:hover, #federationConfigPage .fed-info-close:focus-visible { opacity: 1; outline: 2px solid var(--fed-accent); outline-offset: 2px; border-radius: 0.3em; }
                 /* New-friend setup prompt: what to receive from them and what to share
                    with them. Solid colours only, fixed dark chrome like the item card. */
-                #federationConfigPage .fed-onboard-card { position: relative; max-width: 36em; width: 100%; max-height: 88vh; overflow-y: auto; background: #18181a; color: #f2f2f2; border-radius: 0.6em; padding: 1.4em; box-shadow: 0 12px 40px rgba(0,0,0,0.5); }
+                #federationConfigPage .fed-onboard-card { position: relative; max-width: 38em; width: 100%; box-sizing:border-box; max-height: 88vh; overflow-y:auto; overflow-wrap:anywhere; background:var(--fed-surface); color:var(--fed-text); border:1px solid var(--fed-border); border-radius:.8em; padding:1.3em; }
                 #federationConfigPage .fed-onboard-card h3 { margin: 0 0 0.3em; }
                 #federationConfigPage .fed-onboard-card h4 { margin: 1.1em 0 0.3em; }
                 #federationConfigPage .fed-onboard-card .fed-muted { opacity: 0.75; margin: 0 0 0.5em; }
                 #federationConfigPage .fed-onboard-card label.fed-onboard-row { display: flex; align-items: center; gap: 0.6em; padding: 0.35em 0; cursor: pointer; }
-                #federationConfigPage .fed-onboard-actions { display: flex; gap: 0.8em; justify-content: flex-end; margin-top: 1.2em; }
+                #federationConfigPage .fed-onboard-actions { display:flex; flex-wrap:wrap; gap:.5em; justify-content:flex-end; margin-top:1em; }
+                #federationConfigPage .fed-onboard-in { display:flex; flex-wrap:wrap; align-items:center; gap:.4em; padding:.6em 0; border-block-end:1px solid var(--fed-border-soft); }
+                #federationConfigPage .fed-onboard-in label { flex:1 1 12em; min-width:0; }
+                #federationConfigPage .fed-onboard-in input { flex-shrink:0; }
+                #federationConfigPage .fed-destination select { width:auto; max-width:100%; min-width:0; margin:0; }
+                #federationConfigPage .fed-destination { min-width:0; max-width:100%; overflow-wrap:anywhere; }
+                #federationConfigPage .fed-onboard-card .fed-onboard-error { color:var(--fed-err-text); }
+                #federationConfigPage .fed-onboard-card .fed-onboard-error:empty { display:none; }
                 #federationConfigPage .fed-catalog-actionbar-row { display: flex; align-items: center; flex-wrap: wrap; gap: .7em; }
                 #federationConfigPage .fed-catalog-picks { position: sticky; top: 3.65em; z-index: 2; padding: .6em .8em; border: 1px solid var(--fed-border); border-radius: .5em; background: var(--fed-pick-bg); color: var(--fed-pick-fg); }
                 #federationConfigPage .fed-catalog-bulk { display:flex; align-items:center; flex-wrap:wrap; gap:.25em .65em; padding-bottom:.35em; margin-bottom:.45em; border-bottom:1px solid var(--fed-border-soft); }
@@ -564,6 +571,9 @@
                 #fedPanelAdvanced[data-settings-view="basic"] #fedAdvancedSettings .fieldDescription[data-basic] {
                     margin:0; padding-block:.26em 1.3em; padding-inline-end:4.2em; max-width:65ch;
                 }
+                #fedPanelAdvanced[data-settings-view="basic"] #fedAdvancedSettings label[data-basic]:has(input:disabled),
+                #fedPanelAdvanced[data-settings-view="basic"] #fedAdvancedSettings label[data-basic]:has(input:disabled) + .fieldDescription { display:none; }
+                #fedPanelAdvanced[data-settings-view="advanced"] #fedAdvancedSettings label:has(input:disabled) { opacity:.6; }
                 @media (forced-colors:none) {
                     #fedPanelAdvanced[data-settings-view="basic"] label[data-basic] input[type=checkbox] {
                         appearance:none; position:absolute; inset-inline-end:0; top:1.35em; margin:0; font:inherit; width:2.66em; height:1.55em;
@@ -1314,6 +1324,10 @@
                     <details class="fed-details fed-settings-group" id="fedAdvancedSettings" open data-fed-group="playback" data-fed-save="config">
                         <summary>Playback <span class="fed-summary-hint">Quality, buffering and display</span></summary>
                         <div class="fed-details-body">
+                            <label class="fed-check-label" data-basic><input type="checkbox" id="fedChkJellyfinLayout" class="emby-checkbox fed-check" aria-describedby="fedLayoutHint" /> Use Jellyfin’s standard layout</label>
+                            <p class="fieldDescription" data-basic id="fedLayoutHint">Show shared titles alongside your own. Hide extra rows, server tabs, labels and overlays in Jellyfin Web. Choose a copy under Video.</p>
+                            <label class="fed-check-label" data-basic><input type="checkbox" id="fedChkTmdbCovers" class="emby-checkbox fed-check" aria-describedby="fedCoversHint" /> Find missing movie posters with TMDb</label>
+                            <p class="fieldDescription" data-basic id="fedCoversHint">Library matches are automatic. This also sends a movie ID or cleaned title and year to TMDb. Custom posters stay in place.</p>
                             <label class="fed-check-label"><input type="checkbox" id="fedChkLoadingOverlay" class="emby-checkbox fed-check" /> Show a loading bar while a friend's title starts</label>
                             <p class="fieldDescription">If the screen is still black 1.5 seconds after pressing play, a bar at the bottom shows the expected wait, why, and a fun fact. It disappears as soon as video plays.</p>
                             <label class="fed-check-label"><input type="checkbox" id="fedChkLoadingFunFacts" class="emby-checkbox fed-check" /> Get fun facts for the loading bar from a public website</label>
@@ -2360,12 +2374,14 @@
 
                     /* ---------------- Per-friend sharing ---------------- */
 
+                    var localLibrariesRequest = null;
                     function loadLocalLibraries() {
+                        if (localLibrariesRequest) { return localLibrariesRequest; }
                         if (localLibrariesCache) {
                             return Promise.resolve(localLibrariesCache);
                         }
 
-                        return fedFetch('/Plugins/Federation/LocalLibraries')
+                        localLibrariesRequest = fedFetch('/Plugins/Federation/LocalLibraries')
                         .then(function (r) { return readJson(r); })
                         .then(function (libs) {
                             localLibrariesCache = libs || [];
@@ -2379,7 +2395,9 @@
                             }
                             return localLibrariesCache;
                         })
-                        .catch(function () { return []; });
+                        .catch(function () { return []; })
+                        .finally(function () { localLibrariesRequest = null; });
+                        return localLibrariesRequest;
                     }
 
                     // Only fetch names for saved exclusions. Leave unknown IDs
@@ -7316,7 +7334,7 @@
                         var html = '<div class="fed-info-overlay">';
                         html += '<div class="fed-onboard-card" role="dialog" aria-modal="true" aria-label="Set up ' + name + '">';
                         html += '<h3>' + name + ' is connected</h3>';
-                        html += '<p class="fed-muted">Choose the libraries you want to receive. Nothing is pulled in until you save, and you can change any of this later.</p>';
+                        html += '<p class="fed-muted">Choose where titles appear in Jellyfin. Only the library listing and artwork are copied. Video streams when you press Play.</p>';
 
                         html += '<h4>Get from ' + name + '</h4>';
                         if (theirs.length === 0) {
@@ -7324,12 +7342,16 @@
                                 ? 'Their server could not be reached right now. Pick their libraries under Libraries once they are online.'
                                 : 'They are not sharing any libraries with you yet.') + '</p>';
                         } else {
+                            var matches = new Map(suggestedLibraries(theirs.map(function (t) { return t.lib; }))
+                                .map(function (m) { return [m.lib, m.destination]; }));
                             theirs.forEach(function (t) {
                                 var label = escapeHtml(t.lib.libraryName) + (t.lib.itemCount ? ' <span class="fed-muted">(' + t.lib.itemCount + ')</span>' : '');
                                 if (!t.lib.knownType) {
                                     label += ' <span class="fed-muted">· type unknown, set it under Libraries</span>';
                                 }
-                                html += '<label class="fed-onboard-row"><input type="checkbox" class="fed-check fedOnbRecv" data-library="' + escapeHtml(t.lib.libraryId) + '" ' + (t.lib.knownType ? 'checked' : '') + ' /> ' + label + '</label>';
+                                html += '<div class="fed-onboard-in"><label class="fed-onboard-row"><input type="checkbox" class="fed-check fedOnbRecv" data-library="' + escapeHtml(t.lib.libraryId) + '" ' + (t.lib.knownType ? 'checked' : 'disabled') + ' /> <span>' + label + '</span></label>';
+                                if (t.lib.knownType) { html += destinationPicker(t.lib, t.idx, true, matches.get(t.lib)); }
+                                html += '</div>';
                             });
                         }
 
@@ -7350,15 +7372,17 @@
                         }
 
                         }
-                        html += '<div class="fed-onboard-actions">';
+                        html += '<p class="fed-onboard-error" role="alert"></p><div class="fed-onboard-actions">';
                         html += '<button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="onboard-skip">Decide later</button>';
                         html += '<button is="emby-button" type="button" class="raised emby-button" data-fed-action="onboard-save">Save choices</button>';
                         html += '</div></div></div>';
                         root.innerHTML = html;
+                        root.querySelector('input[type="checkbox"]:not(:disabled),button').focus();
                     }
 
                     function finishOnboarding(save) {
                         var root = q('#fedOnboardRoot');
+                        if (root && root.savingChoices) { return; }
                         var id = onboardCurrentId;
                         var server = (currentConfig.RemoteServers || []).filter(function (s) { return s.Id === id; })[0];
                         if (!save || !root || !server) {
@@ -7379,6 +7403,29 @@
                             choices.set(box.getAttribute('data-library'), box.checked);
                         });
 
+                        var destinations = new Map();
+                        Array.prototype.forEach.call(root.querySelectorAll('.fedOnbDest'), function (select) {
+                            destinations.set(select.getAttribute('data-library'), select.value);
+                        });
+                        var form = root.firstElementChild;
+                        function saving(active) {
+                            root.savingChoices = active;
+                            if (form) {
+                                form.setAttribute('aria-busy', String(active));
+                                if (active) {
+                                    form.querySelectorAll('button:enabled, select:enabled, input:enabled').forEach(function (control) {
+                                        control.setAttribute('data-busy', '1');
+                                        control.disabled = true;
+                                    });
+                                } else {
+                                    form.querySelectorAll('[data-busy]').forEach(function (control) {
+                                        control.disabled = false;
+                                        control.removeAttribute('data-busy');
+                                    });
+                                }
+                            }
+                        }
+                        saving(true);
                         var shareBoxes = root.querySelectorAll('.fedOnbShare');
                         var saveSharingFirst = Promise.resolve();
                         if (shareBoxes.length > 0) {
@@ -7403,7 +7450,9 @@
                         }
 
                         saveSharingFirst
-                        .then(function () {
+                        .then(function (reply) {
+                            if (reply && reply.success === false) { throw new Error(reply.error || 'Sharing could not be saved.'); }
+                            saving(false);
                             // Only rewrite library mappings when something was picked
                             // from this friend; otherwise saving would be a no-op round trip.
                             if (onboardCurrentId !== id || !dashboardActive() || draftChanged()) { return; }
@@ -7413,8 +7462,13 @@
                             if (pickerLoaded && selected.some(function (lib) { return choices.get(lib.libraryId); })) {
                                 selected.forEach(function (lib) {
                                     lib.selected = choices.get(lib.libraryId);
+                                    if (lib.selected && destinations.has(lib.libraryId)) { lib.destination = destinations.get(lib.libraryId); }
                                     lib.touched = true;
                                 });
+                                // Sharing was accepted separately. If the library
+                                // save fails, keep a reviewable retry on Libraries.
+                                setLibrariesDirty(true);
+                                renderPicker();
                                 saveLibraries();
                             } else {
                                 loadConfiguration(true);
@@ -7422,8 +7476,11 @@
                             showNextOnboarding();
                         })
                         .catch(function (e) {
-                            showError('Could not save choices for ' + (server.Name || server.Url) + ': ' + e.message);
-                            showNextOnboarding();
+                            saving(false);
+                            if (onboardCurrentId !== id || !dashboardActive()) { return; }
+                            var error = form && form.querySelector('.fed-onboard-error');
+                            if (error) { error.textContent = 'Could not save your choices. ' + e.message; }
+                            else { showError('Could not save choices for ' + (server.Name || server.Url) + ': ' + e.message); }
                         });
                     }
 
@@ -7490,14 +7547,34 @@
                         return n === 'federated movies' || n === 'federated shows';
                     }
 
+                    function customDestination(name) {
+                        var wanted = libraryLabel(name);
+                        if (!wanted) { return false; }
+                        if ((currentConfig.LibraryMappings || []).some(function (mapping) {
+                            return !mapping.AutoManaged && libraryLabel(mapping.LocalLibraryName) === wanted;
+                        })) { return true; }
+                        return typeof customMappings !== 'undefined' && customMappings.some(function (m, i) {
+                            var field = q('.fedMapName[data-i="' + i + '"]');
+                            return libraryLabel(field ? field.value : m.LocalLibraryName) === wanted;
+                        });
+                    }
+
                     function localDestinationName(mediaType) {
                         var wanted = collectionTypeForMedia(mediaType);
                         var libs = localLibrariesCache || [];
                         var i, lib, ct;
+                        // Prefer a dedicated library before the legacy Movie or Music fallback.
+                        if (mediaType === 'Video' || mediaType === 'MusicVideo') {
+                            var dedicated = libs.find(function (row) {
+                                return row.name && !isLegacySplitLibraryName(row.name) && !customDestination(row.name)
+                                    && inferMediaType(row.collectionType) === mediaType;
+                            });
+                            if (dedicated) { return dedicated.name; }
+                        }
                         if (wanted) {
                             for (i = 0; i < libs.length; i++) {
                                 lib = libs[i];
-                                if (isLegacySplitLibraryName(lib.name)) {
+                                if (!lib.name || isLegacySplitLibraryName(lib.name) || customDestination(lib.name)) {
                                     continue;
                                 }
                                 ct = String(lib.collectionType || '').toLowerCase();
@@ -7757,6 +7834,30 @@
                         setLibrariesDirty(true);
                     }
 
+                    // Use the same destination on the first connection and later edits.
+                    // A saved destination stays selectable if a local folder is offline.
+                    function destinationPicker(lib, idx, onboard, suggested) {
+                        var current = lib.destination || suggested || localDestinationName(lib.mediaType);
+                        var choices = new Set([current]);
+                        (localLibrariesCache || []).forEach(function (local) {
+                            if (!local.name || isLegacySplitLibraryName(local.name)
+                                || inferMediaType(local.collectionType) !== lib.mediaType) { return; }
+                            if (customDestination(local.name)) { return; }
+                            choices.add(local.name);
+                        });
+                        if (choices.size < 2) {
+                            return '<span class="fed-destination">→ ' + escapeHtml(current) + '</span>'
+                                + (onboard ? '<input type="hidden" class="fedOnbDest" data-library="' + escapeHtml(lib.libraryId)
+                                    + '" value="' + escapeHtml(current) + '" />' : '');
+                        }
+                        return '<span class="fed-destination">→ <select aria-label="Destination for ' + escapeHtml(lib.libraryName)
+                            + '" class="emby-select ' + (onboard ? 'fedOnbDest' : 'fedPickDest') + '" data-idx="' + idx
+                            + '" data-library="' + escapeHtml(lib.libraryId) + '">'
+                            + Array.from(choices).map(function (name) {
+                                return '<option value="' + escapeHtml(name) + '">' + escapeHtml(name) + '</option>';
+                            }).join('') + '</select></span>';
+                    }
+
                     function renderPicker(errors) {
                         if (errors) { pickerErrors = errors; }
                         errors = pickerErrors;
@@ -7815,22 +7916,20 @@
                                 }
 
                                 if (lib.itemCount != null) { meta.push(lib.itemCount + ' items'); }
-                                if (lib.destination) { meta.push('→ ' + lib.destination); }
-                                else { meta.push('→ ' + localDestinationName(lib.mediaType)); }
-                                html += '<label class="fed-librow">';
-                                html += '<input type="checkbox" class="fed-check fedPickLib" data-idx="' + idx + '"' + (lib.selected ? ' checked' : '') + ' />';
-                                html += '<span class="fed-library-name">' + escapeHtml(lib.libraryName) + '</span>';
-                                html += '<span class="fed-libmeta">' + escapeHtml(meta.slice(0, -1).join(' · ')) + '</span>';
-                                html += '<span class="fed-destination">' + escapeHtml(meta[meta.length - 1]) + '</span>';
+                                html += '<div class="fed-librow">';
+                                html += '<input type="checkbox" class="fed-check fedPickLib" id="fedPickLib' + idx + '" data-idx="' + idx + '"' + (lib.selected ? ' checked' : '') + ' />';
+                                html += '<label class="fed-library-name" for="fedPickLib' + idx + '">' + escapeHtml(lib.libraryName) + '</label>';
+                                html += '<span class="fed-libmeta">' + escapeHtml(meta.join(' · ')) + '</span>';
+                                html += destinationPicker(lib, idx, false);
                                 if (!lib.knownType) {
-                                    html += '<select class="emby-select fed-select fed-libtype fedPickType" data-idx="' + idx + '">';
+                                    html += '<select class="emby-select fed-select fed-libtype fedPickType" aria-label="Media type for ' + escapeHtml(lib.libraryName) + '" data-idx="' + idx + '">';
                                     PICKER_TYPES.forEach(function (t) {
                                         html += '<option value="' + t + '"' + (lib.mediaType === t ? ' selected' : '') + '>as: ' + t + '</option>';
                                     });
                                     html += '</select>';
                                 }
 
-                                html += '</label>';
+                                html += '</div>';
                             });
                             html += '</div>';
                         });
@@ -9625,6 +9724,14 @@
                         .catch(function (err) { showError('Unhide failed: ' + err.message); });
                     }
 
+                    function updateLayoutOptions() {
+                        var nativeLayout = q('#fedChkJellyfinLayout').checked;
+                        ['fedChkLoadingOverlay', 'fedChkLoadingFunFacts', 'fedChkPlaybackServerLabel', 'fedChkCloudBadge',
+                            'fedChkShowFriendsFavorites', 'fedChkShowFriendsPopular'].forEach(function (id) {
+                            q('#' + id).disabled = nativeLayout;
+                        });
+                    }
+
                     function setCloudBadgeToggle(enabled) {
                         var box = q('#fedChkCloudBadge');
                         if (box) {
@@ -9694,6 +9801,9 @@
                             q('#fedTxtCachePath').value = currentConfig.CachePath || '';
                             q('#fedChkAutoProvision').checked = currentConfig.AutoProvisionLibraries !== false;
                             q('#fedChkDedup').checked = currentConfig.EnableDedup !== false;
+                            q('#fedChkJellyfinLayout').checked = currentConfig.UseJellyfinLayout === true;
+                            q('#fedChkTmdbCovers').checked = currentConfig.EnableTmdbCovers === true;
+                            updateLayoutOptions();
                             q('#fedChkLoadingOverlay').checked = currentConfig.LoadingOverlay !== false;
                             q('#fedChkLoadingFunFacts').checked = currentConfig.LoadingFunFacts !== false;
                             q('#fedChkPlaybackServerLabel').checked = currentConfig.ShowPlaybackServerLabel !== false;
@@ -9836,6 +9946,13 @@
                         // A custom-only save must not rebuild automatic destinations
                         // from an incomplete picker or reset their individual options.
                         var changed = pickerLoaded && pickerLibs.some(function (lib) { return lib.touched || lib.suggested; });
+                        var collision = changed && pickerLibs.find(function (lib) {
+                            return lib.selected && customDestination(lib.destination || localDestinationName(lib.mediaType));
+                        });
+                        if (collision) {
+                            showError('The destination for ' + collision.libraryName + ' already has a custom mapping. Pick another destination or add the source to that mapping.');
+                            return;
+                        }
                         var automatic = changed ? buildAutoMappings()
                             : (currentConfig.LibraryMappings || []).filter(function (m) { return m.AutoManaged; });
                         pendingLibrarySave = {
@@ -9874,6 +9991,8 @@
                             InternalServerUrl: q('#fedTxtInternalUrl').value.trim(),
                             CachePath: q('#fedTxtCachePath').value.trim(),
                             EnableDedup: q('#fedChkDedup').checked,
+                            UseJellyfinLayout: q('#fedChkJellyfinLayout').checked,
+                            EnableTmdbCovers: q('#fedChkTmdbCovers').checked,
                             LoadingOverlay: q('#fedChkLoadingOverlay').checked,
                             LoadingFunFacts: q('#fedChkLoadingFunFacts').checked,
                             ShowPlaybackServerLabel: q('#fedChkPlaybackServerLabel').checked,
@@ -10794,8 +10913,9 @@
                             }
 
                             if (t.classList.contains('fedMapName') && pickerLoaded) {
-                                previewMatches(pickerLibs.filter(pickerMatches()));
+                                renderPicker();
                             }
+                            if (t.id === 'fedChkJellyfinLayout') { updateLayoutOptions(); }
                             if (t.id === 'fedPickerFilter') { renderPicker(); return; }
                             if (t.id === 'fedPickerSearch') { return; }
                             if (t.classList.contains('fed-link-direction')) {
@@ -10977,6 +11097,17 @@
                                     }
                                 }
 
+                                return;
+                            }
+
+                            if (t.classList.contains('fedPickDest')) {
+                                var pick = pickerLibs[Number(t.getAttribute('data-idx'))];
+                                if (pick) {
+                                    pick.destination = t.value;
+                                    pick.suggested = false;
+                                    pick.touched = true;
+                                    updatePickerSummary(pickerLibs.filter(pickerMatches()));
+                                }
                                 return;
                             }
 

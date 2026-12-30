@@ -776,8 +776,8 @@ namespace Jellyfin.Plugin.Federation.Api
 
         /// <summary>
         /// Non-sensitive presentation preferences consumed by the injected
-        /// jellyfin-web client. Anonymous read is safe because this returns one
-        /// cosmetic boolean and no server/item/user data; changing it still
+        /// jellyfin-web client. Anonymous read is safe because this returns only
+        /// cosmetic preferences and no server/item/user data; changing it still
         /// requires the elevated configuration endpoint.
         /// </summary>
         [HttpGet("ClientSettings")]
@@ -788,6 +788,7 @@ namespace Jellyfin.Plugin.Federation.Api
             CheckBrowserPlaybackHeaders(config);
             return Ok(new
             {
+                useJellyfinLayout = config?.UseJellyfinLayout == true,
                 showFederatedCloudBadges = config?.ShowFederatedCloudBadges == true,
                 loadingOverlay = config?.LoadingOverlay != false,
                 playbackServerLabel = config?.ShowPlaybackServerLabel != false
@@ -7720,6 +7721,8 @@ namespace Jellyfin.Plugin.Federation.Api
                 config.CachePath,
                 config.EnableDedup,
                 config.DedupProviderIds,
+                config.UseJellyfinLayout,
+                config.EnableTmdbCovers,
                 config.ShowFederatedCloudBadges,
                 config.LoadingOverlay,
                 config.LoadingFunFacts,

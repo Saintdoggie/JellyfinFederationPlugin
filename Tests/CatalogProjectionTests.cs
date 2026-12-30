@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using MediaBrowser.Model.Dto;
 using Jellyfin.Plugin.Federation.Configuration;
 using Jellyfin.Plugin.Federation.Services;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -9,6 +11,30 @@ namespace Jellyfin.Plugin.Federation.Tests;
 
 public sealed class CatalogProjectionTests
 {
+    [Fact]
+    public void WarmPollSeesNewSourcesRemapsPruningAndSameSizeReplacements()
+    {
+        var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+        var movie = cache.UpsertRaw("Films", "one", Guid.NewGuid(), new BaseItemDto { Name = "A" }, 0, "Movie");
+        var prior = cache.GetEntriesForAvailability();
+        Assert.Same(movie, Assert.Single(prior));
+        movie.AddSource("two", Guid.NewGuid(), 1);
+        Assert.Equal(2, Assert.Single(cache.GetEntriesForAvailability()).SourceCount);
+        cache.UpsertRaw("Other", "one", Guid.NewGuid(), new BaseItemDto { Name = "B" }, 0, "Movie");
+        Assert.Equal(2, cache.GetEntriesForAvailability().Count());
+        cache.ClearMapping("Films");
+        Assert.Equal("B", Assert.Single(cache.GetEntriesForAvailability()).Metadata.Name);
+        cache.RemapMapping("Other", "Library");
+        Assert.Equal("Library", Assert.Single(cache.GetEntriesForAvailability()).MappingName);
+        cache.PruneServerSources("Library", "one", []);
+        Assert.Empty(cache.GetEntriesForAvailability());
+        cache.UpsertRaw("Films", "two", Guid.NewGuid(), new BaseItemDto { Name = "C" }, 0, "Movie");
+        Assert.Equal("C", Assert.Single(cache.GetEntriesForAvailability()).Metadata.Name);
+        cache.Clear();
+        Assert.Empty(cache.GetEntriesForAvailability());
+        Assert.Same(movie, Assert.Single(prior));
+    }
+
     [Fact]
     public void AddingOrHidingOneEarlyCardDoesNotRecomputeEveryFollowingLocalId()
     {

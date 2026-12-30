@@ -22,6 +22,7 @@ public partial class FederationItemCache
 
     private void EntryChanged(string key)
     {
+        InvalidateAvailabilityRows();
         lock (_changeGate)
         {
             if (_edits != null && _edits.Add(key) && _edits.Count > MaxEdits) _edits = null;
@@ -31,6 +32,7 @@ public partial class FederationItemCache
 
     private void CatalogChanged()
     {
+        InvalidateAvailabilityRows();
         lock (_changeGate)
         {
             _edits = null;

@@ -47,7 +47,8 @@ internal readonly record struct MovieIdentity(string Title, int? Year, long Tick
     }
 
     internal static bool Untagged(FederatedCacheEntry entry) => entry.ItemType == "Movie"
-        && entry.Key.StartsWith(entry.MappingName + "/raw/", StringComparison.OrdinalIgnoreCase)
+        && entry.Key.StartsWith(entry.MappingName, StringComparison.OrdinalIgnoreCase)
+        && entry.Key.AsSpan(entry.MappingName.Length).StartsWith("/raw/", StringComparison.OrdinalIgnoreCase)
         && entry.Metadata.ProviderIds?.Values.Any(v => !string.IsNullOrWhiteSpace(v)) != true;
 }
 

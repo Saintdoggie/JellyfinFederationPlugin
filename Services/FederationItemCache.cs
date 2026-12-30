@@ -100,7 +100,8 @@ namespace Jellyfin.Plugin.Federation.Services
             _savedFingerprint = _baseFingerprint = null;
             _hasProgress = _hasDelta = _invalidDelta = _closing = false;
             ResetSpans();
-            LoadFromDisk();
+            try { LoadFromDisk(); }
+            finally { InvalidateAvailabilityRows(); }
         }
 
         /// <summary>
@@ -136,7 +137,26 @@ namespace Jellyfin.Plugin.Federation.Services
             return alternate == null ? null : WithMovieCopies(alternate, includeRaw);
         }
 
-        internal IEnumerable<FederatedCacheEntry> GetEntriesForAvailability() => _entries.Values.Select(e => WithMovieCopies(e, null));
+        // ConcurrentDictionary.Values locks every stripe and copies every
+        // reference. Share that read-only row list across unchanged viewer
+        // polls. The rows themselves remain live: labels, source membership,
+        // hides, grouping, permissions and reachability are resolved anew.
+        private Lazy<ICollection<FederatedCacheEntry>>? _availabilityRows;
+
+        private void InvalidateAvailabilityRows() => Volatile.Write(ref _availabilityRows, null);
+
+        internal IEnumerable<FederatedCacheEntry> GetEntriesForAvailability()
+        {
+            var rows = Volatile.Read(ref _availabilityRows);
+            if (rows == null)
+            {
+                // Publish before taking the snapshot. A concurrent writer
+                // can retire the holder even while Values is still running.
+                var next = new Lazy<ICollection<FederatedCacheEntry>>(() => _entries.Values);
+                rows = Interlocked.CompareExchange(ref _availabilityRows, next, null) ?? next;
+            }
+            return rows.Value.Select(e => WithMovieCopies(e, null));
+        }
 
         private FederatedCacheEntry WithMovieCopies(FederatedCacheEntry entry, Func<FederatedCacheEntry, bool>? includeRaw)
         {
@@ -166,7 +186,9 @@ namespace Jellyfin.Plugin.Federation.Services
             foreach (var e in entries)
                 if (e.SplitFromKey != null && hidden.Contains(e.SplitFromKey)) hidden.Add(e.Key);
             var groups = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-            if (enabled)
+            // A library identified entirely by providers has no raw copies to
+            // pair. Skip normalizing every title and allocating an unused index.
+            if (enabled && entries.Any(e => MovieIdentity.Untagged(e) && !hidden.Contains(e.Key)))
             {
                 var identified = entries.Where(e => e.ItemType == "Movie" && !MovieIdentity.Untagged(e)).ToLookup(e => MovieIdentity.From(e.Metadata).Title);
                 foreach (var raw in entries.Where(MovieIdentity.Untagged))
@@ -1471,6 +1493,11 @@ namespace Jellyfin.Plugin.Federation.Services
         internal FederatedSource? SingleSource()
         {
             lock (_sync) return Sources.Count == 1 ? Sources[0] : null;
+        }
+
+        internal bool ContainsSource(FederatedSource source)
+        {
+            lock (_sync) return Sources.Contains(source);
         }
 
         public FederatedSource[] GetSourcesSnapshot()

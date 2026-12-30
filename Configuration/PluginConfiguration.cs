@@ -138,6 +138,12 @@ namespace Jellyfin.Plugin.Federation.Configuration
         /// </summary>
         public bool ShowFederatedCloudBadges { get; set; } = false;
 
+        /// <summary>Use the standard Jellyfin library and player layout. Existing installs retain their presentation.</summary>
+        public bool UseJellyfinLayout { get; set; }
+
+        /// <summary>Let Jellyfin's installed TMDb provider look up missing movie posters. Requires explicit consent.</summary>
+        public bool EnableTmdbCovers { get; set; }
+
         /// <summary>Opt-in web player preview with prepared adaptive source handoff.</summary>
         public bool EnableAdaptivePlayback { get; set; } = false;
 

@@ -160,7 +160,12 @@ namespace Jellyfin.Plugin.Federation.Services
             // TV platforms (Tizen/webOS/Orsay/OperaTV/EdgeUWP) refusing to direct-play a
             // remote source; leaving it unset costs correctness only for those, in
             // exchange for playback actually working everywhere else.
-            var streamUrl = ResolvePlaybackUrl(entry);
+            // Choose one file for this materialization. Re-ranking between
+            // fields could stamp a path, runtime, and source ID from different
+            // copies if an owner's availability changes during the operation.
+            var primary = GetPlaybackSource(entry);
+            var media = MediaForSource(entry, primary);
+            var streamUrl = ResolvePlaybackUrl(entry, primary);
             if (streamUrl != null)
             {
                 item.Path = streamUrl;
@@ -178,11 +183,11 @@ namespace Jellyfin.Plugin.Federation.Services
             //
             // Static paths identify one exact source. A sibling's tracks/container
             // must never describe its bytes, even when both files are Matroska.
-            if (IsStreamableType(entry.ItemType) && GetPlaybackSource(entry) is { } primaryForContainer
-                && GetServer(primaryForContainer.ServerId) is { Enabled: true }
-                && !string.IsNullOrEmpty(primaryForContainer.Container ?? entry.Metadata.Container))
+            if (IsStreamableType(entry.ItemType) && primary != null
+                && GetServer(primary.ServerId) is { Enabled: true }
+                && !string.IsNullOrEmpty(media.Container))
             {
-                item.Container = primaryForContainer.Container ?? entry.Metadata.Container;
+                item.Container = media.Container;
             }
 
             item.Overview = entry.Metadata.Overview;
@@ -190,8 +195,8 @@ namespace Jellyfin.Plugin.Federation.Services
             item.PremiereDate = entry.Metadata.PremiereDate;
             item.CommunityRating = entry.Metadata.CommunityRating;
             item.OfficialRating = entry.Metadata.OfficialRating;
-            item.RunTimeTicks = GetPlaybackSource(entry)?.RunTimeTicks ?? entry.Metadata.RunTimeTicks;
-            item.Size = GetPlaybackSource(entry)?.Size;
+            item.RunTimeTicks = IsStreamableType(entry.ItemType) ? media.Runtime : entry.Metadata.RunTimeTicks;
+            item.Size = primary?.Size;
             item.Studios = entry.Metadata.Studios ?? Array.Empty<string>();
             item.Genres = entry.Metadata.Genres ?? Array.Empty<string>();
 
@@ -205,8 +210,8 @@ namespace Jellyfin.Plugin.Federation.Services
             string? sourceServerName = null;
             try
             {
-                sourceServerName = GetPlaybackSource(entry) is { } primarySource
-                    ? GetServer(primarySource.ServerId)?.Name
+                sourceServerName = primary != null
+                    ? GetServer(primary.ServerId)?.Name
                     : null;
             }
             catch (Exception ex)
@@ -317,7 +322,6 @@ namespace Jellyfin.Plugin.Federation.Services
             // providers, and FederationItemPersistenceService's dedup check).
             item.ProviderIds["FederationKey"] = entry.Key;
 
-            var primary = GetPlaybackSource(entry);
             if (primary != null)
             {
                 item.ProviderIds["FederationSource"] = primary.ServerId;
@@ -401,7 +405,12 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public RemoteServer? GetServer(string serverId)
         {
-            return Plugin.Instance?.Configuration?.RemoteServers?.Find(s => s.Id == serverId);
+            if (Plugin.Instance?.Configuration?.RemoteServers is { } servers)
+            {
+                foreach (var server in servers)
+                    if (server.Id == serverId) return server;
+            }
+            return null;
         }
 
         /// <summary>
@@ -413,10 +422,22 @@ namespace Jellyfin.Plugin.Federation.Services
 
         /// <summary>Source whose bytes and persisted playback metadata must agree.</summary>
         internal FederatedSource? GetPlaybackSource(FederatedCacheEntry entry)
-            => FederationItemPersistenceService.FirstEnabledSource(
-                entry,
-                Plugin.Instance?.Configuration,
-                FederationItemPersistenceService.ResolveOfflineServerIds(Plugin.Instance?.Configuration));
+        {
+            var config = Plugin.Instance?.Configuration;
+            if (entry.SingleSource() is { } only && config?.RemoteServers is { } servers)
+            {
+                // A single copy only needs the status of its own server.
+                foreach (var server in servers)
+                {
+                    if (!string.Equals(server.Id, only.ServerId, StringComparison.OrdinalIgnoreCase)) continue;
+                    return server.Enabled && FederationItemPersistenceService.AvailabilityOverride?.IsOffline(server.Id) != true
+                        ? only : null;
+                }
+                return null;
+            }
+            return FederationItemPersistenceService.FirstEnabledSource(entry, config,
+                FederationItemPersistenceService.ResolveOfflineServerIds(config));
+        }
 
         /// <summary>
         /// Resolves the stream URL for an entry's primary source, or null when the
@@ -427,7 +448,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// playback time (it has an HTTP request context to resolve a proxy URL from,
         /// which a background sync does not).
         /// </summary>
-        private string? ResolvePlaybackUrl(FederatedCacheEntry entry)
+        private string? ResolvePlaybackUrl(FederatedCacheEntry entry, FederatedSource? primary)
         {
             if (!IsStreamableType(entry.ItemType))
             {
@@ -436,7 +457,6 @@ namespace Jellyfin.Plugin.Federation.Services
 
             try
             {
-                var primary = GetPlaybackSource(entry);
                 return primary == null ? null : BuildStaticPath(entry, primary);
             }
             catch (Exception ex)
@@ -1047,6 +1067,20 @@ namespace Jellyfin.Plugin.Federation.Services
             return false;
         }
 
+        // The merged fields can outlive the source that supplied them. Only
+        // legacy primary records which predate per-source metadata may use
+        // them. UpdateFromRemote records an empty rating even for unrated
+        // files, so a null rating identifies a legacy record.
+        internal static (string? Container, long? Runtime, MediaStream[]? Streams) MediaForSource(
+            FederatedCacheEntry entry, FederatedSource? source)
+        {
+            if (source == null) return default;
+            var legacy = source.OfficialRating == null && ReferenceEquals(source, entry.GetPrimarySource())
+                ? entry.Metadata : null;
+            return (source.Container ?? legacy?.Container, source.RunTimeTicks ?? legacy?.RunTimeTicks,
+                source.MediaStreams ?? legacy?.MediaStreams);
+        }
+
         /// <summary>
         /// Backfills real per-stream codec/resolution/audio data onto an item that
         /// already exists (created before this was tracked, or synced before the
@@ -1059,9 +1093,30 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         public bool TryPersistMediaStreams(BaseItem item, FederatedCacheEntry entry)
         {
-            var selected = GetPlaybackSource(entry);
-            var streams = selected?.MediaStreams
-                ?? (ReferenceEquals(selected, entry.GetPrimarySource()) ? entry.Metadata.MediaStreams : null);
+            // Creation is batched. A peer can recover between choosing the
+            // item's path and saving its tracks. Match both parts of the
+            // original file identity even when one owner has several copies.
+            var server = item.GetProviderId("FederationSource");
+            if (string.IsNullOrEmpty(server) || !Guid.TryParse(item.GetProviderId("FederationRemoteId"), out var id))
+                return false;
+
+            var selected = entry.GetPrimarySource();
+            if (selected == null || selected.ServerId != server || selected.RemoteItemId != id)
+            {
+                selected = null;
+                foreach (var candidate in entry.GetSourcesSnapshot())
+                {
+                    if (candidate.ServerId != server || candidate.RemoteItemId != id) continue;
+                    selected = candidate;
+                    break;
+                }
+            }
+
+            return TryPersistSelectedStreams(item, MediaForSource(entry, selected).Streams);
+        }
+
+        internal bool TryPersistSelectedStreams(BaseItem item, MediaStream[]? streams)
+        {
             if (streams is not { Length: > 0 })
             {
                 return ClearPersistedMediaStreams(item);
@@ -1303,7 +1358,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 .ToArray();
         }
 
-        private const string ServerTagPrefix = "🌐 ";
+        internal const string ServerTagPrefix = "🌐 ";
 
         /// <summary>
         /// Extracts the source server name from a "🌐 ServerName" tag if one is present -

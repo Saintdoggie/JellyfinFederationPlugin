@@ -840,7 +840,7 @@ test('library picker merges friend sections into existing Movies and Shows', () 
   assert.equal(configPage.includes('Each library you check appears on this server as a virtual library'), false);
   assert.match(configPage, /function localDestinationName\(/);
   assert.match(configPage, /function buildAutoMappings\(\) \{[\s\S]*localDestinationName\(lib\.mediaType\)/);
-  assert.match(configPage, /meta\.push\('→ ' \+ localDestinationName\(lib\.mediaType\)\)/);
+  assert.match(configPage, /destinationPicker\(lib, idx, false\)/);
   assert.equal(configPage.includes("lib.libraryName.trim().toLowerCase() + '|' + lib.mediaType"), false);
 });
 
@@ -1615,6 +1615,8 @@ test('new-friend prompt saves what to share and what to receive', async () => {
     function saveConfiguration() { state.saved += 1; }
     function saveLibraries() { state.saved += 1; }
     function loadConfiguration() { state.loaded += 1; }
+    function setLibrariesDirty(dirty) { librariesDirty = dirty; state.dirty = dirty; }
+    function renderPicker() { state.redrawn = true; }
     function showNextOnboarding() { state.next += 1; }
     ${source}
     return finishOnboarding;
@@ -1636,6 +1638,7 @@ test('new-friend prompt saves what to share and what to receive', async () => {
   assert.deepEqual(calls[0].body, { SharingRevision: 'opened', ShareAll: false, FolderIds: ['movies'], ExcludedItemIds: ['x'] });
   assert.equal(pickerLibs[0].selected, true);
   assert.equal(pickerLibs[1].selected, false);
+  assert.ok(state.dirty && state.redrawn);
   assert.equal(state.saved, 1);
   assert.equal(state.next, 1);
 
@@ -3918,4 +3921,49 @@ test('stored startup session recovers when Jellyfin briefly signs out before res
     await settleMany();
     assert.equal(catalogCalls, 2);
   } finally { dom.window.close(); }
+});
+
+test('standard Jellyfin layout resets an active source filter and preserves the combined grid on refresh', async t => {
+  const { dom, intervals, getItemsCalls } = makeLibraryWindow();
+  t.after(() => dom.window.close());
+  const w = dom.window;
+  const q = sel => w.document.querySelector(sel);
+  await settle(); await settle();
+  assert.ok(q('.federation-origin-filter'));
+  w.sessionStorage.setItem('federation-origin-filter', 'local');
+  const settings = intervals.find(fn => fn.name === 'refreshClientSettings');
+  const request = w.fetch;
+  let enabled = true;
+  w.fetch = (url, options) => String(url).includes('ClientSettings')
+    ? Promise.resolve(Response.json({ useJellyfinLayout: enabled, showFederatedCloudBadges:true }))
+    : request(url, options);
+  await settings();
+  await settle(); await settle();
+  assert.equal(w.sessionStorage.getItem('federation-origin-filter'), 'all');
+  assert.equal(q('.federation-origin-filter,.federation-badge-corner,.federation-origin-hidden'), null);
+  await w.ApiClient.getItems('user', { ParentId:localItemId });
+  assert.equal(getItemsCalls.at(-1).ExcludeItemTags, undefined);
+  assert.equal(w.document.querySelectorAll('.card').length, 2);
+  enabled = false;
+  await settings();
+  await settle(); await settle();
+  assert.ok(q('.federation-origin-filter'));
+});
+
+test('standard layout hides the detail chip and cloud even with both enabled separately', async t => {
+  const { dom, intervals } = makeWindow(false);
+  t.after(() => dom.window.close());
+  await settle(); await settle();
+  const w = dom.window;
+  assert.ok(w.document.querySelector('.federation-source-tag'));
+  w.fetch = async () => Response.json({ useJellyfinLayout:true, showFederatedCloudBadges:true });
+  const refresh = intervals.find(fn => fn.name === 'refreshClientSettings');
+  await refresh();
+  await settle(); await settle();
+  assert.equal(w.document.querySelector('.federation-source-tag,.federation-badge-corner'), null);
+  w.fetch = async () => new Response('', { status:503 });
+  await refresh();
+  w.dispatchEvent(new w.Event('hashchange'));
+  await settle(); await settle();
+  assert.equal(w.document.querySelector('.federation-source-tag,.federation-badge-corner'), null);
 });

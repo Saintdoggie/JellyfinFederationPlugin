@@ -958,6 +958,7 @@
   var federatedIds = new Map();
   var unavailableIds = new Set();
   var currentUserIsAdmin = false;
+  var useJellyfinLayout = false;
   var showFederatedCloudBadges = false;
   var clientSettingsLoaded = false;
 
@@ -1132,30 +1133,43 @@
   function refreshClientSettings() {
     var epoch = sessionEpoch;
     function current() { return epoch === sessionEpoch && sessionToken === (getToken() || ''); }
-    return federationFetch('/Plugins/Federation/ClientSettings', { credentials: 'same-origin' })
-      .then(function (res) { return res.ok ? res.json() : {}; })
+    return federationFetch('/Plugins/Federation/ClientSettings', { credentials: 'same-origin', cache: 'no-store' })
+      .then(function (res) { if (!res.ok) { throw new Error('Settings unavailable'); } return res.json(); })
       .then(function (settings) {
         if (!current()) { return; }
         var wasLoaded = clientSettingsLoaded;
         var previousValue = showFederatedCloudBadges;
-        showFederatedCloudBadges = settings.showFederatedCloudBadges === true;
-        loadingOverlayEnabled = settings.loadingOverlay !== false;
-        playbackServerLabelEnabled = settings.playbackServerLabel !== false;
+        var layoutChanged = useJellyfinLayout !== (settings.useJellyfinLayout === true);
+        if (layoutChanged && settings.useJellyfinLayout) {
+          // A hidden source tab must never narrow the standard Jellyfin list.
+          var reset = getOriginFilter() !== 'all';
+          setOriginFilter('all');
+          useJellyfinLayout = true;
+          if (reset && sessionToken) { reloadLibraryItems(); }
+          [friendLatest, friendPopular, friendFavorites].forEach(clearFriendRows);
+          document.querySelectorAll('.federation-source-tag,.federation-origin-filter').forEach(function (el) { el.remove(); });
+        } else {
+          useJellyfinLayout = settings.useJellyfinLayout === true;
+        }
+        showFederatedCloudBadges = !useJellyfinLayout && settings.showFederatedCloudBadges === true;
+        loadingOverlayEnabled = !useJellyfinLayout && settings.loadingOverlay !== false;
+        playbackServerLabelEnabled = !useJellyfinLayout && settings.playbackServerLabel !== false;
+        if (!loadingOverlayEnabled) { stopLoadingOverlay(); }
         if (!playbackServerLabelEnabled) {
           hideServerLabel();
         }
 
         clientSettingsLoaded = true;
 
-        if (wasLoaded && previousValue !== showFederatedCloudBadges) {
+        if (layoutChanged || (wasLoaded && previousValue !== showFederatedCloudBadges)) {
           allCardsDirty = true;
           scheduleScan();
         }
       })
       .catch(function () {
         if (!current()) { return; }
-        // The privacy-preserving default is also the visual default: no cloud.
-        showFederatedCloudBadges = false;
+        // Keep the last good settings when a refresh fails.
+        if (!clientSettingsLoaded) { showFederatedCloudBadges = false; }
       })
       .then(function () { if (current()) { clientSettingsLoaded = true; } });
   }
@@ -2227,7 +2241,7 @@
     if (federatedIds.has(id)) {
       currentItemId = rawId;
       currentItemIsFederated = true;
-      injectSourceTag(rawId, federatedIds.get(id));
+      if (!useJellyfinLayout) { injectSourceTag(rawId, federatedIds.get(id)); }
       bindMoreCommandsMenu();
       return;
     }
@@ -2263,6 +2277,7 @@
   var ORIGIN_OTHER = 'Other servers';
 
   function getOriginFilter() {
+    if (useJellyfinLayout) { return 'all'; }
     try {
       return sessionStorage.getItem(ORIGIN_STORAGE_KEY) || 'all';
     } catch (e) {
@@ -2381,7 +2396,28 @@
     return /^#!?\/(home|search|movies|tv|list|music)(\.html)?(?=[?\/#]|$)/i.test(window.location.hash || '');
   }
 
+  // With no overlays, offline cards, or admin actions, leave the grid
+  // entirely to Jellyfin. Remove any decorations from a previous mode once.
+  function standardGrid() {
+    return useJellyfinLayout && !currentUserIsAdmin && !unavailableIds.size && !activeDownloadsByItem.size;
+  }
+
   function applyOriginVisibility() {
+    if (standardGrid()) {
+      if (allCardsDirty || lastOrigin !== 'all') {
+        document.querySelectorAll('.federation-origin-hidden').forEach(function (el) { el.classList.remove('federation-origin-hidden'); });
+        document.querySelectorAll('.federation-badge-corner,.federation-download-ring,.federation-origin-empty').forEach(function (el) { el.remove(); });
+        document.querySelectorAll('[data-federation-badge]').forEach(function (el) {
+          el.removeAttribute('data-federation-badge');
+          delete el.__fedCard;
+        });
+      }
+      lastOrigin = 'all';
+      allCardsDirty = false;
+      dirtyCards.clear();
+      dirtyContainers.clear();
+      return;
+    }
     // Read the route and session storage once for the whole grid. Server
     // tabs already contain local titles with other copies on that server.
     var mode = originFilterActive() ? getOriginFilter() : 'all';
@@ -2746,6 +2782,7 @@
   }
 
   function renderOriginFilter() {
+    if (useJellyfinLayout) { applyOriginVisibility(); return; }
     hookOriginQueries();
     var page = originHostPage();
     document.querySelectorAll('.federation-origin-filter').forEach(function (bar) {
@@ -3630,16 +3667,17 @@
       return;
     }
     var refresh = contextChanged();
+    var passive = standardGrid();
     records.forEach(function (record) {
       var parent = record.target;
       if (record.type === 'attributes') {
         if (parent.classList.contains('card') || parent.classList.contains('listItem')) {
-          if (record.attributeName === 'data-id' || !parent.__fedCard) { dirtyCards.add(parent); }
+          if (!passive && (record.attributeName === 'data-id' || !parent.__fedCard)) { dirtyCards.add(parent); }
         } else if (parent.matches('.page,.pageTabContent,.playerStats,#homeTab,#favoritesTab')) { refresh = true; }
         return;
       }
-      if (parent.classList.contains('itemsContainer') && record.removedNodes.length) { dirtyContainers.add(parent); }
-      if (record.removedNodes.length && parent.matches('.cardImageContainer,.listItemImage')) {
+      if (!passive && parent.classList.contains('itemsContainer') && record.removedNodes.length) { dirtyContainers.add(parent); }
+      if (!passive && record.removedNodes.length && parent.matches('.cardImageContainer,.listItemImage')) {
         // The web client can repaint the inside of existing artwork.
         var repainted = parent.closest(CARD_SELECTOR);
         if (repainted) { dirtyCards.add(repainted); }
@@ -3647,11 +3685,11 @@
       if (parent.closest('.trackSelections,.playerStats-stats,.syncPlayGroupMenu')) { refresh = true; }
       record.addedNodes.forEach(function (node) {
         if (node.nodeType !== 1) { return; }
-        if (node.matches(CARD_SELECTOR)) { dirtyCards.add(node); return; }
-        if (node.classList.contains('itemsContainer')) { dirtyContainers.add(node); }
-        if (node.childElementCount) { node.querySelectorAll(gridParts).forEach(collectNode); }
+        if (node.matches(CARD_SELECTOR)) { if (!passive) { dirtyCards.add(node); } return; }
+        if (!passive && node.classList.contains('itemsContainer')) { dirtyContainers.add(node); }
+        if (!passive && node.childElementCount) { node.querySelectorAll(gridParts).forEach(collectNode); }
         if (!refresh && (node.matches(pageParts) || (node.childElementCount && node.querySelector(pageParts)))) { refresh = true; }
-        if (node.matches('.cardImageContainer,.listItemImage') || (node.childElementCount && node.querySelector('.cardImageContainer,.listItemImage'))) {
+        if (!passive && (node.matches('.cardImageContainer,.listItemImage') || (node.childElementCount && node.querySelector('.cardImageContainer,.listItemImage')))) {
           var card = parent.closest(CARD_SELECTOR);
           if (card) { dirtyCards.add(card); }
         }
@@ -3924,6 +3962,7 @@
   // Both feeds use metadata authorized by the local server. Bind each reply
   // to this account and source tab, even if the client ignores cancellation.
   function renderFriendRows(feed) {
+    if (!clientSettingsLoaded || useJellyfinLayout) { return; }
     var tab = document.getElementById(feed.tab);
     if (!tab) { return; }
     var user = currentUserId();
@@ -4915,6 +4954,7 @@
     activeDownloadsByItem.clear();
     if (sessionToken && token !== sessionToken) { setOriginFilter('all'); }
     sessionToken = '';
+    useJellyfinLayout = false;
     showFederatedCloudBadges = false;
     playbackServerLabelEnabled = false;
     clientSettingsLoaded = !token;

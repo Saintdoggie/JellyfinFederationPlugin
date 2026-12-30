@@ -2,6 +2,14 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 2.3.0 · Posters, library destinations and the Jellyfin layout
+
+- [x] Keep artwork-only matches separate from media identity, source selection and watch progress. Test unknown IDs, noisy names, aliases, conflicting years, numbered sequels, ambiguous results, hidden donors, revocation and manual replacements.
+- [x] Use one selected file for path, container, runtime, size and persisted tracks. Keep the original owner when a higher-priority copy comes online during a batch.
+- [x] Give the first connection and Libraries a destination picker. Keep separate compatible folders across a settings round trip. Preserve drafts after a failed library save.
+- [x] Keep existing installs on their current layout. Test standard Jellyfin Web at desktop and mobile widths, including a return to the source tabs.
+- [ ] Check the display of tags and the native picker on physical TV and phone apps. Compare multilingual poster coverage across additional library languages. External cover lookup stays opt-in.
+
 ## 2.2.0 · Library browsing and friendship lifecycle
 
 - [x] Include the primary owner in the built-in version list alongside Auto. Check both manual selections and named seek ranges.

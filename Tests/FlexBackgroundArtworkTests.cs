@@ -301,6 +301,21 @@ public sealed class FlexBackgroundArtworkTests : IDisposable
         Assert.True(await flex);
     }
 
+    [Fact]
+    public async Task KnownWideFrameSkipsTheAccountDetailRequestAndPacingGate()
+    {
+        var (item, entry) = AddFlexItem();
+        entry.SingleSource()!.PrimaryImageAspectRatio = 16d / 9;
+        var service = CreateService();
+        Assert.True(await service.SyncPrimaryImageAsync(item, entry, new MoviePosterIndex([entry]), default));
+        VerifyFlexAttempts(entry, Times.Never());
+        Assert.Equal("placeholder:1", item.GetProviderId(FederationArtworkService.PrimaryImageTagProviderId));
+        entry.SingleSource()!.PrimaryImageAspectRatio = 0.67;
+        SetupFlex(entry).ReturnsAsync(PosterResponse());
+        Assert.True(await service.SyncPrimaryImageAsync(item, entry, default));
+        VerifyFlexAttempts(entry, Times.Once());
+    }
+
     private FederationArtworkService CreateService(TimeProvider? clock = null, IExternalCatalogProvider? otherProvider = null)
         => new(NullLogger<FederationArtworkService>.Instance, _manager,
             new ExternalCatalogRegistry(otherProvider == null ? new[] { _flex.Object } : new[] { _flex.Object, otherProvider }),

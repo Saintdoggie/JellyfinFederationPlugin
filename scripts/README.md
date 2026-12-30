@@ -1,5 +1,17 @@
 # Repeatable validation and pushes
 
+## Poster repair and the standard layout
+
+With a normal Release build, ffmpeg, Podman and a local Jellyfin 12.4 image, run these checks separately. The layout check also needs Python Playwright and Chromium.
+
+```sh
+export JELLYFIN_TEST_IMAGE=docker.io/jellyfin/jellyfin:12.4
+python3 scripts/federation_cover_smoke.py
+python3 scripts/federation_layout_smoke.py
+```
+
+Both use disposable servers on an isolated network. The first compares actual image bytes after repairing a noisy movie title, skipping a sequel and uploading a manual replacement. The second changes the layout through the dashboard, checks the viewer’s library and movie details, then saves a destination and verifies the result after a restart. Neither enables online searches.
+
 ## Flex login smoke test
 
 Run `JELLYFIN_TEST_IMAGE=docker.io/jellyfin/jellyfin:12.4 python3 scripts/federation_flex_smoke.py`

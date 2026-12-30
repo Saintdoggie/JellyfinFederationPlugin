@@ -91,6 +91,55 @@ public sealed class FederationBrowseItemsTests : IDisposable
         await _downloads.OnResultExecutionAsync(context, Next);
     }
 
+    [Fact]
+    public async Task StandardLayoutOnlyFiltersViewerPresentationAndKeepsSelections()
+    {
+        _plugin.Configuration.UseJellyfinLayout = true;
+        var first = Card();
+        string[] tags = ["Federated", "Drama", "🌐 Origin", "federation-hidden-abcd"];
+        first.Tags = tags;
+        _items[first.Id].Tags = tags;
+        await Run(new[] { first });
+        Assert.Equal(new[] { "Drama" }, first.Tags);
+        Assert.Same(tags, _items[first.Id].Tags);
+        Assert.Equal(new[] { "Auto", "ORIGIN", "BACKUP" }, first.MediaSources!.Select(x => x.Name));
+        _backup.Enabled = false;
+        first.Tags = tags;
+        await Run(first);
+        Assert.Equal(new[] { "Drama" }, first.Tags);
+        Assert.Equal("ORIGIN", Assert.Single(first.MediaSources!).Name);
+        _cache.PruneServerSources("Movies", _backup.Id, []);
+        await Run(first);
+        Assert.Equal("Original", Assert.Single(first.MediaSources!).Name);
+        _viewer.SetPermission(PermissionKind.IsAdministrator, true);
+        first.Tags = tags;
+        await Run(first);
+        Assert.Same(tags, first.Tags);
+    }
+
+    [Fact]
+    public async Task StandardLayoutCleansTagOnlyResponsesWithoutTouchingLocalOrVersionData()
+    {
+        _plugin.Configuration.UseJellyfinLayout = true;
+        _plugin.Configuration.EnableDedup = false;
+        var group = Enumerable.Range(0, 504).Select(_ => Card(false)).ToArray();
+        var local = group[^1];
+        _items[local.Id].ProviderIds.Clear();
+        string[] tags = ["Federated", "Drama", "🌐 Origin"];
+        foreach (var card in group) { card.Tags = tags; card.MediaSourceCount = 7; }
+        await Run(group);
+        Assert.All(group[..^1], card => Assert.Equal(new[] { "Drama" }, card.Tags));
+        Assert.All(group, card => Assert.Equal(7, card.MediaSourceCount));
+        Assert.Same(tags, local.Tags);
+        Assert.All(_queries, ids => Assert.InRange(ids.Length, 1, FederationBrowseItems.BatchSize));
+        var show = Card(false);
+        show.Type = BaseItemKind.Series;
+        show.Tags = tags;
+        await Run(show);
+        Assert.Equal(new[] { "Drama" }, show.Tags);
+        Assert.Null(show.MediaSources);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

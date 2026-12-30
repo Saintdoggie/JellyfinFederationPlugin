@@ -135,6 +135,9 @@ public class FederationStreamPathTests : IDisposable
         try
         {
             var item = _manager.MaterializeItem(entry);
+            // The first owner's availability can change while Jellyfin
+            // creates the database tier, before its streams can be saved.
+            availability.RecordResult(primary, true, null);
             _manager.TryPersistMediaStreams(item, entry);
             Assert.Contains($"serverId=serverB&itemId={liveId:N}", item.Path);
             Assert.DoesNotContain("auto=true", item.Path);
@@ -142,12 +145,81 @@ public class FederationStreamPathTests : IDisposable
             Assert.Equal("serverB", item.GetProviderId("FederationSource"));
             Assert.Equal("Online copy", FederationLibraryManager.GetServerNameFromTags(item.Tags));
             _mediaStreamRepository.Verify(r => r.SaveMediaStreams(item.Id, It.Is<IReadOnlyList<MediaStream>>(streams => streams.Single().Index == 1 && streams.Single().Codec == "aac"), It.IsAny<CancellationToken>()), Times.Once);
-            availability.RecordResult(primary, true, null);
             var recovered = _manager.MaterializeItem(entry);
             Assert.Contains($"serverId=serverA&itemId={oldId:N}", recovered.Path);
             Assert.Equal(100, recovered.RunTimeTicks);
         }
         finally { FederationItemPersistenceService.AvailabilityOverride = null; }
+    }
+
+    [Fact]
+    public void TracksFollowTheExactStampedFileWhenOneServerHasTwoCopies()
+    {
+        var owner = AddServer();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var entry = _cache.UpsertByProviderId("Movies", "imdb", "tt-two", new BaseItemDto
+        {
+            Name = "Movie", Container = "mp4", MediaStreams = [new MediaStream { Index = 3, Codec = "aac" }]
+        }, owner.Id, first, 0, "Movie");
+        var item = _manager.MaterializeItem(entry);
+        var updated = _cache.UpsertByProviderId("Movies", "imdb", "tt-two", new BaseItemDto
+        {
+            Name = "Movie", Container = "mkv", MediaStreams = [new MediaStream { Index = 5, Codec = "truehd" }]
+        }, owner.Id, second, -1, "Movie");
+
+        Assert.Same(entry, updated);
+        Assert.Equal(second, entry.GetPrimarySource()!.RemoteItemId);
+        Assert.Contains($"itemId={first:N}", item.Path);
+        Assert.True(_manager.TryPersistMediaStreams(item, entry));
+        _mediaStreamRepository.Verify(r => r.SaveMediaStreams(item.Id,
+            It.Is<IReadOnlyList<MediaStream>>(rows => rows.Single().Index == 3 && rows.Single().Codec == "aac"),
+            It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SparseFallbackCannotInheritAnotherFilesFormatDurationOrTracks(bool prune)
+    {
+        var owner = AddServer();
+        var fallback = new RemoteServer { Id = "sibling", Name = "Sibling", Enabled = true, ApiKey = "key", Url = "https://sibling.example" };
+        _plugin.Configuration.RemoteServers.Add(fallback);
+        var entry = _cache.UpsertByProviderId("Movies", "imdb", "tt-sparse", new BaseItemDto
+        {
+            Name = "Movie", Container = "mkv", RunTimeTicks = 200,
+            MediaStreams = [new MediaStream { Index = 1, Codec = "truehd" }]
+        }, owner.Id, Guid.NewGuid(), 0, "Movie");
+        var live = Guid.NewGuid();
+        _cache.UpsertByProviderId("Movies", "imdb", "tt-sparse", new BaseItemDto { Name = "Movie" },
+            fallback.Id, live, 1, "Movie");
+        if (prune) _cache.PruneServerSources("Movies", owner.Id, []);
+        else owner.Enabled = false;
+
+        var item = _manager.MaterializeItem(entry);
+        Assert.Contains($"serverId=sibling&itemId={live:N}", item.Path);
+        Assert.True(string.IsNullOrEmpty(item.Container));
+        Assert.Null(item.RunTimeTicks);
+        _manager.TryPersistMediaStreams(item, entry);
+        _mediaStreamRepository.Verify(r => r.SaveMediaStreams(item.Id,
+            It.Is<IReadOnlyList<MediaStream>>(rows => rows.Count == 0), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public void LegacyPrimaryStillUsesTheCachedMediaFieldsWhenPerFileFieldsAreAbsent()
+    {
+        AddServer();
+        var entry = AddEntry("Movie", Guid.NewGuid());
+        entry.GetPrimarySource()!.OfficialRating = null;
+        entry.Metadata.Container = "mp4";
+        entry.Metadata.RunTimeTicks = 300;
+        entry.Metadata.MediaStreams = [new MediaStream { Index = 0, Codec = "h264" }];
+        var item = _manager.MaterializeItem(entry);
+        Assert.Equal("mp4", item.Container);
+        Assert.Equal(300, item.RunTimeTicks);
+        Assert.True(_manager.TryPersistMediaStreams(item, entry));
+        _mediaStreamRepository.Verify(r => r.SaveMediaStreams(item.Id,
+            It.Is<IReadOnlyList<MediaStream>>(rows => rows.Single().Codec == "h264"), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     private RemoteServer AddServer(StreamingMode mode = StreamingMode.Direct)

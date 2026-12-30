@@ -726,6 +726,33 @@ public sealed class LinkedServerServiceTests
         Assert.Equal(0, await service.ApplyAsync(linked, [c], CancellationToken.None));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LinkRefreshRespectsAnExistingSecondDestination(bool enabled)
+    {
+        using var plugin = new RealPluginInstance();
+        var config = plugin.Configuration;
+        config.LocalFederationId = "self";
+        var linked = Friend("Linked");
+        linked.Linked = true;
+        config.RemoteServers.Add(linked);
+        var (service, _) = NewService();
+        var friend = new LinkedFriend
+        {
+            FederationId = "fed-c", Name = "C", Url = "https://friend.example", Key = FederationTokenAuth.GenerateToken(),
+            Libraries = [new LinkedLibrary { Id = "films", Name = "Films", MediaType = "Movie" }]
+        };
+        await service.ApplyAsync(linked, [friend], CancellationToken.None);
+        var selected = Assert.Single(config.LibraryMappings);
+        selected.LocalLibraryName = "Family";
+        selected.Enabled = enabled;
+        config.LibraryMappings.Insert(0, new LibraryMapping { LocalLibraryName = "Movies", Enabled = true, AutoManaged = true, MediaType = "Movie" });
+        await service.ApplyAsync(linked, [friend], CancellationToken.None);
+        Assert.Empty(config.LibraryMappings[0].RemoteLibrarySources);
+        Assert.Equal("films", Assert.Single(selected.RemoteLibrarySources).RemoteLibraryId);
+    }
+
     [Fact]
     public async Task Import_AddsUpdatesAndRemovesFriendsThroughTheLink_DirectFriendsWin()
     {
