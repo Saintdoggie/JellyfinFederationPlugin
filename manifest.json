@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "2.4.0.0",
+        "changelog": "Retry an offline friend without losing other library choices. Repair covers from bracketed IDs and more release labels, with a poster summary under Libraries. Faster first imports batch image permissions. Jellyfin Web downloads a smaller catalog and defers background updates.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-30T20:59:13Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/2.4.0/Jellyfin.Federation.zip",
+        "checksum": "98fc6bd15b901e1f1978d7432b7b5fcc"
+      },
+      {
         "version": "2.3.0.0",
         "changelog": "Use the standard Jellyfin layout, choose a local library for each incoming source, and repair missing posters during sync. Covers can match messy filenames without changing playback or history. Optional TMDb searches start off. Faster checks for unchanged artwork and large catalogs, plus fixes for track selection and setup retries.",
         "targetAbi": "12.0.0.0",
@@ -825,6 +833,14 @@
     "owner": "Angablade",
     "category": "General",
     "versions": [
+      {
+        "version": "2.4.0.0",
+        "changelog": "Optional Plex integration for Federation 2.4.0.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-30T20:59:13Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/2.4.0/Jellyfin.FederationPlex.zip",
+        "checksum": "5652bafcd4e7079c42c71248ddefdb98"
+      },
       {
         "version": "2.3.0.0",
         "changelog": "Optional Plex integration for Federation 2.3.0.",

@@ -12,6 +12,24 @@ namespace Jellyfin.Plugin.Federation.Tests;
 public sealed class CatalogProjectionTests
 {
     [Fact]
+    public void GroupedCatalogPreservesFinalLabelsAndOfflineMembershipAndHasASeparateValidator()
+    {
+        var ids = Enumerable.Range(0, 4).Select(_ => Guid.NewGuid().ToString("N")).ToArray();
+        var labels = new Dictionary<string, string> { [ids[0]] = "Home", [ids[1]] = "home", [ids[2]] = "Home" };
+        var catalog = new CatalogProjection.Snapshot(labels, [ids[3]], true, false, 1, "old");
+        using var stop = new System.Threading.CancellationTokenSource();
+        stop.Cancel();
+        Assert.Throws<OperationCanceledException>(() => catalog.Groups(stop.Token));
+        var groups = catalog.Groups(default);
+        Assert.Same(groups, catalog.Groups(default));
+        Assert.NotEqual(catalog.GroupedTag, catalog.Tag);
+        Assert.Equal(2, groups.Length);
+        Assert.Equal(new[] { ids[0], ids[2] }, groups.Single(g => g.Label == "Home").Ids);
+        Assert.Equal(ids[1], Assert.Single(groups.Single(g => g.Label == "home").Ids));
+        Assert.DoesNotContain(ids[3], groups.SelectMany(g => g.Ids));
+    }
+
+    [Fact]
     public void WarmPollSeesNewSourcesRemapsPruningAndSameSizeReplacements()
     {
         var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);

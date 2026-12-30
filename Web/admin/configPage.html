@@ -229,6 +229,12 @@
                 #fedNextStep:not([hidden]) { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.4em 1em; margin-bottom:.8em; padding:.5em 1em; border-radius:.65em; background:var(--fed-input-bg); }
                 #fedNextStep #fedNextButton { color:var(--fed-accent); margin:0; font-weight:600; }
                 #fedNextStep #fedNextHint { flex:1 1 14em; line-height:1.45; }
+                #fedCoverStatus { margin:1em 0 0; padding-block-start:.8em; border-block-start:1px solid var(--fed-border-soft); }
+                #fedCoverStatus summary { cursor:pointer; font-weight:600; }
+                #fedCoverRows > div { display:flex; flex-wrap:wrap; gap:.35em 1em; align-items:baseline; padding-block:.7em; border-block-end:1px solid var(--fed-border-soft); }
+                #fedCoverRows strong { flex:1 1 10em; min-width:0; overflow-wrap:anywhere; }
+                #fedCoverRows span { font-variant-numeric:tabular-nums; color:var(--fed-secondary); }
+                #fedCoverStatus button { margin:0; white-space:normal; }
                 #fedSyncStatusList .fed-syncrow, #fedSyncStatusList .fed-syncrow-head > span { min-width:0; overflow-wrap:anywhere; }
                 #fedSyncStatusList .fed-syncstate { white-space:normal; }
                 #fedSyncStatusList .fed-sync-tools { display:flex; align-items:center; flex-wrap:wrap; gap:.3em .55em; margin-block:.55em; }
@@ -293,6 +299,11 @@
                 #fedPickerTools button { margin:0; font-size:.9em; }
                 #fedPickerList .fed-libgroup + .fed-libgroup { border-top:1px solid var(--fed-border-soft); padding-top:1em; }
                 #fedPickerList .fed-libgroup { overflow-wrap:anywhere; }
+                #fedPickerList .fed-picker-repair { display:flex; align-items:center; gap:.4em 1em; flex-wrap:wrap; margin-block:.7em; padding:.7em 1em; background:var(--fed-input-bg); border-radius:.5em; }
+                #fedPickerList .fed-picker-repair > div { flex:1 1 15em; min-width:0; overflow-wrap:anywhere; }
+                #fedPickerList .fed-picker-repair strong { color:var(--fed-warn-text); }
+                #fedPickerList .fed-picker-repair button { margin:0; }
+                #fedPickerRetryStatus:not(:empty) { margin-block:.6em; overflow-wrap:anywhere; }
                 #fedPickerList .fed-librow { gap:.3em .7em; padding:.6em; }
                 #fedPickerList .fed-librow > .fed-library-name { flex:1 1 10em; }
                 #fedPickerList .fed-librow .fed-libmeta { opacity:.8; }
@@ -1240,6 +1251,7 @@
                             <button type="button" class="emby-button raised" data-fed-action="picker-match" id="fedMatchButton" aria-describedby="fedMatchTitle">Select matches</button>
                         </div>
                         <div id="fedMatchNotice" role="status"></div>
+                        <div id="fedPickerRetryStatus" class="fed-hint" role="status" aria-live="polite"></div>
                         <div id="fedPickerList"></div>
                     </div>
 
@@ -1253,6 +1265,12 @@
                         <h4 class="fed-card-title">Sync status</h4>
                         <p class="fieldDescription">Sync brings in titles and artwork. The video stays on the server that owns it.</p>
                         <div id="fedSyncStatusList"><p class="fed-muted">Loading sync status…</p></div>
+                        <details id="fedCoverStatus" hidden>
+                            <summary id="fedCoverHeading">Movie and series posters</summary>
+                            <div id="fedCoverRows"></div>
+                            <p class="fieldDescription" id="fedCoverHelp"></p>
+                            <button type="button" class="emby-button button-flat" data-fed-action="cover-settings">Poster settings</button>
+                        </details>
                     </div>
 
                     <details class="fed-details" id="fedCustomMappings">
@@ -1788,6 +1806,7 @@
                     function refreshLibraryRoster(currentIds, added) {
                         var changed = seenServerIds != null && currentIds.some(function (id) { return seenServerIds.indexOf(id) < 0; });
                         if (changed) {
+                            cancelPickerRetries();
                             pickerRequest++;
                             pickerLoading = false;
                             if (!librariesDirty) { pickerLoaded = false; }
@@ -1798,6 +1817,8 @@
                         gone.forEach(function (id) { setupAfterDraft.delete(id); });
                         added.forEach(function (id) { setupAfterDraft.add(id); });
                         if (!gone.size) { return; }
+                        cancelPickerRetries();
+                        gone.forEach(function (id) { pickerIssues.delete(id); });
                         // Distinguish an actual removal from a friend that is
                         // offline or missing from a partial library response.
                         pickerRequest++;
@@ -1819,7 +1840,7 @@
                         pickerUnavailableServerIds = pickerUnavailableServerIds.filter(function (id) { return !gone.has(id); });
                         if (librariesDirty) {
                             renderMappings();
-                            if (pickerLoaded) { renderPicker([]); }
+                            if (pickerLoaded) { renderPicker(); }
                         } else {
                             pickerLoaded = false;
                         }
@@ -7586,7 +7607,8 @@
                         return defaultLocalLibraryName(mediaType);
                     }
 
-                    var pickerErrors = [];
+                    var pickerIssues = new Map();
+                    var pickerRetries = new Map();
                     var pickerRequest = 0;
                     var pickerConfigReady = false, pickerLoading = false, pickerRefreshDue = false;
                     // Getting remote libraries contacts every enabled server.
@@ -7597,128 +7619,205 @@
                             loadLibraryPicker();
                         }
                     }
+                    function cancelPickerRetries() {
+                        if (!pickerRetries.size) { return; }
+                        pickerRetries.forEach(function (request) { request.abort(); });
+                        pickerRetries.clear();
+                        var status = q('#fedPickerRetryStatus');
+                        if (status) { status.textContent = ''; }
+                        if (pickerLoaded && librariesDirty) { renderPicker(); }
+                    }
+
+                    function pickerReplies(result) {
+                        var replies = new Map();
+                        if (result && result.success === true && Array.isArray(result.servers)) {
+                            result.servers.forEach(function (row) {
+                                if (row && row.serverId) {
+                                    replies.set(row.serverId, replies.has(row.serverId) ? null : row);
+                                }
+                            });
+                        }
+                        return replies;
+                    }
+
+                    // Index the saved sources once per response, including the
+                    // intended destination of every unavailable library.
+                    function savedPickerSources() {
+                        var byServer = new Map();
+                        (currentConfig.LibraryMappings || []).forEach(function (mapping) {
+                            if (!mapping.AutoManaged) { return; }
+                            (mapping.RemoteLibrarySources || []).forEach(function (src) {
+                                if (!src || !src.ServerId) { return; }
+                                if (!byServer.has(src.ServerId)) { byServer.set(src.ServerId, new Map()); }
+                                byServer.get(src.ServerId).set(src.RemoteLibraryId, mapping);
+                            });
+                        });
+                        return byServer;
+                    }
+
+                    // A confirmed empty list is valid. A failed, missing or malformed
+                    // reply cannot discard any previously selected library.
+                    function readPickerServer(server, reply, saved, retry) {
+                        var id = server.Id;
+                        saved = saved || new Map();
+                        function unavailable(text) {
+                            if (pickerUnavailableServerIds.indexOf(id) < 0) { pickerUnavailableServerIds.push(id); }
+                            if (server.Enabled !== false) { pickerIssues.set(id, { name:server.Name || 'Friend', text:text }); }
+                        }
+                        if (server.Enabled === false) { unavailable(); return; }
+                        if (!reply || reply.error || !Array.isArray(reply.libraries)) {
+                            // Do not display exception bodies or private addresses.
+                            var reason = 'Could not load libraries. Check the connection in Friends or retry here.';
+                            if (reply && reply.error === 'Offline') { reason = 'Offline. Retry when this friend is online.'; }
+                            else if (server.Kind === 3) { reason = 'Check the Flex login in Friends, then retry.'; }
+                            else if (reply && /^Install the optional Plex add-in/.test(reply.error)) { reason = 'Install the Plex add-in, then retry.'; }
+                            unavailable(reason);
+                            return;
+                        }
+
+                        var ids = new Set();
+                        if (reply.libraries.some(function (lib) {
+                            if (!lib || typeof lib.id !== 'string' || !lib.id.trim() || typeof lib.name !== 'string'
+                                || !lib.name.trim() || ids.has(lib.id)) { return true; }
+                            ids.add(lib.id);
+                            return false;
+                        })) {
+                            unavailable('The server returned an incomplete library list. Retry to refresh it.');
+                            return;
+                        }
+
+                        var drafts = new Map();
+                        if (retry) {
+                            pickerLibs.forEach(function (lib) {
+                                if (lib.serverId === id && (lib.touched || lib.suggested)) { drafts.set(lib.libraryId, lib); }
+                            });
+                        }
+                        if (Array.from(drafts.keys()).some(function (key) { return !ids.has(key); })) {
+                            unavailable('A library you edited was missing from the reply. Your changes are still here.');
+                            return;
+                        }
+                        var rows = reply.libraries.map(function (lib) {
+                            var mapping = saved.get(lib.id);
+                            saved.delete(lib.id);
+                            return drafts.get(lib.id) || {
+                                serverId:id, serverName:reply.serverName || server.Name, libraryId:lib.id, libraryName:lib.name,
+                                collectionType:lib.collectionType,
+                                itemCount:Number.isSafeInteger(lib.itemCount) && lib.itemCount >= 0 ? lib.itemCount : null,
+                                mediaType:(mapping && mapping.MediaType) || inferMediaType(lib.collectionType) || 'Video',
+                                knownType:!!inferMediaType(lib.collectionType),
+                                destination:mapping ? mapping.LocalLibraryName : null, selected:!!mapping
+                            };
+                        });
+                        if (retry) {
+                            pickerLibs = pickerLibs.filter(function (lib) { return lib.serverId !== id; });
+                            pickerIssues.delete(id);
+                            pickerUnavailableServerIds = pickerUnavailableServerIds.filter(function (key) { return key !== id; });
+                        }
+                        rows.forEach(function (lib) { pickerLibs.push(lib); });
+                        if (rows.length && saved.size) {
+                            unavailable(saved.size === 1 ? 'One saved library is missing. Check what this friend shares.'
+                                : saved.size + ' saved libraries are missing. Check what this friend shares.');
+                        }
+                    }
+
                     function loadLibraryPicker(onLoaded) {
                         var request = ++pickerRequest;
-                        pickerLoading = false;
-                        pickerLoaded = false;
+                        cancelPickerRetries();
+                        pickerLoading = pickerLoaded = false;
+                        pickerLibs = [];
+                        pickerUnavailableServerIds = [];
+                        pickerIssues.clear();
                         q('#fedPickerTools').hidden = true;
                         q('#fedMatchPreview').hidden = true;
                         q('#fedMatchNotice').textContent = '';
-                        pickerErrors = [];
+                        q('#fedPickerRetryStatus').textContent = '';
                         var hint = q('#fedPickerHint');
                         var list = q('#fedPickerList');
-                        if (!hint || !list) {
-                            return;
-                        }
-
-                        if (!currentConfig.RemoteServers || currentConfig.RemoteServers.length === 0) {
-                            pickerLoaded = false;
-                            pickerLibs = [];
-                            pickerUnavailableServerIds = [];
+                        if (!hint || !list) { return; }
+                        list.innerHTML = '';
+                        hint.style.display = 'block';
+                        if (!currentConfig.RemoteServers || !currentConfig.RemoteServers.length) {
                             hint.textContent = 'Connect a server in Friends to see its libraries here.';
-                            hint.style.display = 'block';
-                            list.innerHTML = '';
                             return;
                         }
-
                         pickerLoading = true;
                         hint.textContent = 'Loading remote libraries…';
-                        hint.style.display = 'block';
-                        list.innerHTML = '';
                         loadLocalLibraries();
                         fedFetch('/Plugins/Federation/GetRemoteLibraries')
-                        .then(function (r) { return readJson(r); })
-                        .then(function (res) {
-                            if (request !== pickerRequest) { return; }
-                            pickerLoading = false;
-                            if (!res.success || !res.servers || res.servers.length === 0) {
-                                if (typeof onLoaded === 'function') { onLoaded(); }
-                                pickerLoaded = false;
-                                pickerUnavailableServerIds = [];
-                                // "No servers available yet" is misleading when servers
-                                // are configured but switched off - it reads as "you
-                                // haven't added one", sending people to re-add a friend
-                                // they already have.
-                                var configured = (currentConfig.RemoteServers || []).length;
-                                var enabled = (currentConfig.RemoteServers || []).filter(function (x) { return x.Enabled !== false; }).length;
-                                hint.textContent = (configured > 0 && enabled === 0)
-                                    ? 'Nothing to show: every connected friend is switched off. Re-enable one under Friends to pick their libraries.'
-                                    : 'No servers available yet.';
-                                return;
-                            }
-
-                            pickerLibs = [];
-                            pickerUnavailableServerIds = [];
-                            var errors = [];
-                            var loadedServerIds = {};
-                            res.servers.forEach(function (srv) {
-                                if (srv.error) {
-                                    errors.push(srv.serverName + ': ' + srv.error);
-                                    if (srv.serverId) {
-                                        pickerUnavailableServerIds.push(srv.serverId);
-                                    }
-                                    // Empty libraries here are a fetch failure, not
-                                    // a real empty catalog. Do not push rows that
-                                    // would uncheck this friend on the next save.
-                                    return;
-                                }
-
-                                loadedServerIds[srv.serverId] = true;
-
-                                (srv.libraries || []).forEach(function (lib) {
-                                    var selected = false;
-                                    var selectedType = null, destination = null;
-                                    (currentConfig.LibraryMappings || []).forEach(function (m) {
-                                        if (!m.AutoManaged) {
-                                            return;
-                                        }
-
-                                        (m.RemoteLibrarySources || []).forEach(function (src) {
-                                            if (src.ServerId === srv.serverId && src.RemoteLibraryId === lib.id) {
-                                                selected = true;
-                                                selectedType = m.MediaType;
-                                                destination = m.LocalLibraryName;
-                                            }
-                                        });
-                                    });
-
-                                    pickerLibs.push({
-                                        serverId: srv.serverId,
-                                        serverName: srv.serverName,
-                                        libraryId: lib.id,
-                                        libraryName: lib.name,
-                                        collectionType: lib.collectionType,
-                                        itemCount: lib.itemCount,
-                                        mediaType: selectedType || inferMediaType(lib.collectionType) || 'Video',
-                                        knownType: !!inferMediaType(lib.collectionType),
-                                        destination: destination,
-                                        selected: selected
-                                    });
+                            .then(function (r) { return readJson(r); })
+                            .catch(function () { return null; })
+                            .then(function (res) {
+                                if (request !== pickerRequest || (typeof dashboardActive === 'function' && !dashboardActive())) { return; }
+                                pickerLoading = false;
+                                var replies = pickerReplies(res);
+                                var saved = savedPickerSources();
+                                currentConfig.RemoteServers.forEach(function (server) {
+                                    readPickerServer(server, replies.get(server.Id), saved.get(server.Id), false);
                                 });
+                                pickerLoaded = true;
+                                renderPicker();
+                                if (typeof onLoaded === 'function') { onLoaded(); }
                             });
+                    }
 
-                            (currentConfig.RemoteServers || []).forEach(function (s) {
-                                if (!s || !s.Id) { return; }
-
-                                if (!loadedServerIds[s.Id] && pickerUnavailableServerIds.indexOf(s.Id) === -1) {
-                                    pickerUnavailableServerIds.push(s.Id);
+                    function retryPickerServer(button) {
+                        var id = button.dataset.id;
+                        var server = currentConfig.RemoteServers.find(function (s) { return s.Id === id && s.Enabled !== false; });
+                        if (!server || !pickerLoaded || !pickerIssues.has(id) || pickerRetries.has(id)) { return; }
+                        var request = new AbortController();
+                        var epoch = pickerRequest;
+                        pickerRetries.set(id, request);
+                        button.setAttribute('aria-disabled', 'true');
+                        button.textContent = 'Retrying…';
+                        var status = q('#fedPickerRetryStatus');
+                        status.textContent = 'Checking ' + (server.Name || 'this friend') + '…';
+                        fedFetch('/Plugins/Federation/GetRemoteLibraries?serverId=' + encodeURIComponent(id), {signal:request.signal})
+                            .then(function (r) { return readJson(r); })
+                            .catch(function () { return null; })
+                            .then(function (res) {
+                                if (pickerRetries.get(id) !== request || epoch !== pickerRequest || !dashboardActive()) { return; }
+                                pickerRetries.delete(id);
+                                var current = currentConfig.RemoteServers.find(function (s) { return s.Id === id; });
+                                if (!current || !pickerLoaded) { return; }
+                                var focused = document.activeElement;
+                                var retryFocused = focused && focused.dataset && focused.dataset.fedAction === 'picker-retry';
+                                var field = focused && ['fedPickLib', 'fedPickType', 'fedPickDest'].find(function (cls) {
+                                    return focused.classList.contains(cls);
+                                });
+                                var editing = field && pickerLibs[Number(focused.dataset.idx)];
+                                var replies = pickerReplies(res);
+                                readPickerServer(current, replies.get(id), savedPickerSources().get(id), true);
+                                renderPicker();
+                                var name = current.Name || 'Friend';
+                                status.textContent = pickerIssues.has(id) ? name + ' still needs attention.'
+                                    : name + (pickerLibs.some(function (lib) { return lib.serverId === id; })
+                                        ? ' libraries refreshed.' : ' has no shared libraries.');
+                                if (retryFocused) {
+                                    var next = q('[data-fed-action="picker-retry"][data-id="' + cssEscape(focused.dataset.id) + '"]');
+                                    (next || (pickerLibs.length ? q('#fedPickerSearch') : q('#fedLibraryPicker'))).focus();
+                                } else if (editing) {
+                                    // Another friend's reply can change row indices.
+                                    // Return to the exact field the admin was editing.
+                                    var index = pickerLibs.findIndex(function (lib) {
+                                        return lib.serverId === editing.serverId && lib.libraryId === editing.libraryId;
+                                    });
+                                    var control = q('.' + field + '[data-idx="' + index + '"]');
+                                    if (control) { control.focus({preventScroll:true}); }
                                 }
                             });
+                    }
 
-                            pickerLoaded = true;
-                            renderPicker(errors);
-                            if (typeof onLoaded === 'function') {
-                                onLoaded();
-                            }
-                        })
-                        .catch(function (e) {
-                            if (request !== pickerRequest) { return; }
-                            pickerLoading = false;
-                            pickerLoaded = false;
-                            pickerUnavailableServerIds = [];
-                            hint.textContent = 'Could not load remote libraries: ' + e.message;
-                            if (typeof onLoaded === 'function') { onLoaded(); }
+                    function pickerRepairRows() {
+                        var html = '';
+                        pickerIssues.forEach(function (issue, id) {
+                            var busy = pickerRetries.has(id);
+                            html += '<div class="fed-picker-repair"><div><strong>' + escapeHtml(issue.name)
+                                + '</strong><div>' + escapeHtml(issue.text) + ' Saved choices are kept.</div></div>'
+                                + '<button type="button" class="emby-button button-flat" data-fed-action="picker-retry" data-id="'
+                                + escapeHtml(id) + '" aria-label="Retry libraries for ' + escapeHtml(issue.name) + '"'
+                                + (busy ? ' aria-disabled="true">Retrying…' : '>Retry') + '</button></div>';
                         });
+                        return html;
                     }
 
                     // Suggestions never alter the current selection until the admin acts.
@@ -7858,33 +7957,24 @@
                             }).join('') + '</select></span>';
                     }
 
-                    function renderPicker(errors) {
-                        if (errors) { pickerErrors = errors; }
-                        errors = pickerErrors;
+                    function renderPicker() {
                         var hint = q('#fedPickerHint');
                         var list = q('#fedPickerList');
-                        if (!hint || !list) {
-                            return;
-                        }
-
+                        if (!hint || !list) { return; }
+                        var html = pickerRepairRows();
                         q('#fedPickerTools').hidden = pickerLibs.length === 0;
-                        if (pickerLibs.length === 0) {
-                            hint.textContent = (errors && errors.length)
-                                ? 'Could not reach every friend. Existing library selections were kept.'
-                                : 'No libraries found on the connected servers.';
+                        if (!pickerLibs.length) {
+                            q('#fedMatchPreview').hidden = true;
+                            hint.textContent = pickerIssues.size ? 'Could not load all libraries.'
+                                : currentConfig.RemoteServers.every(function (s) { return s.Enabled === false; })
+                                    ? 'Every connection is switched off. Enable a server in Friends to pick its libraries.'
+                                    : 'No libraries found on the connected servers.';
                             hint.style.display = 'block';
-                            list.innerHTML = (errors && errors.length)
-                                ? '<div class="fed-notice" style="margin:0 0 0.8em;">' + errors.map(escapeHtml).join('<br/>') + '</div>'
-                                : '';
+                            list.innerHTML = html;
                             return;
                         }
 
                         hint.style.display = 'none';
-                        var html = '';
-                        if (errors && errors.length) {
-                            html += '<div class="fed-notice" style="margin:0 0 0.8em;">' + errors.map(escapeHtml).join('<br/>') + '</div>';
-                        }
-
                         var matches = pickerMatches();
                         var shown = [];
                         var byServer = Object.create(null);
@@ -7960,15 +8050,19 @@
                             return;
                         }
 
-                        var wanted = {};
-                        pickerUnavailableServerIds.forEach(function (id) { wanted[id] = true; });
+                        // A partial list can still contain choices the admin
+                        // just changed. Only carry forward the omitted sources.
+                        var wanted = new Map(pickerUnavailableServerIds.map(function (id) { return [id, new Set()]; }));
+                        pickerLibs.forEach(function (lib) {
+                            if (wanted.has(lib.serverId)) { wanted.get(lib.serverId).add(lib.libraryId); }
+                        });
                         (currentConfig.LibraryMappings || []).forEach(function (m) {
                             if (!m.AutoManaged) {
                                 return;
                             }
 
                             (m.RemoteLibrarySources || []).forEach(function (src) {
-                                if (!src || !wanted[src.ServerId]) {
+                                if (!src || !wanted.has(src.ServerId) || wanted.get(src.ServerId).has(src.RemoteLibraryId)) {
                                     return;
                                 }
 
@@ -8006,8 +8100,17 @@
 
                         retainUnavailableAutoSources(groups, order);
 
+                        // Saving edits for one friend must not re-enable a
+                        // disabled destination or change its provisioning policy.
+                        var existing = new Map();
+                        (currentConfig.LibraryMappings || []).forEach(function (mapping) {
+                            if (mapping.AutoManaged) {
+                                existing.set(String(mapping.LocalLibraryName || '').toLowerCase() + '|' + String(mapping.MediaType || '').toLowerCase(), mapping);
+                            }
+                        });
                         return order.map(function (key) {
                             var g = groups[key];
+                            var previous = existing.get(key) || {};
                             var serverIds = [];
                             g.sources.forEach(function (s) {
                                 if (serverIds.indexOf(s.ServerId) < 0) {
@@ -8020,8 +8123,8 @@
                                 MediaType: g.mediaType,
                                 RemoteServerIds: serverIds,
                                 RemoteLibrarySources: g.sources,
-                                Enabled: true,
-                                AutoProvision: true,
+                                Enabled: previous.Enabled !== false,
+                                AutoProvision: previous.AutoProvision !== false,
                                 AutoManaged: true
                             };
                         });
@@ -9411,6 +9514,39 @@
                     var syncStatusRunning = false;
                     var syncStatusTick = 0;
 
+                    function renderCoverStatus(reports) {
+                        var panel = q('#fedCoverStatus');
+                        if (!panel) { return; }
+                        var rows = (Array.isArray(reports) ? reports : []).filter(function (r) {
+                            return r && typeof r.library === 'string' && r.total > 0
+                                && [r.total, r.matched, r.online, r.wide, r.missing].every(function (n) {
+                                    return Number.isSafeInteger(n) && n >= 0;
+                                }) && r.matched + r.online + r.wide + r.missing <= r.total;
+                        });
+                        panel.hidden = !rows.length;
+                        var list = q('#fedCoverRows');
+                        if (!rows.length) { list.textContent = ''; list.fedRows = ''; return; }
+                        var total = 0, missing = 0, wide = 0;
+                        var html = rows.map(function (row) {
+                            total += row.total;
+                            missing += row.missing;
+                            wide += row.wide;
+                            var numbers = [syncCount(row.total) + ' checked'];
+                            if (row.matched) { numbers.push(syncCount(row.matched) + ' matched'); }
+                            if (row.online) { numbers.push(syncCount(row.online) + ' from TMDb'); }
+                            if (row.wide) { numbers.push(syncCount(row.wide) + ' widescreen'); }
+                            if (row.missing) { numbers.push(syncCount(row.missing) + ' missing'); }
+                            return '<div><strong>' + escapeHtml(row.library) + '</strong><span>' + numbers.join(' · ') + '</span></div>';
+                        }).join('');
+                        if (list.fedRows === html) { return; }
+                        list.fedRows = html;
+                        list.innerHTML = html;
+                        q('#fedCoverHeading').textContent = 'Posters · ' + syncCount(total) + ' checked · ' + syncCount(missing) + ' missing';
+                        q('#fedCoverHelp').textContent = 'Movies and series from the last completed check of each library.'
+                            + (wide ? ' Widescreen images can be video frames.' : '')
+                            + (wide || missing ? ' Use Edit images on a title to choose a poster, or review automatic lookup in Settings.' : '');
+                    }
+
                     var syncStatusRequest = null;
                     function loadSyncStatus(poll) {
                         // A manual retry supersedes the old poll even if the
@@ -9426,6 +9562,7 @@
                         .then(function (data) {
                             if (syncStatusRequest !== read || read.controller.signal.aborted || !currentServerEditor(read.owner)
                                 || !data || !Array.isArray(data.libraries)) { return; }
+                            renderCoverStatus(data.covers);
                             var list = q('#fedSyncStatusList');
                             if (list) {
                                 var rows = renderSyncStatusHtml(data, Date.now());
@@ -10751,12 +10888,14 @@
                                 case 'catalog-hide-user':
                                     applyCatalogHideUser();
                                     break;
+                                case 'cover-settings':
                                 case 'copy-settings':
                                 case 'connection-settings':
                                 case 'introduction-settings':
                                 case 'direct-settings':
                                     switchTab('advanced');
                                     revealAdvanced(q({
+                                        'cover-settings': '#fedChkTmdbCovers',
                                         'copy-settings': '#fedChkSmartSourceSelection',
                                         'connection-settings': '#fedConnectivityMode',
                                         'introduction-settings': '#fedChkFriendsOfFriends',
@@ -10769,6 +10908,9 @@
                                 case 'picker-all':
                                 case 'picker-none':
                                     selectShownLibraries(t.getAttribute('data-fed-action') === 'picker-all');
+                                    break;
+                                case 'picker-retry':
+                                    retryPickerServer(t);
                                     break;
                                 case 'picker-reset':
                                     q('#fedPickerSearch').value = q('#fedPickerFilter').value = '';
@@ -11408,6 +11550,7 @@
                         }
                         if (typeof availabilityRequest !== 'undefined') { availabilityRequest++; }
                         if (typeof pickerRequest !== 'undefined') {
+                            cancelPickerRetries();
                             pickerRequest++;
                             pickerConfigReady = pickerLoading = false;
                             if (!librariesDirty) { pickerLoaded = false; }

@@ -12,6 +12,25 @@ import federation_metadata_smoke as qa
 from federation_ui_lab import Lab
 
 
+def check_catalog(lab):
+    receiver = lab.servers[1]
+    url, viewer = receiver['base'], receiver['viewer']
+    route = '/Plugins/Federation/ClientCatalog'
+    previous = qa.request(url, route, viewer)
+    compact = route + '?compact=true'
+    data = qa.request(url, compact, viewer)
+    expanded = {key: group['label'] for group in data['groups'] for key in group['ids']}
+    qa.check(expanded == previous['items'] and len(expanded) >= 9, 'Grouped and classic IDs differ')
+    qa.check(data['unavailableIds'] == previous['unavailableIds'], 'Availability changed')
+    qa.check(data['idCount'] == len(expanded) + len(data['unavailableIds']), 'ID count differs')
+    headers, _ = qa.request(url, compact, viewer, raw=True)
+    etag = next(value for name, value in headers.items() if name.lower() == 'etag')
+    qa.request(url, compact, {**viewer, 'If-None-Match': etag}, expected=304, raw=True)
+    qa.request(url, route, {**viewer, 'If-None-Match': etag})
+    qa.request(url, '/Plugins/Federation/GetRemoteLibraries?serverId=' + lab.friend_id, viewer, expected=403, raw=True)
+    print('CATALOG PASS  identical IDs, labels, availability, separate validators, viewer denied admin retry')
+
+
 def check_layout(browser, lab):
     receiver = lab.servers[1]
     base, viewer = receiver['base'], receiver['viewer']
@@ -75,7 +94,31 @@ def check_destination(browser, lab):
     page, _, errors = fb.signed_in_page(browser, base, 'qa-admin', receiver['password'])
     try:
         fb.go(page, base, '#/configurationpage?name=Jellyfin%20Federation')
+        owner = lab.servers[0]
+        qa.run(['podman', 'stop', '-t', '5', owner['name']])
         page.locator('#fedTabLibraries').click()
+        page.locator('#fedCoverHeading').wait_for(state='visible')
+        page.locator('#fedCoverHeading').click()
+        qa.check('QA Native' in page.locator('#fedCoverRows').inner_text(), 'Missing poster summary')
+        retry = page.locator('[data-fed-action="picker-retry"]').first
+        retry.wait_for(state='visible')
+        if os.environ.get('FEDERATION_QA_SHOTS'):
+            page.locator('#fedPanelLibraries').screenshot(path=Path(os.environ['FEDERATION_QA_SHOTS']) / 'libraries.png')
+        qa.check(config()['LibraryMappings'][0]['RemoteLibrarySources'], 'Outage discarded a saved library')
+        qa.run(['podman', 'start', owner['name']])
+        owner_url = 'http://' + qa.run(['podman', 'port', owner['name'], '8096/tcp'])
+        # The public System/Info endpoint can respond during startup, while
+        # authenticated plugin routes still return a temporary failure.
+        qa.wait_for(lambda: qa.request(owner_url, '/Plugins/Federation/Configuration', owner['admin']),
+                    'Owner plugin did not restart')
+        with page.expect_response(lambda reply: '/GetRemoteLibraries?serverId=' in reply.url) as retried:
+            retry.click()
+        result = retried.value.json()
+        qa.check([row['serverId'] for row in result['servers']] == [lab.friend_id], 'Retry returned the wrong server')
+        qa.check(result['servers'][0].get('libraries'), 'Retry did not recover the owner libraries')
+        page.locator('.fedPickDest').first.wait_for(state='visible')
+        qa.check(page.locator('.fedPickLib').first.is_checked(), 'Selection lost on retry')
+        print('RETRY PASS  real owner outage, saved selection and single-friend retry')
         page.locator('.fedPickDest').first.select_option(target['name'])
         qa.check(config()['LibraryMappings'][0]['LocalLibraryName'] == 'QA Native', 'Unsaved destination was applied')
         page.locator('#fedBtnSave').click()
@@ -101,6 +144,7 @@ if __name__ == '__main__':
     lab = Lab()
     try:
         lab.up(isolated=True)
+        check_catalog(lab)
         with sync_playwright() as pw:
             browser = fb.launch(pw)
             try:

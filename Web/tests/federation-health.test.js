@@ -1561,3 +1561,161 @@ test('a draft custom mapping cannot claim the same destination as a selected lib
     assert.equal(q('#fedBtnSave').disabled, false);
     assert.ok(!calls.some(c => c.route === 'Configuration' && c.options.method === 'POST'));
 });
+
+test('retry reads one friend once and preserves other edits, destinations and active filters', async t => {
+    const retry = deferredReply();
+    const saved = [];
+    const friend = 'west&co';
+    const route = 'GetRemoteLibraries?serverId=' + encodeURIComponent(friend);
+    const { q, w, calls } = await page(t, () => snapshot, {
+        Configuration: options => {
+            if (options.method === 'POST') saved.push(JSON.parse(options.body).LibraryMappings);
+            return {
+                RemoteServers:[friendRow('north','North'), friendRow(friend,'West <img>')],
+                LibraryMappings:saved.at(-1) || [{ LocalLibraryName:'Cinema', MediaType:'Movie', AutoManaged:true,
+                    RemoteLibrarySources:[{ServerId:friend, RemoteLibraryId:'w', RemoteLibraryName:'Saved'}] }]
+            };
+        },
+        LocalLibraries: () => [{name:'Cinema', collectionType:'movies'}, {name:'Family', collectionType:'movies'}],
+        GetRemoteLibraries: () => ({success:true, servers:[
+            {serverId:'north', serverName:'North', libraries:[{id:'n',name:'Features',collectionType:'movies'}]},
+            {serverId:friend, error:'private upstream details', libraries:[]}
+        ]}),
+        [route]: () => retry.response
+    });
+    q('#fedTabLibraries').click();
+    await settle();
+    assert.match(q('#fedPickerList').textContent, /West <img>.*Saved choices are kept/);
+    assert.doesNotMatch(q('#fedPickerList').textContent, /private upstream details/);
+    assert.equal(q('.fed-picker-repair img'), null);
+    q('.fedPickLib').click();
+    const button = q('[data-fed-action="picker-retry"]');
+    button.click();
+    button.click();
+    assert.equal(button.getAttribute('aria-disabled'), 'true');
+    assert.equal(calls.filter(c => c.route === route).length, 1);
+    const destination = q('.fedPickDest');
+    destination.value = 'Family';
+    destination.dispatchEvent(new w.Event('change', {bubbles:true}));
+    const filter = q('#fedPickerSearch');
+    filter.value = 'Features';
+    filter.dispatchEvent(new w.Event('input', {bubbles:true}));
+    q('.fedPickDest').focus();
+    retry.finish({success:true, servers:[{serverId:friend, serverName:'West', libraries:[
+        {id:'w',name:'Saved',collectionType:'movies'}, {id:'bonus',name:'Extras',collectionType:'movies'}
+    ]}]});
+    await settle();
+    assert.equal(q('.fed-picker-repair'), null);
+    assert.equal(filter.value, 'Features');
+    assert.equal(w.document.activeElement, q('.fedPickDest'));
+    assert.equal(q('.fedPickDest').value, 'Family');
+    assert.equal(q('.fedPickLib').checked, true);
+    assert.equal(q('#fedPickerSummary').textContent, '2 of 3 selected · 1 shown');
+    assert.equal(saved.length, 0);
+    q('#fedBtnSave').click();
+    await settle();
+    const destinations = saved[0].flatMap(m => m.RemoteLibrarySources.map(s => [s.RemoteLibraryId, m.LocalLibraryName]));
+    assert.deepEqual(Object.fromEntries(destinations), {n:'Family', w:'Cinema'});
+    assert.equal(calls.filter(c => c.route === 'GetRemoteLibraries').length, 1);
+});
+
+test('a partial library reply keeps missing sources and a retry respects manual deselection', async t => {
+    const saved = [];
+    const local = {serverId:'north', serverName:'North', libraries:[{id:'seen',name:'Seen',collectionType:'movies'}]};
+    const { q } = await page(t, () => snapshot, {
+        Configuration: options => {
+            if (options.method === 'POST') saved.push(JSON.parse(options.body).LibraryMappings);
+            return {RemoteServers:[friendRow('north','North')], LibraryMappings:saved.at(-1) || [
+                {AutoManaged:true, LocalLibraryName:'Archive', MediaType:'Movie', Enabled:false, AutoProvision:false,
+                    RemoteLibrarySources:[{ServerId:'north', RemoteLibraryId:'missing', RemoteLibraryName:'Missing'}]},
+                {AutoManaged:true, LocalLibraryName:'Movies', MediaType:'Movie',
+                    RemoteLibrarySources:[{ServerId:'north', RemoteLibraryId:'seen', RemoteLibraryName:'Seen'}]}
+            ]};
+        },
+        GetRemoteLibraries: () => ({success:true, servers:[local]}),
+        'GetRemoteLibraries?serverId=north': () => ({success:true, servers:[local]})
+    });
+    q('#fedTabLibraries').click();
+    await settle();
+    assert.match(q('.fed-picker-repair').textContent, /saved library is missing/);
+    q('.fedPickLib').click();
+    q('[data-fed-action="picker-retry"]').click();
+    await settle();
+    assert.equal(q('.fedPickLib').checked, false);
+    q('#fedBtnSave').click();
+    await settle();
+    assert.equal(saved[0].length, 1);
+    assert.equal(saved[0][0].RemoteLibrarySources[0].RemoteLibraryId, 'missing');
+    assert.equal(saved[0][0].Enabled, false);
+    assert.equal(saved[0][0].AutoProvision, false);
+});
+
+test('discard aborts a library retry and ignores late success from the previous list', async t => {
+    const retry = deferredReply();
+    const { q, calls } = await page(t, () => snapshot, {
+        Configuration: () => ({RemoteServers:[friendRow('a','A'), friendRow('b','B')]}),
+        GetRemoteLibraries: () => ({success:true, servers:[
+            {serverId:'a',serverName:'A',libraries:[{id:'first',name:'First',collectionType:'movies'}]}
+        ]}),
+        'GetRemoteLibraries?serverId=b': () => retry.response
+    });
+    q('#fedTabLibraries').click();
+    await settle();
+    q('.fedPickLib').click();
+    q('[data-fed-action="picker-retry"]').click();
+    q('#fedBtnDiscardLibraries').click();
+    await settle();
+    assert.equal(calls.find(c => c.route.endsWith('?serverId=b')).options.signal.aborted, true);
+    retry.finish({success:true, servers:[{serverId:'b',libraries:[{id:'second',name:'Second',collectionType:'movies'}]}]});
+    await settle();
+    assert.doesNotMatch(q('#fedPickerList').textContent, /Second/);
+    assert.equal(q('.fedPickLib').checked, false);
+    assert.equal(q('#fedBtnSave').disabled, true);
+    assert.ok(q('[data-fed-action="picker-retry"]'));
+});
+
+test('an initial library request failure can recover in place and a mismatched reply cannot replace other rows', async t => {
+    let attempts = 0;
+    const {q,calls} = await page(t, () => snapshot, {
+        Configuration: () => ({RemoteServers:[friendRow('west','West')]}),
+        GetRemoteLibraries: () => { throw new Error('private message'); },
+        'GetRemoteLibraries?serverId=west': () => ({success:true, servers:[{
+            serverId: ++attempts === 1 ? 'other' : 'west', libraries:[{id:'lib',name:'New library',collectionType:'movies'}]
+        }]})
+    });
+    q('#fedTabLibraries').click();
+    await settle();
+    assert.doesNotMatch(q('#fedLibraryPicker').textContent, /private message/);
+    q('[data-fed-action="picker-retry"]').click();
+    await settle();
+    assert.equal(q('.fedPickLib'), null);
+    q('[data-fed-action="picker-retry"]').click();
+    await settle();
+    assert.equal(q('.fedPickLib').checked, false);
+    assert.equal(q('.fed-picker-repair'), null);
+    assert.ok(!calls.some(c => c.options.method === 'POST'));
+});
+
+test('poster summary shows only valid counts and opens the lookup switch without enabling it', async t => {
+    const { q, w, calls } = await page(t, () => snapshot, {
+        'Sync/Status': () => ({running:false, libraries:[], covers:[
+            {library:'Movies <img>', total:17, matched:4, online:3, wide:1, missing:2},
+            {library:'Series', total:6, matched:0, online:0, wide:2, missing:0},
+            {library:'Invalid', total:1, matched:2, online:0, wide:0, missing:0}
+        ]})
+    });
+    q('#fedTabLibraries').click();
+    await settle();
+    const panel = q('#fedCoverStatus');
+    assert.equal(panel.hidden, false);
+    assert.equal(q('#fedCoverHeading').textContent, 'Posters · 23 checked · 2 missing');
+    panel.open = true;
+    assert.match(q('#fedCoverRows').textContent, /Movies <img>.*4 matched.*3 from TMDb/);
+    assert.doesNotMatch(panel.textContent, /Invalid/);
+    assert.equal(panel.querySelector('img'), null);
+    panel.querySelector('button').click();
+    await settle();
+    assert.equal(w.document.activeElement, q('#fedChkTmdbCovers'));
+    assert.equal(q('#fedChkTmdbCovers').checked, false);
+    assert.equal(calls.some(c => c.route === 'Configuration' && c.options.method === 'POST'), false);
+});

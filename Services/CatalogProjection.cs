@@ -4,6 +4,7 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Text.Json.Serialization;
 using Jellyfin.Plugin.Federation.Configuration;
 
 namespace Jellyfin.Plugin.Federation.Services;
@@ -17,8 +18,34 @@ internal sealed class CatalogProjection
     internal static CatalogProjection For(FederationItemCache cache)
         => Projections.GetValue(cache, static _ => new CatalogProjection());
 
+    internal sealed record SourceGroup(
+        [property: JsonPropertyName("label")] string Label,
+        [property: JsonPropertyName("ids")] List<string> Ids);
+
     internal sealed record Snapshot(Dictionary<string, string> Items, List<string> UnavailableIds,
-        bool HasFriends, bool HasFlex, int OfflineSources, string Tag);
+        bool HasFriends, bool HasFlex, int OfflineSources, string Tag)
+    {
+        private SourceGroup[]? _groups;
+        internal string GroupedTag { get; } = $"W/\"{Guid.NewGuid():N}\"";
+
+        // Group the final visible labels, never the raw source rows. A 304
+        // needs no grouping. Reuse ID strings and keep label case intact.
+        internal SourceGroup[] Groups(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (Volatile.Read(ref _groups) is { } prior) return prior;
+            var groups = new Dictionary<string, SourceGroup>(StringComparer.Ordinal);
+            foreach (var (id, label) in Items)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!groups.TryGetValue(label, out var group))
+                    groups[label] = group = new(label, []);
+                group.Ids.Add(id);
+            }
+            var result = groups.Values.ToArray();
+            return Interlocked.CompareExchange(ref _groups, result, null) ?? result;
+        }
+    }
     private readonly record struct Card(string Key, string Type, string Id, string? Label);
     private sealed record Published(List<Card> Cards, Snapshot Result);
     private Published? _last;

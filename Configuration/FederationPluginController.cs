@@ -750,13 +750,19 @@ namespace Jellyfin.Plugin.Federation.Api
         [HttpGet("ClientCatalog")]
         [Authorize]
         [Produces("application/json")]
-        public ActionResult<object> GetClientCatalog()
+        public ActionResult<object> GetClientCatalog([FromQuery] bool compact = false)
         {
             var catalog = BuildClientCatalog();
+            var tag = compact ? catalog.GroupedTag : catalog.Tag;
             Response.Headers.CacheControl = "private, no-store";
-            Response.Headers.ETag = catalog.Tag;
-            if (Request.GetTypedHeaders().IfNoneMatch?.Any(tag => tag.ToString() == catalog.Tag) == true)
+            Response.Headers.ETag = tag;
+            if (Request.GetTypedHeaders().IfNoneMatch?.Any(candidate => candidate.ToString() == tag) == true)
                 return StatusCode(StatusCodes.Status304NotModified);
+            if (compact)
+                return Ok(new { groups = catalog.Groups(HttpContext.RequestAborted),
+                    idCount = catalog.Items.Count + catalog.UnavailableIds.Count,
+                    unavailableIds = catalog.UnavailableIds, hasFriends = catalog.HasFriends,
+                    hasFlex = catalog.HasFlex, offlineSources = catalog.OfflineSources, recentImports = true });
             return Ok(new { items = catalog.Items, unavailableIds = catalog.UnavailableIds,
                 hasFriends = catalog.HasFriends, hasFlex = catalog.HasFlex,
                 offlineSources = catalog.OfflineSources, recentImports = true });
@@ -3317,108 +3323,105 @@ namespace Jellyfin.Plugin.Federation.Api
 
         [HttpGet("GetRemoteLibraries")]
         [Authorize(Policy = "RequiresElevation")]
-        public async Task<IActionResult> GetRemoteLibraries(CancellationToken cancellationToken)
+        public async Task<IActionResult> GetRemoteLibraries(CancellationToken cancellationToken, [FromQuery] string? serverId = null)
         {
-            var config = Plugin.Instance?.Configuration;
-            if (config?.RemoteServers == null || config.RemoteServers.Count == 0)
-            {
-                return Ok(new { success = false, message = "No remote servers configured" });
-            }
+            cancellationToken.ThrowIfCancellationRequested();
+            // A retry for one peer must never turn into a request to everyone.
+            if ((serverId != null || HttpContext?.Request.Query.ContainsKey("serverId") == true)
+                && string.IsNullOrWhiteSpace(serverId))
+                return BadRequest(new { error = "Choose a connected server to retry." });
 
-            // Every friend is asked at once, each with its own short deadline: a sleeping or
-            // unreachable friend used to hold this whole call (and with it the settings page's
-            // library list) for as long as the shared client's five-minute timeout, one
-            // friend after another.
-            var perServerTimeout = TimeSpan.FromSeconds(10);
-            var tasks = config.RemoteServers.Where(s => s.Enabled).Select(async server =>
+            var config = Plugin.Instance?.Configuration;
+            var servers = (config?.RemoteServers ?? []).Where(s => s.Enabled
+                && (serverId == null || s.Id == serverId)).ToArray();
+            if (serverId != null && servers.Length != 1)
+                return NotFound(new { error = "That server is no longer enabled. Refresh the library list." });
+            if (servers.Length == 0)
+                return Ok(new { success = false, message = "No enabled servers." });
+
+            // Bound simultaneous reads and total waiting time, even on large
+            // installations. A slow or failed peer always gets its own error row.
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(TimeSpan.FromSeconds(10));
+            using var slots = new SemaphoreSlim(8);
+            var results = await Task.WhenAll(servers.Select(ReadAsync)).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            for (var i = 0; i < servers.Length; i++)
             {
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                deadline.CancelAfter(perServerTimeout);
+                if (!Current(servers[i])) results[i] = Failed(servers[i], "Connection changed. Refresh the library list.");
+            }
+            return Ok(new { success = true, servers = results });
+
+            static bool Current(RemoteServer server) => server.Enabled
+                && Plugin.Instance?.Configuration.RemoteServers?.Contains(server) == true;
+
+            static object Failed(RemoteServer server, string message) => new
+            {
+                serverId = server.Id, serverName = server.Name, error = message, libraries = Array.Empty<object>()
+            };
+
+            async Task<object> ReadAsync(RemoteServer server)
+            {
+                var acquired = false;
                 var token = deadline.Token;
                 try
                 {
-                    // A non-Jellyfin peer (Plex today) has no Peer/Libraries endpoint
-                    // to ask - RemoteServerClient.GetLibrariesAsync would just fail
-                    // to connect against it, which is why this always silently
-                    // showed "Failed to connect" for a Plex server instead of an
-                    // actual library list. Route through the same external-catalog
-                    // abstraction streaming/images/sync already use instead.
-                    var externalProvider = _externalCatalogs.For(server);
-                    if (externalProvider != null)
+                    await slots.WaitAsync(token).ConfigureAwait(false);
+                    acquired = true;
+                    if (!Current(server)) return Failed(server, "Connection changed. Refresh the library list.");
+                    if (_externalCatalogs.For(server) is { } provider)
                     {
-                        var externalLibraries = externalProvider is JellyfinAccountCatalogProvider account
+                        var external = provider is JellyfinAccountCatalogProvider account
                             ? await account.TryGetLibrariesAsync(server, token).ConfigureAwait(false)
-                            : await externalProvider.GetLibrariesAsync(server, token).ConfigureAwait(false);
-                        if (externalLibraries == null)
-                            return (object)new { serverId = server.Id, serverName = server.Name, error = "Flex server is unavailable or the login expired.", libraries = Array.Empty<object>() };
+                            : await provider.GetLibrariesAsync(server, token).ConfigureAwait(false);
+                        token.ThrowIfCancellationRequested();
+                        if (external == null)
+                            return Failed(server, "Flex server is unavailable or the login expired.");
                         _syncService.EnsureStatusLoaded();
                         var imported = _syncService.Status.Snapshot()
                             .Where(s => s.ServerId == server.Id && s.LastSuccessUtc.HasValue)
-                            .OrderByDescending(s => s.LastSuccessUtc).ToList();
-                        return (object)new
+                            .OrderByDescending(s => s.LastSuccessUtc).ToLookup(s => s.RemoteLibraryId);
+                        return new
                         {
-                            serverId = server.Id,
-                            serverName = server.Name,
-                            libraries = externalLibraries.Select(lib => new
+                            serverId = server.Id, serverName = server.Name,
+                            libraries = external.Select(lib => new
                             {
-                                id = lib.Id,
-                                name = lib.Name,
-                                collectionType = lib.MediaType,
-                                itemCount = imported.FirstOrDefault(s => s.RemoteLibraryId == lib.Id)?.LastTotal
+                                id = lib.Id, name = lib.Name, collectionType = lib.MediaType,
+                                itemCount = imported[lib.Id].FirstOrDefault()?.LastTotal
                             }).ToList()
                         };
                     }
-
                     if (server.Kind != ServerKind.Jellyfin)
-                    {
-                        return (object)new
-                        {
-                            serverId = server.Id,
-                            serverName = server.Name,
-                            error = "Install the optional Plex add-in to refresh this server's libraries.",
-                            libraries = Array.Empty<object>()
-                        };
-                    }
+                        return Failed(server, "Install the optional Plex add-in to refresh this server's libraries.");
 
                     var client = _clientFactory.GetClient(server);
                     var libraries = await client.GetLibrariesAsync(token).ConfigureAwait(false);
-                    return (object)new
+                    token.ThrowIfCancellationRequested();
+                    if (libraries == null || !client.CurrentPairing || libraries.Any(lib => string.IsNullOrWhiteSpace(lib.Name)))
+                        return Failed(server, "Could not confirm the shared libraries. Saved choices are kept.");
+                    return new
                     {
-                        serverId = server.Id,
-                        serverName = server.Name,
-                        libraries = (libraries ?? new List<MediaBrowser.Model.Dto.BaseItemDto>()).Select(lib => new
+                        serverId = server.Id, serverName = server.Name,
+                        libraries = libraries.Select(lib => new
                         {
-                            id = lib.Id,
-                            name = lib.Name,
-                            collectionType = lib.CollectionType?.ToString() ?? "unknown",
-                            itemCount = lib.ChildCount ?? 0
+                            id = lib.Id, name = lib.Name, collectionType = lib.CollectionType?.ToString() ?? "unknown",
+                            itemCount = lib.ChildCount
                         }).ToList()
                     };
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
-                    return (object)new
-                    {
-                        serverId = server.Id,
-                        serverName = server.Name,
-                        error = "Not responding (gave up after " + (int)perServerTimeout.TotalSeconds + " seconds)",
-                        libraries = new List<object>()
-                    };
+                    return Failed(server, "No reply within 10 seconds. Try again when the server is online.");
                 }
-                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                catch (Exception) when (!cancellationToken.IsCancellationRequested)
                 {
-                    return (object)new
-                    {
-                        serverId = server.Id,
-                        serverName = server.Name,
-                        error = FlexPrivacy.IsFlex(server) ? "Flex server could not be reached." : $"Failed to connect: {ex.Message}",
-                        libraries = new List<object>()
-                    };
+                    return Failed(server, "Could not load libraries. Check the connection and try again.");
                 }
-            }).ToArray();
-            var results = (await Task.WhenAll(tasks).ConfigureAwait(false)).ToList();
-
-            return Ok(new { success = true, servers = results });
+                finally
+                {
+                    if (acquired) slots.Release();
+                }
+            }
         }
 
         /// <summary>
@@ -6259,6 +6262,10 @@ namespace Jellyfin.Plugin.Federation.Api
                 running = status.Running,
                 startedUtc = status.StartedUtc,
                 finishedUtc = status.FinishedUtc,
+                covers = _persistence.CoverReports(Plugin.Instance?.Configuration).Select(c => new
+                {
+                    library = c.Library, total = c.Checked, matched = c.Matched, online = c.Online, wide = c.Wide, missing = c.Missing
+                }),
                 libraries = status.Libraries.Select(s => new
                 {
                     runId = s.RunId,

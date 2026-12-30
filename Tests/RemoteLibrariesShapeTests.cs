@@ -33,6 +33,13 @@ public class RemoteLibrariesShapeTests
     [InlineData("{\"error\":\"x\"}")]
     [InlineData("{\"Items\":null}")]
     [InlineData("[]")]
+    [InlineData("""{"Items":[],"TotalRecordCount":1}""")]
+    [InlineData("""{"Items":[],"HasMore":true}""")]
+    [InlineData("""{"Items":[],"StartIndex":1}""")]
+    [InlineData("""{"Items":[{"Name":"Missing id"}]}""")]
+    [InlineData("""{"Items":[{"Id":"invalid"}]}""")]
+    [InlineData("""{"Items":[{"Id":"00000000000000000000000000000000"}]}""")]
+    [InlineData("""{"Items":[{"Id":"b386d280-e8ad-4027-a462-9393b63155a6"},{"Id":"B386D280E8AD4027A4629393B63155A6"}]}""")]
     public async Task UnexpectedShape_IsUnknown_NotEmpty(string body)
         => Assert.Null(await Client(body).GetLibrariesAsync());
 

@@ -2,6 +2,14 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 2.4.0 · Library recovery, poster checks and browser performance
+
+- [x] Retry one failed library listing, keep pending edits and avoid dropping sources on partial responses. Preserve disabled mappings and provisioning flags.
+- [x] Recognize additional release labels and single bracketed provider IDs as artwork hints. Keep guesses out of identity and playback.
+- [x] Request image grants in bounded batches, with the existing single-image fallback and per-file access checks.
+- [x] Group catalog IDs for Web, defer background polls and preserve changes that arrive during requests. Keep the classic endpoint format for older clients.
+- [ ] Compare real WAN and on-device catalog performance on larger household libraries.
+
 ## 2.3.0 · Posters, library destinations and the Jellyfin layout
 
 - [x] Keep artwork-only matches separate from media identity, source selection and watch progress. Test unknown IDs, noisy names, aliases, conflicting years, numbered sequels, ambiguous results, hidden donors, revocation and manual replacements.

@@ -1260,68 +1260,54 @@ namespace Jellyfin.Plugin.Federation.Services
         {
             try
             {
-                using var response = await _httpClient.GetAsync("/Plugins/Federation/Peer/Libraries", cancellationToken).ConfigureAwait(false);
+                using var response = await _httpClient.GetAsync("/Plugins/Federation/Peer/Libraries",
+                    HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
                 response.EnsureSuccessStatusCode();
-
-                var content = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
+                var content = await HttpContentReader.ReadBytesAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
                 using var doc = JsonDocument.Parse(content);
                 var root = doc.RootElement;
 
-                // Only an explicit Items array is an authoritative "these are the libraries".
-                // A 2xx without it (proxy error page, older/odd peer) is "unknown": an empty
-                // list would make sync treat the friend as sharing nothing and prune everything.
+                // Sync uses the absence of a library as evidence that sharing
+                // ended. Never make that decision from a partial or invalid list.
                 if (root.ValueKind != JsonValueKind.Object
-                    || !root.TryGetProperty("Items", out var itemsElement)
-                    || itemsElement.ValueKind != JsonValueKind.Array)
-                {
-                    _logger.LogWarning("[Federation] Libraries response from {ServerName} had no Items array; treating the library list as unknown", _server.Name);
+                    || !root.TryGetProperty("Items", out var items) || items.ValueKind != JsonValueKind.Array
+                    || root.TryGetProperty("TotalRecordCount", out var total)
+                        && (!total.TryGetInt32(out var count) || count != items.GetArrayLength())
+                    || root.TryGetProperty("StartIndex", out var start)
+                        && (!start.TryGetInt32(out var offset) || offset != 0)
+                    || root.TryGetProperty("HasMore", out var more) && more.ValueKind != JsonValueKind.False)
                     return null;
-                }
 
                 var libraries = new List<BaseItemDto>();
-                foreach (var item in itemsElement.EnumerateArray())
+                var seen = new HashSet<Guid>();
+                foreach (var item in items.EnumerateArray())
                 {
-                    try
-                    {
-                        var library = new BaseItemDto();
-                        if (item.TryGetProperty("Id", out var idProp) && Guid.TryParse(idProp.GetString(), out var guid))
-                        {
-                            library.Id = guid;
-                        }
-
-                        if (item.TryGetProperty("Name", out var nameProp))
-                        {
-                            library.Name = nameProp.GetString();
-                        }
-
-                        if (item.TryGetProperty("CollectionType", out var typeProp) && typeProp.ValueKind != JsonValueKind.Null)
-                        {
-                            var typeStr = typeProp.GetString();
-                            if (!string.IsNullOrEmpty(typeStr) && Enum.TryParse<Jellyfin.Data.Enums.CollectionType>(typeStr, true, out var collectionType))
-                            {
-                                library.CollectionType = collectionType;
-                            }
-                        }
-
-                        if (item.TryGetProperty("ChildCount", out var countProp) && countProp.TryGetInt32(out var count))
-                        {
-                            library.ChildCount = count;
-                        }
-
-                        libraries.Add(library);
-                    }
-                    catch (Exception itemEx)
-                    {
-                        _logger.LogWarning(itemEx, "[Federation] Incomplete library list. No sharing changes inferred.");
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!item.TryGetProperty("Id", out var idProp)
+                        || !Guid.TryParse(idProp.GetString(), out var id) || id == Guid.Empty || !seen.Add(id))
                         return null;
-                    }
-                }
+                    var library = new BaseItemDto { Id = id };
+                    if (item.TryGetProperty("Name", out var nameProp))
+                        library.Name = nameProp.GetString();
 
+                    if (item.TryGetProperty("CollectionType", out var typeProp) && typeProp.ValueKind != JsonValueKind.Null
+                        && Enum.TryParse<Jellyfin.Data.Enums.CollectionType>(typeProp.GetString(), true, out var collectionType))
+                        library.CollectionType = collectionType;
+
+                    if (item.TryGetProperty("ChildCount", out var children) && children.ValueKind != JsonValueKind.Null
+                        && children.TryGetInt32(out var childCount) && childCount >= 0)
+                        library.ChildCount = childCount;
+                    libraries.Add(library);
+                }
                 return libraries;
             }
-            catch (Exception ex)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                _logger.LogError(ex, "Error getting libraries from remote server {ServerName}", _server.Name);
+                throw;
+            }
+            catch (Exception)
+            {
+                _logger.LogWarning("[Federation] Could not read a complete library list for {ServerId}", _server.Id);
                 return null;
             }
         }
@@ -1624,7 +1610,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
                 }
 
-                using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+                using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
                     foreach (var id in uncached)
@@ -1635,7 +1621,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     return result;
                 }
 
-                var body = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);
+                var body = await HttpContentReader.ReadTextAsync(response.Content, 1024 * 1024, cancellationToken).ConfigureAwait(false);
                 var batch = JsonSerializer.Deserialize<PlaybackTokenBatchResponse>(body, JsonOpts);
                 if (batch?.Tokens == null || !CurrentPairing || batch.Tokens.Count > uncached.Count
                     || !string.Equals(batch.Purpose, nameof(FederationTokenPurpose.Image), StringComparison.OrdinalIgnoreCase)

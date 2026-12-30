@@ -5,9 +5,9 @@
   "overview": "The Jellyfin Federation Plugin allows you to create a unified media library by aggregating content from multiple remote Jellyfin servers. Stream content from any server without file synchronization.",
   "owner": "Angablade",
   "category": "General",
-  "version": "2.3.0.0",
-  "changelog": "Use the standard Jellyfin layout, choose a local library for each incoming source, and repair missing posters during sync. Covers can match messy filenames without changing playback or history. Optional TMDb searches start off. Faster checks for unchanged artwork and large catalogs, plus fixes for track selection and setup retries.",
+  "version": "2.4.0.0",
+  "changelog": "Retry an offline friend without losing other library choices. Repair covers from bracketed IDs and more release labels, with a poster summary under Libraries. Faster first imports batch image permissions. Jellyfin Web downloads a smaller catalog and defers background updates.",
   "targetAbi": "12.0.0.0",
-  "timestamp": "2026-12-30T20:24:52Z",
+  "timestamp": "2026-12-30T20:59:13Z",
   "imageUrl": "https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/logo.png"
 }

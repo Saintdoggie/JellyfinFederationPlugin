@@ -10,13 +10,15 @@ their titles in your own libraries without copying the files. A reachable Direct
 This is NOT true federation: it does not connect you to unknown public Jellyfin servers. You only
 connect with servers whose admins you send a friend request to (or accept one from).
 
-Current release: **2.3.0** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
+Current release: **2.4.0** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
 
 ## Get started
 
 1. Open **Dashboard → Plugins → Federation** and choose **Add a friend**. If neither of you has a reachable server address, supported Linux servers can [pair without a domain](docs/PAIRING.md). Each admin approves the connection and chooses which libraries to share.
 2. Choose where to put incoming titles. If you have several movie libraries, pick the right one beside each source. To change these choices later, open **Libraries**, review the destinations and choose **Save library choices**.
 3. Watch from the usual Movies and Shows screens. You can close the dashboard during a sync.
+
+If a server is unavailable in **Libraries**, choose **Retry** beside its name. That request only asks that server. Your other selections stay editable. A failed or incomplete reply keeps the saved sources that could not be checked. When a friend explicitly reports zero shared libraries, the picker shows that empty list.
 
 If an import stops, choose **Review libraries** and retry just that friend. Saved progress survives a restart. **Troubleshooting → Full resync** clears and rebuilds a library, so try a normal retry first.
 
@@ -30,10 +32,12 @@ In apps, a movie with a single original can list just the quality. A fallback or
 
 Run **Sync now** on the receiving server. You can keep the original files and filenames. A normal refresh looks for a suitable cover from the source, then checks the same incoming library for a unique permitted match. This works even with duplicate merging off.
 
-- Matching movie or series IDs can recover a poster when names are unrelated. A missing movie ID requires the same year and edition, a runtime within five seconds, and a close title or original title. The matcher handles common release suffixes, punctuation, accents and small spelling mistakes.
+- Matching movie or series IDs can recover a poster when names are unrelated. On a title without provider metadata, a single explicit label such as `[tmdbid-123]` or `[imdbid-tt1234567]` can help find artwork. Without a usable ID, a local poster match requires the same year and edition, a runtime within five seconds, and a close title or original title. The matcher handles common release suffixes, punctuation, accents and small spelling mistakes.
 - A portrait can replace a mirrored video frame. A custom image you picked in Jellyfin takes priority. A poster match never changes the movie’s name, provider identity, playback file or history.
 - **Find missing movie posters with TMDb** is optional and off by default. After local checks, Jellyfin’s installed TMDb provider can search by movie ID or cleaned title and year. The provider receives those search details from your server. It does not receive paths, friend credentials or a media URL. No separate API key is needed.
 - Online searches are limited to two at once and up to 32 attempts per library pass, with a 12-second search window. Later syncs rotate through the remaining movies. Ambiguous results, conflicting IDs and restricted sources can still leave a blank poster. Use Jellyfin’s **Edit images** to choose one manually.
+
+After a sync, open **Libraries → Sync status → Posters**. The last completed check for each library shows how many movies and series used a match or TMDb, and how many have a widescreen image or a missing poster. These counts reset at restart. **Poster settings** opens the optional lookup switch without turning it on.
 
 ### Basic and Advanced settings
 
@@ -42,6 +46,8 @@ Run **Sync now** on the receiving server. You can keep the original files and fi
 On a phone, use the **Section** menu to reach all seven dashboard sections. Settings shortcuts reveal the right Advanced group, even if you were using Basic. Changes to a custom library stay in a draft until you save library choices. Applying a change keeps previously selected sources that did not respond.
 
 ### How refreshes work
+
+Jellyfin Web groups catalog IDs by source. Background tabs defer library-change events until you return. A change during a lookup triggers one additional check. A damaged update leaves the last good catalog visible. On first import, Federation can request permission for up to 64 new posters together. Each download still checks the individual title and permissions. Older servers can continue with individual requests.
 
 Both peers on 1.3.0 or newer can confirm unchanged pages after sharing checks. Older peers still work. Every indexed sync checks the visible title list. A change to a show still refreshes its episodes.
 
@@ -123,9 +129,9 @@ With both peers on 1.5.0 or newer, a warmed index page can send only the changed
 
 The built-in compressor works automatically. [Optional Rust and Blood compression and build instructions](native/blood/README.md) are available for Linux x64.
 
-### Upgrading to 2.3
+### Upgrading to 2.4
 
-Federation 2.3 keeps the existing Jellyfin 12 catalog and plugin ID. Keep your existing friends and library mappings. You do not need to pair again. You can upgrade one server at a time. For the new layout and cover repair, update the receiving server. If you use Plex, update your existing Plex integration to the matching 2.3.0 package.
+Federation 2.4 keeps the existing Jellyfin 12 catalog and plugin ID. Keep your existing friends and library mappings. You do not need to pair again. You can upgrade one server at a time. Update the receiving server and reload Jellyfin Web for the library picker, smaller catalog responses and poster repair. If you use Plex, update your existing Plex integration to the matching 2.4.0 package.
 
 Back up the Jellyfin configuration, database and Federation plugin data before upgrading. Install the new version, restart Jellyfin and check the last successful sync for each library. For rollback, stop Jellyfin and restore the previous plugin and matching backup together.
 
@@ -184,7 +190,7 @@ Open **Settings → Advanced** to search all settings.
 
 ## Requirements
 
-- Jellyfin 12.x for the current release (2.3.0, built for .NET 10).
+- Jellyfin 12.x for the current release (2.4.0, built for .NET 10).
 - Jellyfin 10.11.x: use 0.0.135 (the last 10.11 build). The 12.x plugin cannot load on 10.11.
 - Use a server address your friends can reach, or [pair by code](docs/PAIRING.md) on supported Linux servers. Pairing requires outbound UDP, QUIC and ML-KEM support on both sides. Some routers prevent a direct server link.
 
@@ -194,7 +200,7 @@ Open **Settings → Advanced** to search all settings.
    `https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/manifest.json`
 2. Install the **Jellyfin Federation** plugin from the catalog.
 3. Restart Jellyfin, then open Dashboard → Plugins → Federation.
-4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-2.3.0.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
+4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-2.4.0.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
 
 Existing friend connections and settings are kept when you update. Plex settings and cached titles
 are also retained while the add-in is absent, but those sources cannot refresh or play until it is installed.

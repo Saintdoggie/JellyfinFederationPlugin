@@ -999,6 +999,8 @@
   // Concurrent polls share a single request. A timed-out response must
   // never replace a newer catalog, even if a browser ignores cancellation.
   var catalogRequest = null;
+  var catalogEventTimer = null;
+  var catalogRefreshDue = false;
   // Keep the validator only in memory, alongside the accepted representation.
   var catalogTag = '';
   var catalogNames = [];
@@ -1016,16 +1018,27 @@
     if (catalogRequest) { return catalogRequest.done; }
     var token = getToken() || '';
     if (token !== sessionToken) { return Promise.resolve(); }
+    // A periodic poll may beat the event timer. Consume only changes
+    // already known when this request starts.
+    if (catalogRefreshDue) {
+      clearTimeout(catalogEventTimer);
+      catalogEventTimer = null;
+      catalogRefreshDue = false;
+      friendLatest.next = 0;
+    }
     var request = catalogRequest = {
       controller: window.AbortController ? new window.AbortController() : null
     };
     request.timer = setTimeout(function () {
-      if (catalogRequest === request) { cancelCatalog(); }
+      if (catalogRequest === request) {
+        cancelCatalog();
+        schedulePendingCatalog();
+      }
     }, 25000);
     var options = { credentials: 'same-origin', cache: 'no-store' };
     if (request.controller) { options.signal = request.controller.signal; }
     if (catalogLoaded && catalogTag) { options.headers = { 'If-None-Match': catalogTag }; }
-    request.done = federationFetch('/Plugins/Federation/ClientCatalog', options)
+    request.done = federationFetch('/Plugins/Federation/ClientCatalog?compact=true', options)
       .then(function (res) {
         if (res.status === 304 && catalogRequest === request && token === (getToken() || '') && catalogTag) {
           lastCatalogAt = Date.now();
@@ -1037,31 +1050,49 @@
       })
       .then(function (catalog) {
         if (catalogRequest !== request || token !== (getToken() || '')) { return; }
-        if (!catalog || !catalog.items || typeof catalog.items !== 'object'
-            || (catalog.unavailableIds !== undefined && !Array.isArray(catalog.unavailableIds))) { return; }
-        var data = catalog.items;
+        if (!catalog || (catalog.unavailableIds !== undefined && !Array.isArray(catalog.unavailableIds))) { return; }
         var next = new Map();
-        if (Array.isArray(data)) {
-          // Older servers returned a bare id list; still honour it so a
-          // half-upgraded setup degrades to an unlabelled badge rather than none.
-          data.forEach(function (id) { next.set(normalizeId(id), ''); });
+        var names = new Set();
+        var offline = new Set();
+        if (catalog.groups !== undefined) {
+          // A truncated response must not replace a working map or its validator.
+          if (!Array.isArray(catalog.groups) || !Number.isSafeInteger(catalog.idCount)
+              || !Array.isArray(catalog.unavailableIds)) { return; }
+          var validId = /^[a-f0-9]{32}$/;
+          for (var group of catalog.groups) {
+            if (!group || typeof group.label !== 'string' || !Array.isArray(group.ids) || !group.ids.length) { return; }
+            names.add(group.label.trim() || ORIGIN_OTHER);
+            for (var id of group.ids) {
+              if (typeof id !== 'string' || !validId.test(id) || next.has(id)) { return; }
+              next.set(id, group.label);
+            }
+          }
+          for (var missing of catalog.unavailableIds) {
+            if (typeof missing !== 'string' || !validId.test(missing) || next.has(missing) || offline.has(missing)) { return; }
+            offline.add(missing);
+          }
+          if (next.size + offline.size !== catalog.idCount) { return; }
         } else {
-          Object.keys(data || {}).forEach(function (id) {
-            if (typeof data[id] !== 'string') { throw new Error('Invalid source label'); }
-            next.set(normalizeId(id), data[id]);
-          });
+          // Older servers ignore the optional query and return a map or ID list.
+          var data = catalog.items;
+          if (!data || typeof data !== 'object') { return; }
+          if (Array.isArray(data)) {
+            data.forEach(function (id) { next.set(normalizeId(id), ''); });
+          } else {
+            Object.keys(data).forEach(function (id) {
+              if (typeof data[id] !== 'string') { throw new Error('Invalid source label'); }
+              next.set(normalizeId(id), data[id]);
+            });
+          }
+          offline = new Set((catalog.unavailableIds || []).map(normalizeId));
+          next.forEach(function (name) { names.add(name.trim() || ORIGIN_OTHER); });
         }
-
-        // Older servers send the inventory without an offline list.
-        var offline = new Set((catalog.unavailableIds || []).map(normalizeId));
+        var sortedNames = Array.from(names).sort(function (a, b) { return a.localeCompare(b); });
         lastCatalogAt = Date.now();
         allCardsDirty = true;
         federatedIds = next;
         unavailableIds = offline;
-        // Build the name list once per reply, not on every DOM mutation.
-        var names = new Set();
-        next.forEach(function (name) { names.add(name.trim() || ORIGIN_OTHER); });
-        catalogNames = Array.from(names).sort(function (a, b) { return a.localeCompare(b); });
+        catalogNames = sortedNames;
         hasDirectFriends = catalog.hasFriends === true;
         hasFlex = catalog.hasFlex === true;
         var offlineCount = Number.isSafeInteger(catalog.offlineSources) && catalog.offlineSources > 0 ? catalog.offlineSources : 0;
@@ -1080,21 +1111,29 @@
         if (catalogRequest === request) {
           clearTimeout(request.timer);
           catalogRequest = null;
+          schedulePendingCatalog();
         }
       });
     return request.done;
   }
 
-  var catalogEventTimer;
   var watchedClients = new WeakSet();
   function queueCatalogRefresh() {
-    if (!getToken() || catalogEventTimer) { return; }
+    if (!getToken()) { return; }
+    catalogRefreshDue = true;
+    schedulePendingCatalog();
+  }
+
+  // Library events may arrive in bursts during an import. A reply already
+  // in flight can predate the change. Keep a single follow-up pending, even
+  // across a timeout or a background tab returning to the foreground.
+  function schedulePendingCatalog() {
+    if (!catalogRefreshDue || catalogRequest || catalogEventTimer || document.hidden) { return; }
+    var epoch = sessionEpoch;
     catalogEventTimer = setTimeout(function () {
+      if (epoch !== sessionEpoch) { return; }
       catalogEventTimer = null;
-      if (getToken()) {
-        friendLatest.next = 0;
-        refreshFederatedIds();
-      }
+      if (catalogRefreshDue && !document.hidden && getToken()) { refreshFederatedIds(); }
     }, 500);
   }
 
@@ -4948,6 +4987,7 @@
     document.querySelectorAll('.federation-stats').forEach(function (node) { node.remove(); });
     clearTimeout(catalogEventTimer);
     catalogEventTimer = null;
+    catalogRefreshDue = false;
     sessionEpoch++;
     if (listRequest) { listRequest.abort(); listRequest = null; }
     nextDownloadCheck = 0;
@@ -4986,7 +5026,7 @@
     if (document.visibilityState !== 'hidden') {
       watchSession();
       scheduleScan();
-      if (Date.now() - lastCatalogAt > 15000) { queueCatalogRefresh(); }
+      if (catalogRefreshDue || (!catalogRequest && Date.now() - lastCatalogAt > 15000)) { queueCatalogRefresh(); }
     }
   });
   setInterval(function refreshCatalogIfVisible() {

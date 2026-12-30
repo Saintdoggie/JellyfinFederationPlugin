@@ -3967,3 +3967,29 @@ test('standard layout hides the detail chip and cloud even with both enabled sep
   await settle(); await settle();
   assert.equal(w.document.querySelector('.federation-source-tag,.federation-badge-corner'), null);
 });
+
+test('missing, null, malformed and duplicate library replies preserve only the affected saved sources', async () => {
+  const h = pickerHarness();
+  const ids = ['good', 'absent', 'null', 'missing-id', 'duplicate', 'duplicate-server', 'disabled'];
+  h.api.setConfig({
+    RemoteServers: ids.map(Id => ({Id, Name:Id, Enabled:Id !== 'disabled'})),
+    LibraryMappings: [movieMapping(ids.map(ServerId => ({ ServerId, RemoteLibraryId:'a', RemoteLibraryName:'Films' })))]
+  });
+  h.api.load();
+  const film = {id:'a', name:'Films', collectionType:'movies'};
+  h.respond(0, {success:true, servers:[
+    {serverId:'good', libraries:[film]},
+    {serverId:'null', libraries:null},
+    {serverId:'missing-id', libraries:[{name:'Films'}]},
+    {serverId:'duplicate', libraries:[film,film]},
+    {serverId:'duplicate-server', libraries:[film]},
+    {serverId:'duplicate-server', libraries:[]},
+    {serverId:'unknown', libraries:[film]}
+  ]});
+  await settle();
+  assert.deepEqual(h.api.unavailable, ids.slice(1));
+  assert.deepEqual(h.api.pickerLibs.map(l => l.serverId), ['good']);
+  h.api.pickerLibs[0].selected = false;
+  assert.deepEqual(h.api.mappings()[0].RemoteLibrarySources.map(s => s.ServerId), ids.slice(1));
+  assert.doesNotMatch(h.q('#fedPickerList').innerHTML, /data-id="disabled"/);
+});

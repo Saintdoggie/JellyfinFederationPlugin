@@ -22,7 +22,7 @@ internal readonly record struct TmdbCoverLookup(string? Tmdb, string? Imdb, Cove
         if (entry.ItemType != "Movie" || entry.SplitFromKey != null) return null;
         var sources = entry.GetSourcesSnapshot();
         var meta = entry.Metadata;
-        var ids = WatchProviders.From(meta.ProviderIds);
+        var ids = CoverHint.Ids(entry);
         if (sources.Length == 0 || sources.Any(s => s.LinkedRevision != null
             || EditionIdentity.Conflicts(meta.ProviderIds, s.ProviderIds))) return null;
         if (sources.Length > 1 && (ids == null || sources.Any(s => !ids.Matches(WatchProviders.From(s.ProviderIds))

@@ -64,7 +64,7 @@ internal sealed class MoviePosterIndex
     {
         if (target.ItemType is not ("Movie" or "Series") || target.SplitFromKey != null
             || target.SingleSource() is not { LinkedRevision: null } source) return null;
-        if (WatchProviders.From(target.Metadata.ProviderIds) is { } ids)
+        if (CoverHint.Ids(target) is { } ids)
         {
             if (EditionIdentity.Conflicts(target.Metadata.ProviderIds, source.ProviderIds)) return null;
             return MatchById(target, ids);

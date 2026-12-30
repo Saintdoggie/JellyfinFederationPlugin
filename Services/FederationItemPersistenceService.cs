@@ -946,7 +946,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     var covers = new MoviePosterIndex(desired.Where(e => !hiddenKeys.Contains(e.Key)));
                     // Only allocate workers for active downloads. A slow batch
                     // must not create a waiting task for every title in a library.
-                    await Parallel.ForEachAsync(_artworkService.InRefreshOrder(artworkCandidates),
+                    await Parallel.ForEachAsync(_artworkService.PreparePostersAsync(artworkCandidates, cancellationToken),
                         new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = cancellationToken },
                         async (candidate, token) =>
                         {
@@ -1021,6 +1021,8 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 await EnsureArtistsAsync(desired, cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
+                if (complete && _artworkService != null)
+                    PublishCovers(LibraryCovers.Count(mapping.LocalLibraryName, artworkCandidates));
                 return complete;
             }
             catch (OperationCanceledException)

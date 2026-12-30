@@ -109,6 +109,63 @@ namespace Jellyfin.Plugin.Federation.Services
             return offset == 0 || offset == candidates.Count ? candidates : candidates.Skip(offset).Concat(candidates.Take(offset));
         }
 
+        // Warm the existing image-only grant cache for a bounded window of
+        // new covers. The download still checks the exact file, live pairing,
+        // permissions and local poster before using a grant. Existing artwork
+        // takes the old path so an unchanged library never asks for tokens.
+        internal async IAsyncEnumerable<(BaseItem Item, FederatedCacheEntry Entry)> PreparePostersAsync(
+            List<(BaseItem Item, FederatedCacheEntry Entry)> candidates,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            var individual = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var page in InRefreshOrder(candidates).Chunk(64))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                Dictionary<string, List<string>>? requests = null;
+                foreach (var (item, entry) in page)
+                {
+                    if (item.HasImage(ImageType.Primary, 0)
+                        || entry.SingleSource() is not { LinkedRevision: null } source
+                        || source.RemoteItemId == Guid.Empty || individual.Contains(source.ServerId)
+                        || IsStill(entry, source) || string.IsNullOrWhiteSpace(SourceTag(entry, source))
+                        || _federationManager.GetServer(source.ServerId) is not { Kind: ServerKind.Jellyfin, IsThroughLink: false }
+                        || !Permitted(_federationManager, entry, source)) continue;
+
+                    requests ??= new(StringComparer.Ordinal);
+                    if (!requests.TryGetValue(source.ServerId, out var ids)) requests[source.ServerId] = ids = [];
+                    ids.Add(source.RemoteItemId.ToString("N"));
+                }
+
+                if (requests != null)
+                {
+                    using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    budget.CancelAfter(TimeSpan.FromSeconds(3));
+                    foreach (var (server, ids) in requests)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (ids.Count < 2 || budget.IsCancellationRequested) continue;
+                        try
+                        {
+                            var client = _federationManager.GetClient(server);
+                            if (client == null) continue;
+                            var tokens = await client.GetImageTokensAsync(ids, budget.Token).ConfigureAwait(false);
+                            if (tokens.Values.Any(token => !string.IsNullOrEmpty(token))) continue;
+                        }
+                        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+                        {
+                            // Optional optimization. Older servers understand only individual requests.
+                        }
+                        individual.Add(server);
+                    }
+                }
+                foreach (var candidate in page)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    yield return candidate;
+                }
+            }
+        }
+
         private static bool CanLend(FederatedCacheEntry donor, FederatedSource source, bool replacingFrame)
             => source.LinkedRevision == null && !string.IsNullOrWhiteSpace(SourceTag(donor, source))
                 && !IsStill(donor, source) && (!replacingFrame || source.PrimaryImageAspectRatio is > 0 and < 1)

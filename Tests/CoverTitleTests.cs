@@ -19,6 +19,13 @@ public class CoverTitleTests
     [InlineData("Northern Lights [1080p] [Web-DL] [x264]", 2023)]
     [InlineData("Northern Ligths (2023)", null)]
     [InlineData("Northern.Lights.2023.1080p.AMZN.WEB-DL.DDP5.1.H.264-GROUP.mkv", null)]
+    [InlineData("Northern Lights (2023) [1080p] [WEBRip] [5.1] [YTS.MX].mp4", null)]
+    [InlineData("[QxR].Northern.Lights.2023.1080pWEB-DLx265.AAC2.0.mkv", null)]
+    [InlineData("Northern.Lights.2023.WEBDLH264.DDP51-GalaxyRG[TGx].mkv", 2023)]
+    [InlineData("Northern.Lights.[.2023.].mkv", null)]
+    [InlineData("Northern Lights ( 2023 )", null)]
+    [InlineData("Northern.Lights.2023.1080pWEBRip.AAC.5.1.[Tigole][QxR].mkv", null)]
+    [InlineData("Northern Lights 720pWebRipX264 E-AC3 5.1 [GRP]", 2023)]
     public void CommonLabelsAndSmallTyposHaveTheSameArtworkHint(string raw, int? year)
     {
         var target = CoverTitle.Parse(raw, year);
@@ -31,6 +38,15 @@ public class CoverTitleTests
     [InlineData("Northern Lights II (2023)")]
     [InlineData("Northern.Lights.2023.1080p-II.mkv")]
     [InlineData("Northern.Lights.2023.1080p-IMAX.mkv")]
+    [InlineData("Northern.Lights.2023.1080p-Extras.mkv")]
+    [InlineData("Northern.Lights.2023.1080p-Chapter.mkv")]
+    [InlineData("Northern.Lights.2023.1080p-Tmdb.mkv")]
+    [InlineData("Northern.Lights.2023.1080p-[II].mkv")]
+    [InlineData("Northern.Lights.2023.1080p.WEB-DL.[Part.2].[Group].mkv")]
+    [InlineData("[Group] Northern.Lights.2024.1080pWEBRipx264.mkv")]
+    [InlineData("Northern.Lights.2023.1080pWEBRipx264.DirectorsCut.[QxR].mkv")]
+    [InlineData("Northern.Lights.2023.1080pWEBRipx264.[UnknownLabel].mkv")]
+    [InlineData("Northern Lights (2023) [PSA]")]
     [InlineData("Northern Lights 2024 WEB-DL")]
     [InlineData("Northern Lights [2024]")]
     [InlineData("Northern Lights 2023 4K EXTENDED")]
@@ -52,8 +68,46 @@ public class CoverTitleTests
         Assert.Null(CoverTitle.Parse("bad\ud800", 2023));
         Assert.Null(CoverTitle.Parse("  ", 2023));
         Assert.Null(CoverTitle.Parse("Northern Lights", null));
+        Assert.Null(CoverTitle.Parse("___!!!___", 2023));
+        Assert.Null(CoverTitle.Parse("www.example.com", 2023));
+        Assert.Null(CoverTitle.Parse("Northern\u202eLights.2023.1080p.mkv", 2023));
+        Assert.Null(CoverTitle.Parse("Northern Lights [2023) 1080p", 2023));
+        Assert.Null(CoverTitle.Parse("Northern Lights (2023) [1080p", 2023));
+        Assert.Null(CoverTitle.Parse("Northern Lights [2023] 1080p]", 2023));
         Assert.Equal("blade runner 2049", CoverTitle.Parse("Blade Runner 2049 (2017)", 2017)?.Name);
         Assert.Equal("1917", CoverTitle.Parse("1917 (2019)", 2019)?.Name);
+    }
+
+    [Theory]
+    [InlineData("Blade.Runner.2049.2017.2160pWEB-DLH265.mkv", "blade runner 2049", 2017)]
+    [InlineData("1917.2019.1080p.BluRay.x264.[Group].mkv", "1917", 2019)]
+    [InlineData("[Group] Northern.Lights.Part.II.2023.1080p.WEB-DL.mkv", "northern lights part ii", 2023)]
+    [InlineData("Northern.Lights.2.2023.720pWEBRip.X264.[QxR].mkv", "northern lights 2", 2023)]
+    public void AdjacentYearNeverConsumesTitleNumbersOrParts(string raw, string expected, int year)
+    {
+        var parsed = CoverTitle.Parse(raw, null);
+        Assert.NotNull(parsed);
+        Assert.Equal(year, parsed.Value.Year);
+        Assert.Equal(expected, parsed.Value.Name);
+        Assert.Null(CoverTitle.Parse(raw, year + 1));
+    }
+
+    [Fact]
+    public void AccentFoldingKeepsNonLatinLettersDistinct()
+    {
+        Assert.Equal(CoverTitle.Parse("Café", 2023), CoverTitle.Parse("Cafe\u0301", 2023));
+        Assert.Equal("cafe", CoverTitle.Parse("Café", 2023)?.Name);
+        Assert.Equal(CoverTitle.Parse("ガ", 2023), CoverTitle.Parse("カ\u3099", 2023));
+        Assert.NotEqual(CoverTitle.Parse("ガ", 2023), CoverTitle.Parse("カ", 2023));
+    }
+
+    [Fact]
+    public void QualifiersAreNotSpellingErrors()
+    {
+        var chapter = CoverTitle.Parse("Northern Lights Chapter Two", 2023)!.Value;
+        var chapters = CoverTitle.Parse("Northern Lights Chapters Two", 2023)!.Value;
+        Assert.False(chapter.SameName(chapters));
+        Assert.False(chapter.CanUseAlias(chapters));
     }
 
     private readonly FederationItemCache _cache = new(NullLogger<FederationItemCache>.Instance);
@@ -102,6 +156,62 @@ public class CoverTitleTests
     {
         Assert.Null(TmdbCoverLookup.For(Film("Northern.Lights.2023.1080p.WEB-DL.H264.unknown-label.mkv")));
         Assert.NotNull(TmdbCoverLookup.For(Film("Northern.Lights.2023.1080p.WEB-DL.H264-Group.mkv")));
+        Assert.Null(TmdbCoverLookup.For(Film("Northern.Lights.2023.1080pWEBRipX264.[UnknownLabel].mkv")));
+        var cleaned = TmdbCoverLookup.For(Film("[Group].Northern.Lights.2023.1080pWEBRipx264.AAC2.0.mkv"));
+        Assert.Equal("northern lights", cleaned?.Search().Name);
+        Assert.Equal(2023, cleaned?.Search().Year);
+    }
+
+    [Theory]
+    [InlineData("video_unknown [tmdbid-123].mkv", "Tmdb", "123")]
+    [InlineData("8xA12 {tmdb-123}", "Tmdb", "123")]
+    [InlineData("disc_t00 [IMDBID-tt1234567]", "Imdb", "tt1234567")]
+    [InlineData("badname [imdb=TT1234567]", "Imdb", "tt1234567")]
+    public void CoverHintUsesOnlyAnExplicitValidatedIdAndNeverChangesIdentity(string name, string provider, string id)
+    {
+        var target = Film(name);
+        var donor = Film("Completely different name");
+        donor.Metadata.ProviderIds = new() { [provider] = id };
+        var index = new MoviePosterIndex([target, donor]);
+        Assert.Same(donor, index.Match(target));
+        var lookup = TmdbCoverLookup.For(target);
+        Assert.NotNull(lookup);
+        var search = lookup.Value.Search();
+        Assert.Equal(id, search.ProviderIds[provider]);
+        Assert.True(string.IsNullOrEmpty(search.Name));
+        Assert.True(string.IsNullOrEmpty(search.Path));
+        Assert.True(MovieIdentity.Untagged(target));
+        Assert.Equal(name, target.Metadata.Name);
+        Assert.Single(target.GetSourcesSnapshot());
+    }
+
+    [Theory]
+    [InlineData("video tmdbid-123")]
+    [InlineData("video [tmdbid-123] [tmdb-124]")]
+    [InlineData("video [tmdbid-123] [imdbid-tt1234567]")]
+    [InlineData("video [imdbid-123]")]
+    [InlineData("video [tmdbid-000]")]
+    [InlineData("video [tmdbid-123}")]
+    [InlineData("video [tmdbid-12345bad]")]
+    [InlineData("video [tmdbid-tt1234567]")]
+    [InlineData("https://example.com/[tmdbid-123]")]
+    public void CoverHintRejectsBareConflictingMalformedAndAddressLabels(string name)
+    {
+        var target = Film(name);
+        Assert.Null(CoverHint.Ids(target));
+        Assert.Null(TmdbCoverLookup.For(target));
+        Assert.Null(new MoviePosterIndex([Film("Unknown", "123")]).Match(target));
+    }
+
+    [Fact]
+    public void CatalogIdsTakePrecedenceOverFilenameHints()
+    {
+        var movie = Film("unknown [tmdb-123]", "456");
+        Assert.Equal("456", CoverHint.Ids(movie)?.Tmdb);
+        Assert.Null(new MoviePosterIndex([Film("Unknown", "123")]).Match(movie));
+        var series = Film("8xA {tvdb-123}", type: "Series");
+        Assert.Equal("123", CoverHint.Ids(series)?.Tvdb);
+        Assert.Null(TmdbCoverLookup.For(series));
     }
 
     [Fact]

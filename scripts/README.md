@@ -10,7 +10,7 @@ python3 scripts/federation_cover_smoke.py
 python3 scripts/federation_layout_smoke.py
 ```
 
-Both use disposable servers on an isolated network. The first compares actual image bytes after repairing a noisy movie title, skipping a sequel and uploading a manual replacement. The second changes the layout through the dashboard, checks the viewer’s library and movie details, then saves a destination and verifies the result after a restart. Neither enables online searches.
+Both use disposable servers on an isolated network. The first checks image bytes, poster summaries, a bracketed provider ID, noisy titles, a separate sequel and a manual replacement. The second compares grouped and classic catalogs, changes the layout, takes one owner offline, retries it through the dashboard and verifies the saved destination after a restart. Neither enables online searches.
 
 ## Flex login smoke test
 

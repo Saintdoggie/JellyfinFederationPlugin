@@ -786,7 +786,7 @@ public class RemoteServerClientPlaybackTests
     [Fact]
     public async Task GetLibrariesAsync_CallsPeerEndpoint_NoUserResolution()
     {
-        var librariesJson = "{\"Items\":[{\"Id\":\"lib-1\",\"Name\":\"Movies\",\"CollectionType\":\"movies\"}],\"TotalRecordCount\":1}";
+        var librariesJson = "{\"Items\":[{\"Id\":\"154f176c-3e4e-4c9b-bc88-4b105528ccbf\",\"Name\":\"Movies\",\"CollectionType\":\"movies\"}],\"TotalRecordCount\":1}";
         var handler = new FakeHttpMessageHandler(librariesJson: librariesJson);
         var httpClient = new HttpClient(handler) { BaseAddress = new Uri("http://fake.local") };
 

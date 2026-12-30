@@ -10,10 +10,13 @@ from federation_ui_lab import Lab
 DONOR = 'Northern Lights'
 TARGET = 'Norhtern.Lights.2023.2160p.WEB-DL.HEVC-GRP.mkv'
 SEQUEL = 'Northern Lights 2'
+TAGGED = 'Disc_05_t09 [imdbid-tt9988234]'
+ENCODE = 'Norhtern.Lights.2023.1080pWEBRipX264.AAC2.0.[Group].mkv'
+TITLES = [DONOR, TARGET, SEQUEL, TAGGED, ENCODE]
 
 
 def fixture(parent, seed):
-    for index, title in enumerate([DONOR, TARGET, SEQUEL]):
+    for index, title in enumerate(TITLES):
         folder = parent / f'QA Fixture {index}'
         folder.mkdir()
         shutil.copy(seed, folder / 'film.mkv')
@@ -22,7 +25,7 @@ def fixture(parent, seed):
         size = '200x300' if not index else '320x180'
         qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'color=c=blue:s={size}',
                 '-frames:v', '1', '-y', folder / 'poster.jpg'])
-    return 3
+    return len(TITLES)
 
 
 def smoke():
@@ -33,7 +36,7 @@ def smoke():
         base, admin, viewer = receiver['base'], receiver['admin'], receiver['viewer']
         def films():
             rows = lab.movies(base, viewer)
-            return {r['Name']: r for r in rows if 'Lights' in r['Name']}
+            return {r['Name']: r for r in rows if r['Name'] in TITLES}
         def image(item):
             return qa.request(base, '/Items/' + item['Id'] + '/Images/Primary', viewer, raw=True)[1]
         def refresh():
@@ -43,12 +46,19 @@ def smoke():
             return row['ProviderIds'].get('FederationPrimaryImageTag', '')
         refresh()
         rows = films()
-        qa.check(set(rows) == {DONOR, TARGET, SEQUEL}, 'Expected three independent movie cards')
-        qa.check(marker(rows[TARGET]).startswith('matched:'), 'Frame won over a permitted poster')
+        qa.check(set(rows) == set(TITLES), 'Expected independent movie cards for all fixture titles')
+        for name in [TARGET, TAGGED, ENCODE]:
+            qa.check(marker(rows[name]).startswith('matched:'), 'Frame won over a permitted poster for ' + name)
+            qa.check('Imdb' not in rows[name]['ProviderIds'], 'Artwork changed the movie identity')
+            qa.check(image(rows[name]) == image(rows[DONOR]), 'Wrong poster bytes for ' + name)
         qa.check(not marker(rows[SEQUEL]).startswith('matched:'), 'Sequel borrowed another poster')
         poster = image(rows[DONOR])
         qa.check(poster == image(rows[TARGET]) and poster != image(rows[SEQUEL]), 'Wrong poster bytes')
-        qa.check('Imdb' not in rows[TARGET]['ProviderIds'], 'Artwork imported an unrelated identity')
+        def summary():
+            reports = qa.request(base, '/Plugins/Federation/Sync/Status', admin)['covers']
+            return next(row for row in reports if row['library'] == 'QA Native')
+        qa.check(summary()['matched'] == 3 and summary()['online'] == 0, 'Poster status did not match the three repaired cards')
+        qa.request(base, '/Plugins/Federation/Sync/Status', viewer, expected=403, raw=True)
         keys = {name: r['Id'] for name, r in rows.items()}
         refresh()
         qa.check({name: r['Id'] for name, r in films().items()} == keys, 'A title changed identity')
@@ -63,7 +73,8 @@ def smoke():
         qa.check(replaced != poster, 'Manual poster did not install')
         refresh()
         qa.check(image(rows[TARGET]) == replaced, 'Manual poster was replaced during refresh')
-        print('COVERS PASS  portrait over frame, independent IDs, sequel rejected, manual poster preserved')
+        qa.check(summary()['matched'] == 2, 'The dashboard still counted a manual replacement as borrowed')
+        print('COVERS PASS  portrait over frame, bracketed IDs and compact encodes, independent IDs, sequel rejected, manual poster preserved')
     finally:
         lab.down()
         shutil.rmtree(lab.work, ignore_errors=True)
