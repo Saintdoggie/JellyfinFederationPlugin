@@ -10,7 +10,7 @@ their titles in your own libraries without copying the files. A reachable Direct
 This is NOT true federation: it does not connect you to unknown public Jellyfin servers. You only
 connect with servers whose admins you send a friend request to (or accept one from).
 
-Current release: **2.4.0** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
+Current release: **2.5.0** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
 
 ## Get started
 
@@ -81,6 +81,12 @@ Two files can show the same scene at different byte offsets. If the original dis
 
 If a shared MP4 freezes after you skip back, update the Jellyfin server you sign in to and start a new play. Version 2.1.1 lets a compatible browser request the original video by byte range when it has one H.264 picture track and one AAC sound track. Direct mode gets it from the owner when the browser can reach it. Proxy mode uses the existing relay. Keep your current quality and sharing settings.
 
+### Start small, upgrade once
+
+If one friend has a small copy and another has a sharper file with limited upload, try **Settings → Advanced → Playback → Jellyfin Web → Start small, upgrade once**. Reload Web and start on **Auto**. A compatible small copy can start first while the other owner prepares a version within its upload budget. The player switches once if the sharper version buffers fast enough. An emergency fallback stays on the lighter copy.
+
+For a 16 Mbps upload, **Friends → Manage → Connection → Server details and quality limits → Estimate a manual cap** suggests 12 Mbps. The owner may need to convert a large original. Manual version selections stay pinned. [Setup, requirements and bandwidth examples](docs/ONE-UPGRADE.md)
+
 ### When a friend is slow
 
 For a new native playback request with a verified direct copy, Federation gives alternate servers 750 ms more to reply. A named version, resume, selected track or conversion keeps the normal checks. When Jellyfin asks for the same already negotiated file during a seek, a warm lookup can skip unrelated friends. If a sync detects a changed file, the next playback lookup refreshes its tracks.
@@ -129,9 +135,9 @@ With both peers on 1.5.0 or newer, a warmed index page can send only the changed
 
 The built-in compressor works automatically. [Optional Rust and Blood compression and build instructions](native/blood/README.md) are available for Linux x64.
 
-### Upgrading to 2.4
+### Upgrading to 2.5
 
-Federation 2.4 keeps the existing Jellyfin 12 catalog and plugin ID. Keep your existing friends and library mappings. You do not need to pair again. You can upgrade one server at a time. Update the receiving server and reload Jellyfin Web for the library picker, smaller catalog responses and poster repair. If you use Plex, update your existing Plex integration to the matching 2.4.0 package.
+Federation 2.5 keeps the existing Jellyfin 12 catalog and plugin ID. Keep your existing friends and library mappings. You do not need to pair again. You can upgrade one server at a time. Update the receiving server and reload Jellyfin Web for the optional one-upgrade player and connection calculator. If you use Plex, update your existing Plex integration to the matching 2.5.0 package.
 
 Back up the Jellyfin configuration, database and Federation plugin data before upgrading. Install the new version, restart Jellyfin and check the last successful sync for each library. For rollback, stop Jellyfin and restore the previous plugin and matching backup together.
 
@@ -190,7 +196,7 @@ Open **Settings → Advanced** to search all settings.
 
 ## Requirements
 
-- Jellyfin 12.x for the current release (2.4.0, built for .NET 10).
+- Jellyfin 12.x for the current release (2.5.0, built for .NET 10).
 - Jellyfin 10.11.x: use 0.0.135 (the last 10.11 build). The 12.x plugin cannot load on 10.11.
 - Use a server address your friends can reach, or [pair by code](docs/PAIRING.md) on supported Linux servers. Pairing requires outbound UDP, QUIC and ML-KEM support on both sides. Some routers prevent a direct server link.
 
@@ -200,7 +206,7 @@ Open **Settings → Advanced** to search all settings.
    `https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/manifest.json`
 2. Install the **Jellyfin Federation** plugin from the catalog.
 3. Restart Jellyfin, then open Dashboard → Plugins → Federation.
-4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-2.4.0.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
+4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-2.5.0.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
 
 Existing friend connections and settings are kept when you update. Plex settings and cached titles
 are also retained while the add-in is absent, but those sources cannot refresh or play until it is installed.

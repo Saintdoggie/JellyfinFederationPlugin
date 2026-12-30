@@ -7738,6 +7738,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 config.AdaptiveQualityLadder,
                 config.FastStartProbing,
                 config.EnableAdaptivePlayback,
+                config.UseSingleUpgrade,
                 config.PreferHigherQualityRemotes,
                 config.EnableQualityReplacementActions,
                 config.AutoProvisionLibraries,

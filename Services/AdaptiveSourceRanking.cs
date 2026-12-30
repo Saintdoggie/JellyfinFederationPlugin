@@ -100,6 +100,21 @@ public sealed class AdaptiveSourceRanking
         }
     }
 
+    // A configured ceiling (including Auto's pending-measurement 10 Mbps)
+    // cannot establish that the route actually sustains it. Leave unknown
+    // capacity absent and keep a measured sub-Mbps bottleneck at zero.
+    internal int? BudgetMbps(string serverId, double? measuredLinkMbps, int? capMbps)
+    {
+        var (transfer, at, _) = HealthMeasurements(serverId);
+        var now = _clock.GetUtcNow().UtcDateTime;
+        var measured = measuredLinkMbps is > 0 && double.IsFinite(measuredLinkMbps.Value)
+            ? measuredLinkMbps.Value : double.PositiveInfinity;
+        if (transfer is > 0 && double.IsFinite(transfer.Value) && at <= now && now - at < TimeSpan.FromMinutes(5))
+            measured = Math.Min(measured, transfer.Value);
+        if (!double.IsFinite(measured)) return null;
+        return (int)Math.Floor(Math.Min(measured * 0.8, capMbps is > 0 ? capMbps.Value : int.MaxValue));
+    }
+
     public double Score(RemoteServer server, long bitrate, int height, int? capMbps)
     {
         var reliability = 0.85;

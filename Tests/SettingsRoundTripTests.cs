@@ -1,6 +1,8 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Jellyfin.Plugin.Federation.Api;
 using Jellyfin.Plugin.Federation.Configuration;
@@ -39,6 +41,27 @@ public class SettingsRoundTripTests
     }
 
     [Fact]
+    public void SingleUpgradeRequiresOptInAndSurvivesSettingsRoundTrips()
+    {
+        var defaults = new PluginConfiguration();
+        Assert.False(defaults.EnableAdaptivePlayback);
+        Assert.False(defaults.UseSingleUpgrade);
+
+        // An existing adaptive viewer keeps the original switching behaviour.
+        var existing = ConfigurationUpdate.Merge(new JsonObject { ["EnableAdaptivePlayback"] = true }, defaults);
+        Assert.False(existing.UseSingleUpgrade);
+        var enabled = ConfigurationUpdate.Merge(new JsonObject { ["UseSingleUpgrade"] = true }, existing);
+        var saved = ConfigurationUpdate.Merge(new JsonObject { ["RefreshIntervalHours"] = 8 }, enabled);
+        var sanitized = JsonSerializer.SerializeToElement(FederationController.Sanitize(saved));
+        Assert.True(sanitized.GetProperty("EnableAdaptivePlayback").GetBoolean());
+        Assert.True(sanitized.GetProperty("UseSingleUpgrade").GetBoolean());
+
+        var reverted = ConfigurationUpdate.Merge(new JsonObject { ["UseSingleUpgrade"] = false }, saved);
+        Assert.True(reverted.EnableAdaptivePlayback);
+        Assert.False(reverted.UseSingleUpgrade);
+    }
+
+    [Fact]
     public void EveryControlTheMainFormSavesIsAlsoReturnedByTheGet()
     {
         var page = File.ReadAllText(RepoFile("Web/admin/configPage.html"));
@@ -54,6 +77,8 @@ public class SettingsRoundTripTests
             .ToList();
         Assert.Contains("ShowPlaybackServerLabel", saved);
         Assert.Contains("SmartSourceSelection", saved);
+        Assert.Contains("EnableAdaptivePlayback", saved);
+        Assert.Contains("UseSingleUpgrade", saved);
         Assert.True(saved.Count >= 10, "the save block was not found where expected");
 
         var returned = FederationController.Sanitize(new PluginConfiguration()).GetType().GetProperties().Select(p => p.Name).ToHashSet(StringComparer.Ordinal);

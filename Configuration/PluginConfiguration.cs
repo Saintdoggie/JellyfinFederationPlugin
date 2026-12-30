@@ -148,6 +148,12 @@ namespace Jellyfin.Plugin.Federation.Configuration
         public bool EnableAdaptivePlayback { get; set; } = false;
 
         /// <summary>
+        /// Start an eligible Auto play in Jellyfin Web on a smaller copy and allow
+        /// one buffered upgrade. Only applies with <see cref="EnableAdaptivePlayback"/>.
+        /// </summary>
+        public bool UseSingleUpgrade { get; set; } = false;
+
+        /// <summary>
         /// Gets or sets a value indicating whether the config page should compare
         /// each locally-owned item against its federated dedup counterparts (see
         /// <see cref="DedupProviderIds"/>) and surface any where a friend's server

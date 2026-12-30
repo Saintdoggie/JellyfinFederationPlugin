@@ -34,7 +34,7 @@ def hls_version():
     return json.loads((qa.REPO / 'node_modules/hls.js/package.json').read_text())['version']
 
 
-def smoke(*, recovery=None, mode='Direct', isolated=False, mkv=False, alternate_encode=False):
+def smoke(*, recovery=None, mode='Direct', isolated=False, mkv=False, alternate_encode=False, single_upgrade=False):
     work = Path(tempfile.mkdtemp(prefix='federation-standby-qa-')); os.chmod(work, 0o700)
     suffix = secrets.token_hex(5)
     network = 'fed-standby-' + suffix
@@ -49,11 +49,20 @@ def smoke(*, recovery=None, mode='Direct', isolated=False, mkv=False, alternate_
             movie = movie.with_suffix('.mp4')
         qa.FFMPEG_PREFIX = ['podman', 'run', '--rm', '--security-opt', 'label=disable', '-v', f'{work}:{work}',
             '--entrypoint', '/usr/lib/jellyfin-ffmpeg/ffmpeg', qa.JELLYFIN_IMAGE]
-        qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=24', '-f', 'lavfi', '-i',
-            'sine=frequency=440:sample_rate=48000', '-t', '90', '-c:v', 'libx264', '-preset', 'veryfast', '-b:v', '6M',
-            # Preserve the long GOP used by the browser seek regression.
-            *(['-g', '250'] if recovery is not None else []),
-            '-c:a', 'aac', '-metadata:s:a:0', 'language=eng', '-y', movie])
+        if single_upgrade:
+            # High-rate 4K test pattern, silent AAC, same timeline as the small encode.
+            qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=3840x2160:rate=24',
+                    '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', '48', '-c:v', 'libx264',
+                    '-threads', '6', '-preset', 'ultrafast', '-b:v', '100M', '-minrate', '100M',
+                    '-maxrate', '100M', '-bufsize', '40M', '-x264-params',
+                    'nal-hrd=cbr:force-cfr=1:keyint=48:min-keyint=48:scenecut=0',
+                    '-c:a', 'aac', '-metadata:s:a:0', 'language=eng', '-y', movie])
+        else:
+            qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=24', '-f', 'lavfi', '-i',
+                'sine=frequency=440:sample_rate=48000', '-t', '90', '-c:v', 'libx264', '-preset', 'veryfast', '-b:v', '6M',
+                # Preserve the long GOP used by the browser seek regression.
+                *(['-g', '250'] if recovery is not None else []),
+                '-c:a', 'aac', '-metadata:s:a:0', 'language=eng', '-y', movie])
         if alternate_encode:
             alternate = work / 'alternate'
             alternate.mkdir()
@@ -96,7 +105,12 @@ def smoke(*, recovery=None, mode='Direct', isolated=False, mkv=False, alternate_
             qa.request(friend['base'], '/Library/VirtualFolders?name=QA%20Native&collectionType=movies&refreshLibrary=true', friend['admin'],
                 {'LibraryOptions':{'PathInfos':[{'Path':'/media'}],'EnableRealtimeMonitor':False,'EnableInternetProviders':False}}, expected=204)
         for friend in friends:
-            qa.wait_for(lambda: movies(friend['base'], friend['admin']), 'A friend did not scan its media')
+            def scanned():
+                result = movies(friend['base'], friend['admin'])
+                if not result:
+                    qa.request(friend['base'], '/Library/Refresh', friend['admin'], {}, expected=204)
+                return result
+            qa.wait_for(scanned, 'A friend did not scan its media')
 
         stage = 'friendship with both friends, one library from the two of them'
         sources = []
@@ -113,11 +127,16 @@ def smoke(*, recovery=None, mode='Direct', isolated=False, mkv=False, alternate_
             friend = next(f for f in friends if f['host'] in (remote.get('Url') or '') or f['name'] in (remote.get('Url') or ''))
             friend['id'] = remote['Id']
             remote['WanCapMode'] = 'Off'
+            if single_upgrade:
+                remote.update(WanCapMode='Manual', WanMaxBitrateMbps=12 if friend is friends[0] else 8,
+                              WanMaxHeight=1080, Priority=friends.index(friend) + 1)
             remote['StreamingMode'] = mode
             sources.append({'ServerId': remote['Id'], 'RemoteLibraryId': friend['library']})
         settings['LibraryMappings'] = [{'LocalLibraryName':'QA Federated','MediaType':'Movie','Enabled':True,'AutoProvision':True,
             'RemoteLibrarySources': sources}]
-        settings['SmartSourceSelection'] = True
+        settings['SmartSourceSelection'] = not single_upgrade
+        if single_upgrade:
+            settings.update(EnableAdaptivePlayback=True, UseSingleUpgrade=True, AdaptiveQualityLadder=True)
         settings['EnableDedup'] = True
         qa.request(base, '/Plugins/Federation/Configuration', admin, settings)
         qa.request(base, '/Plugins/Federation/ProvisionLibraries', admin, {})
@@ -304,12 +323,16 @@ def smoke(*, recovery=None, mode='Direct', isolated=False, mkv=False, alternate_
               f'asked {moving_to["name"]} after {moved_after:.0f}s and played on to {final["time"]:.0f}s; longest pause {longest_pause:.1f}s', flush=True)
     except Exception as e:
         detail = str(e) if isinstance(e, (RuntimeError, KeyError, StopIteration)) else f'{type(e).__name__}: {e}'
+        if single_upgrade:
+            raise RuntimeError(f'{stage}: {detail}') from None
         raise RuntimeError(f'{stage}: {detail}. Private fixture retained at {work}; do not publish logs.') from None
     finally:
         for name in reversed(created):
             subprocess.run(['podman','stop','-t','2',name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             subprocess.run(['podman','rm',name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(['podman','network','rm',network], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if single_upgrade:
+            shutil.rmtree(work, ignore_errors=True)
         print('STANDBY: isolated containers cleaned up; production untouched', flush=True)
 
 

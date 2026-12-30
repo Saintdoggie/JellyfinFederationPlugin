@@ -684,6 +684,12 @@
                 #federationConfigPage .fed-route-guide { display:block; padding-inline-start:.8em; border-inline-start:2px solid var(--fed-accent); overflow-wrap:anywhere; }
                 #federationConfigPage .fed-route-guide strong { display:block; font-weight:600; }
                 #federationConfigPage .fed-route-choice .fed-hint { margin-bottom:0; }
+                #federationConfigPage .fed-upload-budget { margin:.8em 0; padding:.7em 1em; border-radius:.55em; background:var(--fed-input-bg); overflow-wrap:anywhere; }
+                #federationConfigPage .fed-upload-budget[hidden], #federationConfigPage .fed-upload-budget button[hidden] { display:none; }
+                #federationConfigPage .fed-upload-budget > summary { cursor:pointer; font-weight:600; }
+                #federationConfigPage .fed-upload-budget .fed-input { display:block; max-width:15em; width:100%; margin:.4em 0; box-sizing:border-box; }
+                #federationConfigPage .fed-upload-budget .fed-hint { margin:.6em 0; }
+                #federationConfigPage .fed-upload-budget button { margin:.4em 0 0; }
                 #federationConfigPage [data-privacy-peer] { min-width:0; overflow-wrap:anywhere; }
                 #federationConfigPage [data-privacy-peer] fieldset { min-width:0; border:1px solid var(--fed-border-soft); margin:1em 0; padding:1em; }
                 #federationConfigPage [data-privacy-peer] .fed-label { display:block; margin:.75em 0; }
@@ -1384,8 +1390,18 @@
                             </details>
                             <label class="fed-check-label" data-basic><input type="checkbox" id="fedChkCloudBadge" class="emby-checkbox fed-check" /> Show a cloud on shared posters</label>
                             <p class="fieldDescription" data-basic>Identify movies and shows that come from a friend.</p>
-                            <label class="fed-check-label"><input type="checkbox" id="fedChkAdaptivePlayback" class="emby-checkbox fed-check" /> Switch between friends' copies during playback <span class="fed-pill fed-pill-off">Beta</span></label>
-                            <p class="fieldDescription">Web player only. Uses more bandwidth and sometimes a second conversion. Reload the web page after changing it.</p>
+                            <div class="fed-subcard" role="group" aria-labelledby="fedAdaptiveTitle" data-filter-together>
+                                <h4 class="fed-subhead" id="fedAdaptiveTitle">Jellyfin Web <span class="fed-pill fed-pill-off">Beta</span></h4>
+                                <label class="fed-check-label"><input type="checkbox" id="fedChkAdaptivePlayback" class="emby-checkbox fed-check" aria-describedby="fedAdaptiveHelp" /> Adaptive playback</label>
+                                <p class="fieldDescription" id="fedAdaptiveHelp">Switch between friends’ copies on Auto. This can use extra bandwidth and a second conversion. Turn this off to disable both options.</p>
+                                <label class="fed-check-label"><input type="checkbox" id="fedChkSingleUpgrade" class="emby-checkbox fed-check" aria-describedby="fedSingleUpgradeHelp" /> Start small, upgrade once</label>
+                                <p class="fieldDescription" id="fedSingleUpgradeHelp">Also enables adaptive playback. When you play from the beginning on Auto, start with a smaller copy if available. Upgrade only after the better copy has buffered enough to play smoothly. Manual picks stay on the chosen copy.</p>
+                                <details class="fed-more">
+                                    <summary>What if the upload is slow?</summary>
+                                    <p class="fieldDescription">The other server may convert the higher-quality copy to fit its upload speed. If it can’t keep up, the smaller copy keeps playing. After an emergency fallback, the player won’t try another upgrade during this play.</p>
+                                </details>
+                                <p class="fed-hint" id="fedAdaptiveMode" role="status" aria-live="polite"></p>
+                            </div>
                         </div>
                     </details>
 
@@ -3863,6 +3879,76 @@
                             ' Check Playback Info for the actual route.</p></div>';
                     }
 
+                    function uploadBudget(server, i) {
+                        if (server.Kind || server.Paired || server.ViaLinkedServerId) { return ''; }
+                        return '<details class="fed-upload-budget" id="fedUploadBudget' + i + '" data-id="' + escapeHtml(server.Id) + '"'
+                            + (server.StreamingMode === 1 ? ' hidden' : '') + '><summary>Estimate a manual cap</summary>'
+                            + '<p class="fed-hint" id="fedBudgetHelp' + i + '">Enter the full upload available from the server with the file. Simultaneous conversions share the cap. The estimate leaves 20% free and rounds down.</p>'
+                            + '<label for="fedUpload' + i + '">Available upload (Mbps)</label>'
+                            + '<input class="emby-input fed-input fed-upload-rate" id="fedUpload' + i + '" type="text" inputmode="decimal" autocomplete="off" maxlength="16" placeholder="e.g. 16" aria-describedby="fedBudgetHelp' + i + ' fedBudgetResult' + i + '" />'
+                            + '<p class="fed-hint fed-budget-result" id="fedBudgetResult' + i + '" role="status" aria-live="polite"></p>'
+                            + '<button type="button" class="emby-button raised" data-fed-action="use-upload-budget" aria-describedby="fedBudgetAction' + i + '" hidden disabled></button>'
+                            + '<p class="fed-hint" id="fedBudgetAction' + i + '">Entering a speed only previews the estimate. Choose Use to switch this friend to Manual and save the cap.</p></details>';
+                    }
+
+                    function previewUploadBudget(box) {
+                        var input = box.querySelector('.fed-upload-rate');
+                        var raw = input.value.trim();
+                        var speed = /^(?:[0-9]+(?:[.,][0-9]+)?|[.,][0-9]+)$/.test(raw) ? Number(raw.replace(',', '.')) : 0;
+                        var cap = Math.floor(speed * 0.8);
+                        // A zero manual cap is uncapped. Never suggest or apply it.
+                        var valid = cap >= 1 && cap <= 2147483647;
+                        var action = box.querySelector('[data-fed-action="use-upload-budget"]');
+                        action.hidden = action.disabled = !valid;
+                        action.dataset.cap = valid ? String(cap) : '';
+                        action.textContent = valid ? 'Use ' + cap + ' Mbps' : '';
+                        input.setAttribute('aria-invalid', raw && !valid ? 'true' : 'false');
+                        var text = '';
+                        if (valid) {
+                            text = 'Suggested cap is ' + cap + ' Mbps for this connection.';
+                            // For the original alone, subtract the two hours of
+                            // download during playback from the full transfer time.
+                            var minutes = Math.floor(120 * (100 - speed) / speed);
+                            if (minutes >= 1) {
+                                var hours = Math.floor(minutes / 60);
+                                var headStart = (hours ? hours + ' h' : '') + (minutes % 60 ? ' ' + (minutes % 60) + ' min' : '');
+                                text += ' Without a starter copy or conversion, a two-hour original averaging 100 Mbps would need at least '
+                                    + headStart.trim() + ' of preloading at a steady ' + speed + ' Mbps before playback.';
+                            }
+                        } else if (raw) {
+                            text = speed > 0 && cap < 1 ? 'Too slow for a whole Mbps after leaving headroom. A cap of zero would remove the limit.'
+                                : 'Enter a positive upload speed in Mbps, such as 16 or 12.5.';
+                        }
+                        box.querySelector('.fed-budget-result').textContent = text;
+                        return valid ? cap : null;
+                    }
+
+                    function applyUploadBudget(button) {
+                        var box = button.closest('.fed-upload-budget');
+                        if (!box || box.hidden || !dashboardActive()) { return; }
+                        var id = box.dataset.id;
+                        var i = serverIndex(id);
+                        var server = currentConfig.RemoteServers[i];
+                        if (!server || server.Kind || server.Paired || server.ViaLinkedServerId || box !== q('#fedUploadBudget' + i)) { return; }
+                        var route = q('#fedMode' + i);
+                        // Autofill can change the number without an input event.
+                        // Never save a different rate from the one on the button.
+                        var offered = button.dataset.cap;
+                        var cap = previewUploadBudget(box);
+                        if (!route || route.value !== '0' || !cap || offered !== String(cap)) { return; }
+                        var edit = serverWrites.get(id);
+                        var pending = edit && (edit.next || edit.active);
+                        var current = pending ? pending.body : server;
+                        var mode = q('.fedSrvWanMode[data-i="' + i + '"]');
+                        var bitrate = q('.fedSrvWanBitrate[data-i="' + i + '"]');
+                        if (!mode || !bitrate) { return; }
+                        mode.value = '1';
+                        bitrate.value = String(cap);
+                        if (current.WanCapMode !== 1 || current.WanMaxBitrateMbps !== cap) {
+                            saveServerDetails(i, false, false);
+                        }
+                    }
+
                     function renderFriendAdvanced(server, i) {
                         if (server.Kind === 3) {
                             return '<p class="fed-hint">Private Flex source. The address is never shown or shared. All playback and artwork pass through this server; regular copies take priority. Remove and sign in again to change credentials.</p>' +
@@ -3888,14 +3974,14 @@
                         html += '</div>';
 
                         html += '<div class="fed-inline">';
-                        html += '<div class="fed-input-container"><label class="fed-label">WAN bitrate cap</label>';
-                        html += '<select class="emby-select fed-select fedSrvWanMode" data-i="' + i + '">';
+                        html += '<div class="fed-input-container"><label class="fed-label" for="fedWanMode' + i + '">WAN bitrate cap</label>';
+                        html += '<select id="fedWanMode' + i + '" class="emby-select fed-select fedSrvWanMode" data-i="' + i + '">';
                         html += '<option value="0"' + ((server.WanCapMode || 0) === 0 ? ' selected' : '') + '>Auto (recommended)</option>';
                         html += '<option value="1"' + (server.WanCapMode === 1 ? ' selected' : '') + '>Manual</option>';
                         html += '<option value="2"' + (server.WanCapMode === 2 ? ' selected' : '') + '>Off (no bitrate cap)</option>';
                         html += '</select></div>';
-                        html += '<div class="fed-input-container"><label class="fed-label">Manual bitrate, Mbps (Manual mode only)</label>';
-                        html += '<input type="number" min="0" class="emby-input fed-input fedSrvWanBitrate" data-i="' + i + '" value="' + (server.WanMaxBitrateMbps || 0) + '" /></div>';
+                        html += '<div class="fed-input-container"><label class="fed-label" for="fedWanBitrate' + i + '">Manual bitrate, Mbps (Manual mode only)</label>';
+                        html += '<input id="fedWanBitrate' + i + '" type="number" min="0" class="emby-input fed-input fedSrvWanBitrate" data-i="' + i + '" value="' + (server.WanMaxBitrateMbps || 0) + '" /></div>';
                         html += '<div class="fed-input-container"><label class="fed-label">Max height, px (Direct mode only, 0 = no cap)</label>';
                         html += '<input type="number" min="0" class="emby-input fed-input fedSrvWanHeight" data-i="' + i + '" value="' + (server.WanMaxHeight === undefined || server.WanMaxHeight === null ? 1080 : server.WanMaxHeight) + '" /></div>';
                         html += '</div>';
@@ -3903,6 +3989,7 @@
                             ? 'Use <strong>Manual</strong> for a Plex bitrate limit.'
                             : '<strong>Auto</strong> estimates the available internet bandwidth. <strong>Manual</strong> uses the limit you enter in Mbps.') +
                             ' <strong>Off</strong> removes this bitrate limit. The player may still need conversion.</p>';
+                        html += uploadBudget(server, i);
 
                         html += '<label class="fed-check-label"><input type="checkbox" class="fed-check fedSrvEnabled" data-i="' + i + '" ' + (server.Enabled !== false ? 'checked' : '') + ' /> Use this friend (sync and play their titles)</label>';
                         html += '</div></details>';
@@ -9311,7 +9398,8 @@
                             var trailing = current && !current.nested
                                 && el.matches('p.fieldDescription, details.fed-more, .fed-srvstatus, .fed-hint');
                             if (!trailing) {
-                                current = { els: [], nested: el.classList.contains('fed-subcard') ? el : null };
+                                // A switch that enables another switch keeps its prerequisite visible.
+                                current = { els: [], nested: el.matches('.fed-subcard:not([data-filter-together])') ? el : null };
                                 units.push(current);
                             }
 
@@ -9869,6 +9957,18 @@
                         });
                     }
 
+                    function updateAdaptiveOptions(changed) {
+                        var adaptive = q('#fedChkAdaptivePlayback');
+                        var once = q('#fedChkSingleUpgrade');
+                        // Only a deliberate change can turn on the player preview.
+                        // Loading a saved preference never changes the master switch.
+                        if (changed === once && once.checked) { adaptive.checked = true; }
+                        if (changed === adaptive && !adaptive.checked) { once.checked = false; }
+                        var mode = !adaptive.checked ? 'Adaptive playback is off.'
+                            : once.checked ? 'At most one upgrade per play.' : 'Automatic copy switching is on.';
+                        q('#fedAdaptiveMode').textContent = mode + ' Reload Jellyfin Web after saving.';
+                    }
+
                     function setCloudBadgeToggle(enabled) {
                         var box = q('#fedChkCloudBadge');
                         if (box) {
@@ -9953,6 +10053,8 @@
                             q('#fedTxtRefreshHours').value = currentConfig.RefreshIntervalHours || 1;
                             q('#fedChkPreferQuality').checked = currentConfig.PreferHigherQualityRemotes === true;
                             q('#fedChkAdaptivePlayback').checked = currentConfig.EnableAdaptivePlayback === true;
+                            q('#fedChkSingleUpgrade').checked = currentConfig.UseSingleUpgrade === true;
+                            updateAdaptiveOptions();
                             loadRemoteTranscodeSettings();
                             loadFavoritesSettings();
                             loadWatchPartySettings();
@@ -10143,6 +10245,7 @@
                             PlexStrmExportPath: currentConfig.PlexStrmExportPath || '',
                             PreferHigherQualityRemotes: q('#fedChkPreferQuality').checked,
                             EnableAdaptivePlayback: q('#fedChkAdaptivePlayback').checked,
+                            UseSingleUpgrade: q('#fedChkSingleUpgrade').checked,
                             // Retired: quality review is now delete-only storage
                             // cleanup and never starts a replacement transfer.
                             EnableQualityReplacementActions: false,
@@ -10441,6 +10544,10 @@
                         }, true);
 
                         page.addEventListener('input', function (e) {
+                            if (e.target && e.target.classList.contains('fed-upload-rate')) {
+                                previewUploadBudget(e.target.closest('.fed-upload-budget'));
+                                return;
+                            }
                             if (e.target && e.target.classList.contains('fedMapName')) { setLibrariesDirty(true); return; }
                             if (e.target && e.target.id === 'fedPickerSearch') { renderPicker(); return; }
                             if (e.target && e.target.id === 'fedCatalogSearch') { updateCatalogBulkControls(); }
@@ -10476,6 +10583,10 @@
                         }, true);
 
                         page.addEventListener('keydown', function (e) {
+                            if (e.key === 'Enter' && e.target && e.target.classList.contains('fed-upload-rate')) {
+                                e.preventDefault();
+                                return;
+                            }
                             if (e.target && e.target.id === 'fedPickerSearch') {
                                 if (e.key === 'Enter') { e.preventDefault(); }
                                 if (e.key === 'Escape') { e.target.value = ''; renderPicker(); }
@@ -10533,6 +10644,9 @@
                             var i = parseInt(t.getAttribute('data-i') || '0', 10);
                             var friendId = t.getAttribute('data-id');
                             switch (t.getAttribute('data-fed-action')) {
+                                case 'use-upload-budget':
+                                    applyUploadBudget(t);
+                                    break;
                                 case 'switch-tab':
                                     switchTab(t.getAttribute('data-tab'));
                                     break;
@@ -11054,10 +11168,15 @@
                                 return;
                             }
 
+                            if (t.classList.contains('fed-upload-rate')) {
+                                previewUploadBudget(t.closest('.fed-upload-budget'));
+                                return;
+                            }
                             if (t.classList.contains('fedMapName') && pickerLoaded) {
                                 renderPicker();
                             }
                             if (t.id === 'fedChkJellyfinLayout') { updateLayoutOptions(); }
+                            if (t.id === 'fedChkSingleUpgrade' || t.id === 'fedChkAdaptivePlayback') { updateAdaptiveOptions(t); }
                             if (t.id === 'fedPickerFilter') { renderPicker(); return; }
                             if (t.id === 'fedPickerSearch') { return; }
                             if (t.classList.contains('fed-link-direction')) {
@@ -11328,6 +11447,8 @@
                                     if (t.classList.contains('fedSrvMode')) {
                                         var guide = q('#fedModeHelp' + si);
                                         if (guide) { guide.innerHTML = friendRouteGuide(t.value === '1'); }
+                                        var budget = q('#fedUploadBudget' + si);
+                                        if (budget) { budget.hidden = t.value !== '0'; }
                                     }
                                     saveServerDetails(si, t.classList.contains('fedSrvEnabled'), false);
                                     return;

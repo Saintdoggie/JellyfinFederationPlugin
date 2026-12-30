@@ -1,5 +1,18 @@
 # Repeatable validation and pushes
 
+## One-time quality upgrade in Jellyfin Web
+
+Use a normal Release build, a preloaded Jellyfin 12.4 image, Podman, Python Playwright and Chromium with per-URL network shaping. Run the cases separately.
+
+```sh
+export JELLYFIN_TEST_IMAGE=docker.io/jellyfin/jellyfin:12.4
+python3 scripts/federation_single_upgrade_smoke.py
+python3 scripts/federation_single_upgrade_smoke.py --slow
+python3 scripts/federation_single_upgrade_smoke.py --fallback
+```
+
+Two disposable owners share a synthetic 4K movie at about 100 Mbps and a 480p encode of the same clip with an ordinary viewer on a third server. The browser limits the high owner to 16 Mbps or 1 Mbps. The receiving server uses a 12 Mbps manual cap and 1080p limit. Check a single upgrade, the manual selector, rejection of an unsustainable trial and a locked emergency fallback after a simulated decoder failure. Only the active player's clock and dimensions count.
+
 ## Poster repair and the standard layout
 
 With a normal Release build, ffmpeg, Podman and a local Jellyfin 12.4 image, run these checks separately. The layout check also needs Python Playwright and Chromium.

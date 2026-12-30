@@ -29,6 +29,20 @@ public class RemoteTranscodeHandoffTests
     private static readonly Guid Item = Guid.Parse("0123456789abcdef0123456789abcdef");
     private static readonly Guid Source = Guid.Parse("fedcba9876543210fedcba9876543210");
 
+    [Theory]
+    [InlineData("master.m3u8", "?federationPrepared=1&federationOwnerOnly=1", true)]
+    [InlineData("master.m3u8", "?federationPrepared=1", false)]
+    [InlineData("master.m3u8", "?federationOwnerOnly=1", false)]
+    [InlineData("stream.mp4", "?federationPrepared=1&federationOwnerOnly=1", false)]
+    public void UpgradeCanOnlyRestrictFallbackAndTheHintStaysLocal(string suffix, string query, bool expected)
+    {
+        var request = new DefaultHttpContext().Request;
+        request.QueryString = new QueryString(query);
+        Assert.True(RemoteMediaPath.TryParse($"/Videos/{Item:N}/{suffix}", out var path));
+        Assert.Equal(expected, FederationRemoteTranscodeFilter.RequiresOwner(path!, request));
+        Assert.DoesNotContain("federationOwnerOnly", RemoteMediaPath.FilterQuery(request.Query));
+    }
+
     [Fact]
     public void GatewayBase_UsesConfiguredPublicUrl_NotRequestHost()
     {

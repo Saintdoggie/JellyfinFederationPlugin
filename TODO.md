@@ -2,6 +2,13 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 2.5.0 · Start small, upgrade once
+
+- [x] Offer a single buffered upgrade to a genuinely sharper copy on a different Direct owner. Check current permission, file identity, edition, tracks, actual decoded dimensions and the playback clock. Decline a local conversion fallback for an upgrade that requires owner-side compression.
+- [x] Preserve explicit version selections through Web negotiation. Hold the smaller source after one emergency retreat. Test normal, slow and failed playback with the three-server fixture.
+- [x] Preview an upload budget without changing the friend or any library draft. Require a separate action to save the manual cap.
+- [ ] Check real household uplinks, long HDR films, subtitle rendering, different browser decoder limits and audible transitions with independently encoded audio. Leave the feature opt-in.
+
 ## 2.4.0 · Library recovery, poster checks and browser performance
 
 - [x] Retry one failed library listing, keep pending edits and avoid dropping sources on partial responses. Preserve disabled mappings and provisioning flags.

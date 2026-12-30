@@ -906,6 +906,8 @@
       '.federation-adaptive-surface{background:var(--fed-stage);}',
       '.federation-adaptive-bar,.federation-adaptive-notice{background:var(--fed-osd-surface);color:var(--fed-osd-text);border:1px solid var(--fed-osd-border);border-radius:var(--fed-radius);font-family:var(--fed-font);}',
       '.federation-adaptive-bar .emby-button{margin:0;}',
+      '.federation-adaptive-bar select{max-width:min(16em,100%);min-width:0;}',
+      '.federation-adaptive-bar[data-idle="1"]:not(:focus-within):not(:hover){opacity:0;pointer-events:none;}',
 
       // "Download to this server" destination picker (solid colours). The
       // box is a jellyfin-web dialog (dialog formDialog, formDialogHeader,
@@ -4884,7 +4886,10 @@
       // item. Resolve the chosen file on the original item and give the
       // player a one-use preset, keeping its queue and track preferences.
       var viewer = currentUserId(), epoch = sessionEpoch, self = this;
-      return manager.getPlaybackInfo(row, options).then(async function (result) {
+      // The adaptive player's canPlayItem also handles legacy direct
+      // calls. Here the manager must get the exact selector for the preset.
+      var lookup = Object.assign({}, options, { federationVersionLookup: true });
+      return manager.getPlaybackInfo(row, lookup).then(async function (result) {
         if (turn !== generation) return;
         var source = result && result.mediaSource;
         if (!source || !result.playSessionId || source.Id !== choice || !viewer || viewer !== currentUserId()

@@ -439,6 +439,98 @@ test('copy settings shortcut focuses the existing control without enabling it', 
     assert.ok(!calls.some(c => c.route === 'Configuration' && c.options.method === 'POST'));
 });
 
+test('Start small, upgrade once enables both Web switches in one save and keeps the library draft private', async t => {
+    let config = {
+        RemoteServers:[], SmartSourceSelection:false, AdaptiveQualityLadder:true, UseJellyfinLayout:true,
+        LibraryMappings:[{LocalLibraryName:'Films', MediaType:'Movie', AutoManaged:false, RemoteLibrarySources:[]}]
+    };
+    const saves = [];
+    const { q, w, calls } = await page(t, () => snapshot, {
+        Configuration: options => {
+            if (options.method === 'POST') {
+                const update = JSON.parse(options.body);
+                saves.push(update);
+                config = {...config, ...update};
+                return {success:true};
+            }
+            return config;
+        }
+    });
+    q('#fedTabLibraries').click();
+    const draft = q('.fedMapName');
+    draft.value = 'Unconfirmed destination';
+    draft.dispatchEvent(new w.Event('input', {bubbles:true}));
+    q('#fedTabAdvanced').click();
+    const adaptive = q('#fedChkAdaptivePlayback');
+    const once = q('#fedChkSingleUpgrade');
+    assert.equal(adaptive.checked, false);
+    assert.equal(once.checked, false);
+    assert.ok(once.closest('[data-fed-group="playback"]'));
+    assert.equal(w.getComputedStyle(once.closest('.fed-subcard')).display, 'none');
+    q('#fedSettingsAdvanced').click();
+    const filter = q('#fedSettingsFilter');
+    filter.value = 'start small upgrade';
+    filter.dispatchEvent(new w.Event('input', {bubbles:true}));
+    assert.ok(!once.closest('.fed-filter-hide'));
+    assert.ok(!adaptive.closest('.fed-filter-hide'));
+    assert.match(q('#fedSingleUpgradeHelp').textContent, /enables adaptive playback/i);
+    assert.equal(saves.length, 0);
+    once.click();
+    assert.equal(adaptive.checked, true);
+    assert.match(q('#fedAdaptiveMode').textContent, /At most one upgrade.*Reload Jellyfin Web/);
+    await new Promise(resolve => w.setTimeout(resolve, 620));
+    assert.equal(saves.length, 1);
+    assert.equal(saves[0].UseSingleUpgrade, true);
+    assert.equal(saves[0].EnableAdaptivePlayback, true);
+    assert.equal(saves[0].SmartSourceSelection, false);
+    assert.equal(saves[0].AdaptiveQualityLadder, true);
+    assert.equal(saves[0].LibraryMappings[0].LocalLibraryName, 'Films');
+    assert.equal(q('.fedMapName').value, 'Unconfirmed destination');
+    assert.equal(once.checked, true);
+    assert.equal(adaptive.checked, true);
+    assert.deepEqual(calls.filter(c => c.options.method === 'POST').map(c => c.route), ['Configuration']);
+});
+
+test('a saved single upgrade preference loads without enabling a disabled preview or submitting changes', async t => {
+    for (const enabled of [true, false]) {
+        const { q, w, calls } = await page(t, () => snapshot, {
+            Configuration: () => ({RemoteServers:[], EnableAdaptivePlayback:enabled, UseSingleUpgrade:true})
+        });
+        await new Promise(resolve => w.setTimeout(resolve, 0));
+        assert.equal(q('#fedChkAdaptivePlayback').checked, enabled);
+        assert.equal(q('#fedChkSingleUpgrade').checked, true);
+        assert.match(q('#fedAdaptiveMode').textContent, enabled ? /one upgrade/ : /is off/);
+        assert.ok(!calls.some(c => c.options.method === 'POST'));
+    }
+});
+
+test('an existing Web preview keeps its previous mode and turning it off also clears single upgrade', async t => {
+    const saves = [];
+    const { q, w } = await page(t, () => snapshot, {
+        Configuration: options => {
+            if (options.method === 'POST') saves.push(JSON.parse(options.body));
+            return {RemoteServers:[], EnableAdaptivePlayback:true, ...saves.at(-1)};
+        }
+    });
+    q('#fedTabAdvanced').click();
+    q('#fedSettingsAdvanced').click();
+    const adaptive = q('#fedChkAdaptivePlayback');
+    const once = q('#fedChkSingleUpgrade');
+    assert.equal(adaptive.checked, true);
+    assert.equal(once.checked, false);
+    assert.equal(saves.length, 0);
+    once.click();
+    once.click();
+    assert.equal(adaptive.checked, true);
+    once.click();
+    adaptive.click();
+    assert.equal(once.checked, false);
+    await new Promise(resolve => w.setTimeout(resolve, 620));
+    assert.deepEqual(saves.map(s => [s.EnableAdaptivePlayback, s.UseSingleUpgrade]), [[false, false]]);
+    assert.equal(adaptive.checked, false);
+    assert.equal(once.checked, false);
+});
+
 test('Basic and Advanced reuse every saved control and preserve a search and previously open categories', async t => {
     const { q, w, calls } = await page(t, () => snapshot, {
         Configuration: () => ({ RemoteServers: [], LibraryMappings: [], SmartSourceSelection: true,
@@ -763,6 +855,140 @@ function chooseServerField(ui, index, field, value) {
     else input.value = value;
     input.dispatchEvent(new ui.w.Event('change', { bubbles: true }));
 }
+
+function enterUpload(ui, index, value) {
+    const input = ui.q('#fedUpload' + index);
+    input.value = value;
+    input.dispatchEvent(new ui.w.Event('input', { bubbles: true }));
+    return input;
+}
+
+test('the upload calculator previews a single shared cap and only applies it to the selected friend on request', async t => {
+    const writes = [];
+    const ui = await page(t, () => snapshot, {
+        Configuration: () => ({
+            RemoteServers:[friendRow('first','First'), {...friendRow('second','Second'), WanMaxBitrateMbps:27,
+                WanCapMode:2, WanMaxHeight:720, Enabled:false}],
+            LibraryMappings:[{LocalLibraryName:'Movies', MediaType:'Movie', AutoManaged:false, RemoteLibrarySources:[]}]
+        }),
+        'Servers/second': options => { writes.push(JSON.parse(options.body)); return {success:true}; }
+    });
+    const { q, w, calls } = ui;
+    q('#fedTabLibraries').click();
+    const draft = q('.fedMapName');
+    draft.value = 'Draft';
+    draft.dispatchEvent(new w.Event('input', {bubbles:true}));
+    q('#fedTabFriends').click();
+    openConnection(q, 1);
+    const box = q('#fedUploadBudget1');
+    const use = box.querySelector('button');
+    assert.equal(box.open, false);
+    assert.equal(box.hidden, false);
+    box.open = true;
+    const input = enterUpload(ui, 1, '16');
+    input.dispatchEvent(new w.Event('change', {bubbles:true}));
+    const enter = new w.KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true});
+    input.dispatchEvent(enter);
+    assert.equal(enter.defaultPrevented, true);
+    assert.match(q('#fedBudgetResult1').textContent, /12 Mbps.*Without a starter copy or conversion.*100 Mbps.*10 h 30 min.*16 Mbps/);
+    assert.equal(use.textContent, 'Use 12 Mbps');
+    assert.equal(q('#fedWanMode1').value, '2');
+    assert.equal(q('#fedWanBitrate1').value, '27');
+    assert.ok(!calls.some(c => c.options.method === 'PUT' || c.options.method === 'POST'));
+    use.click();
+    use.click();
+    await settle();
+    assert.equal(writes.length, 1);
+    const saved = writes[0];
+    assert.equal(saved.Id, 'second');
+    assert.equal(saved.WanCapMode, 1);
+    assert.equal(saved.WanMaxBitrateMbps, 12);
+    assert.equal(saved.WanMaxHeight, 720);
+    assert.equal(saved.StreamingMode, 0);
+    assert.equal(saved.Enabled, false);
+    assert.equal(saved.ShareAllLibraries, undefined);
+    assert.equal(saved.RemoteUserAccessRules, undefined);
+    assert.equal(saved.AllowDownloads, undefined);
+    assert.ok(!Object.keys(saved).some(key => /upload/i.test(key)));
+    assert.equal(q('#fedWanMode1').value, '1');
+    assert.equal(q('#fedWanBitrate1').value, '12');
+    assert.equal(q('.fedMapName').value, 'Draft');
+    assert.equal(q('#fedBtnSave').disabled, false);
+    assert.deepEqual(calls.filter(c => ['PUT','POST'].includes(c.options.method)).map(c => c.route), ['Servers/second']);
+});
+
+test('the upload calculator accepts decimal speeds but cannot apply zero or stale estimates', async t => {
+    const ui = await page(t, () => snapshot, {
+        Configuration: () => ({RemoteServers:[friendRow('north','North')]})
+    });
+    openConnection(ui.q, 0);
+    const use = ui.q('[data-fed-action="use-upload-budget"]');
+    for (const speed of ['12.5', '12,5']) {
+        enterUpload(ui, 0, speed);
+        assert.equal(use.textContent, 'Use 10 Mbps');
+        assert.equal(use.disabled, false);
+    }
+    for (const value of ['', '0', '1.24', '-12', '16 Mbps', '1e6', 'Infinity', '999999999999']) {
+        enterUpload(ui, 0, value);
+        assert.equal(use.disabled, true);
+        assert.equal(use.hidden, true);
+        use.click();
+    }
+    enterUpload(ui, 0, '30');
+    assert.equal(use.textContent, 'Use 24 Mbps');
+    assert.match(ui.q('#fedBudgetResult0').textContent, /4 h 40 min/);
+    enterUpload(ui, 0, '100');
+    assert.equal(use.textContent, 'Use 80 Mbps');
+    assert.doesNotMatch(ui.q('#fedBudgetResult0').textContent, /preloading/);
+    ui.q('#fedUpload0').value = '16';
+    use.click();
+    assert.equal(use.textContent, 'Use 12 Mbps');
+    ui.q('#fedUpload0').value = '0';
+    use.click();
+    assert.equal(ui.q('#fedWanMode0').value, '0');
+    assert.ok(!ui.calls.some(c => c.options.method === 'PUT'));
+});
+
+test('the upload calculator follows Direct mode and queues behind edits without changing another server', async t => {
+    const pending = deferredReply();
+    const writes = [];
+    const ui = await page(t, () => snapshot, {
+        Configuration: () => ({RemoteServers:[
+            {...friendRow('peer','Peer'), StreamingMode:1}, {...friendRow('pair','Pair'), Paired:true},
+            {...friendRow('plex','Plex'), Kind:1}, {...friendRow('flex','Flex'), Kind:3}
+        ]}),
+        'Servers/peer': options => {
+            writes.push(JSON.parse(options.body));
+            return writes.length === 1 ? pending.response : {success:true};
+        }
+    });
+    for (const i of [1,2,3]) {
+        openConnection(ui.q, i);
+        assert.equal(ui.q('#fedUploadBudget' + i), null);
+    }
+    openConnection(ui.q, 0);
+    const box = ui.q('#fedUploadBudget0');
+    assert.equal(box.hidden, true);
+    chooseServerField(ui, 0, 'Mode', '0');
+    assert.equal(box.hidden, false);
+    chooseServerField(ui, 0, 'Pri', '5');
+    enterUpload(ui, 0, '16');
+    box.querySelector('button').click();
+    assert.equal(writes.length, 1);
+    pending.finish({success:true});
+    await settle(); await settle();
+    assert.equal(writes.length, 2);
+    assert.equal(writes[1].Priority, 5);
+    assert.equal(writes[1].WanMaxBitrateMbps, 12);
+    chooseServerField(ui, 0, 'Mode', '1');
+    await settle();
+    assert.equal(box.hidden, true);
+    enterUpload(ui, 0, '36');
+    box.querySelector('button').click();
+    assert.equal(writes.length, 3);
+    assert.equal(writes[2].StreamingMode, 1);
+    assert.equal(writes[2].WanMaxBitrateMbps, 12);
+});
 
 test('server saves coalesce edits per ID, retain explicit switches, and let other friends finish first', async t => {
     const first = deferredReply(), latest = deferredReply(), writes = [];

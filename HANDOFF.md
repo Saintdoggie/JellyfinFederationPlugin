@@ -102,7 +102,13 @@ Compatible native clients receive the signed proxy playback address on the recei
 
 The two-server fixture covers HEVC with TrueHD and DTS, 4K original-file delivery, nonzero byte ranges and Moonfin Android TV and tvOS request patterns. Re-run the high-bitrate path with `FEDERATION_QA_4K_TRANSPORT=1 FEDERATION_QA_NATIVE_AUDIO=truehd python3 scripts/federation_peer_smoke.py`. Actual living-room playback and WAN buffering still need verification.
 
-## State right now (2026-12-29, Saintdoggie repository)
+## State right now (2026-12-30, Saintdoggie repository)
+
+Version 2.5.0 adds the opt-in **Start small, upgrade once** mode for Jellyfin Web. See docs/ONE-UPGRADE.md for setup and bandwidth limits. Keep manual choices pinned and exclude resumes from automatic upgrades. When an upgrade requires conversion at the owner, do not fall back to converting the original on the receiver.
+
+Run scripts/federation_single_upgrade_smoke.py in its default mode, then with --slow and --fallback separately. Check the small picture stays visible until the second decoder is ready, the clock stays aligned and a return to the starter ends comparisons. These are short synthetic clips with silent audio. Check long movies, audio, subtitles and household connections separately. Preserve the opt-in default when upgrading from 2.4.0.
+
+For 2.3.0 and 2.4.0 library work, keep artwork guesses separate from playback identity. Check library drafts after partial replies and verify the per-file permissions on batched image requests. TODO.md lists outstanding device and library coverage.
 
 Version 2.0.0 keeps the Jellyfin 12 plugin identity, catalog and existing settings. Recheck upgrades using an existing 1.8.0 installation. The optional Plex integrations require matching 2.0.0 packages. Companion stays separate.
 

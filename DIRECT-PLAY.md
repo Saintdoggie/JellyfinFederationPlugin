@@ -17,7 +17,11 @@ the release checklist; `AGENTS.md` describes the code. No personal data here: us
 
 ## State right now
 
-The release baseline is 2.1.0. The older work log below records previous
+The release baseline is 2.5.0. [Start small, upgrade once](docs/ONE-UPGRADE.md) is a separate, opt-in Web mode. Keep its preparation and one-way switching logic out of original-file range handling. A trial requiring owner conversion uses the receiver-only federationOwnerOnly marker on a prepared Web master request. It can only decline local fallback. The authorization and source checks still apply to every play.
+
+When testing this mode use scripts/federation_single_upgrade_smoke.py in all three modes. The test shapes only the high owner's responses in Chromium. The fallback case simulates a decoder error, while the other two cases check the visible playhead and decoded heights.
+
+The older work log below records previous
 experiments and assumptions. Use [pairing](docs/PAIRING.md) for the current
 no-domain path. Stock players need the receiver for a paired connection.
 

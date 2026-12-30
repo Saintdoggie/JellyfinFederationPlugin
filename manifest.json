@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "2.5.0.0",
+        "changelog": "Jellyfin Web beta now offers Start small, upgrade once. Start an eligible Auto play on a lighter copy while a second owner prepares a sharper stream within the connection budget. Switch only after buffering and alignment checks. Keep manual picks pinned and stop upgrading after a fallback. Estimate a manual cap from the other server's upload under Friends.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-30T21:45:23Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/2.5.0/Jellyfin.Federation.zip",
+        "checksum": "9158399e920b4d74e45d43180c459494"
+      },
+      {
         "version": "2.4.0.0",
         "changelog": "Retry an offline friend without losing other library choices. Repair covers from bracketed IDs and more release labels, with a poster summary under Libraries. Faster first imports batch image permissions. Jellyfin Web downloads a smaller catalog and defers background updates.",
         "targetAbi": "12.0.0.0",
@@ -833,6 +841,14 @@
     "owner": "Angablade",
     "category": "General",
     "versions": [
+      {
+        "version": "2.5.0.0",
+        "changelog": "Optional Plex integration for Federation 2.5.0.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-30T21:45:23Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/2.5.0/Jellyfin.FederationPlex.zip",
+        "checksum": "427530fc1aba17fbabfa979fef98db95"
+      },
       {
         "version": "2.4.0.0",
         "changelog": "Optional Plex integration for Federation 2.4.0.",

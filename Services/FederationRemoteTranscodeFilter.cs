@@ -451,6 +451,11 @@ namespace Jellyfin.Plugin.Federation.Services
             return item != null && FederationLibraryManager.GetFederationKey(item) != null;
         }
 
+        internal static bool RequiresOwner(RemoteMediaPath path, HttpRequest request)
+            => path.Kind == RemoteMediaKind.HlsMaster && !path.Audio
+                && RemoteMediaPath.QueryValue(request.Query, "federationPrepared") == "1"
+                && RemoteMediaPath.QueryValue(request.Query, "federationOwnerOnly") == "1";
+
         /// <summary>
         /// The refusal for a request this server would otherwise convert itself,
         /// or null when it may: either this server converts nothing for
@@ -459,6 +464,15 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         private ObjectResult? LocalRefusal(ActionExecutingContext context, RemoteMediaPath path)
         {
+            // A speculative upgrade must never pull the full original over
+            // the constrained route when the owner's conversion is unavailable.
+            // This flag can only decline a fallback. It grants no access.
+            if (RequiresOwner(path, context.HttpContext.Request))
+                return new ObjectResult(new { error = "owner-conversion-unavailable" })
+                {
+                    StatusCode = StatusCodes.Status409Conflict
+                };
+
             if (LocalConversionBlocked(path))
             {
                 return LocalConversionRefused();
@@ -689,6 +703,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         RemoteMediaPath.QueryValue(request.Query, "TranscodeReasons") ?? "none given");
                 }
 
+                if (RequiresOwner(path, request)) return null;
                 if (!subtitlesOnly && !copyPlay)
                 {
                     if (forced == null)

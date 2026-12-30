@@ -355,9 +355,43 @@ public sealed class OwnedPlaybackProviderTests : IDisposable
         Assert.Contains("available.example", Assert.Single(playable).Path);
     }
 
-    [Fact]
-    public async Task FederatedAuto_StaysOnPlayableEncodingAfterExplicitMainPick()
+    [Theory]
+    [InlineData(false, true, "Jellyfin Web", "Federation prepared web playback", false)]
+    [InlineData(true, false, "Jellyfin Android TV", "TV", true)]
+    [InlineData(true, true, "Jellyfin Android TV", "TV", false)]
+    [InlineData(true, true, "Findroid", null, false)]
+    [InlineData(true, true, "Jellyfin Media Player", null, false)]
+    [InlineData(true, true, "Jellyfin Web", "HTML Video Player", false)]
+    [InlineData(true, true, "Jellyfin Web", "Federation prepared web playback", true)]
+    [InlineData(true, true, "Federation adaptive web", null, true)]
+    [InlineData(true, true, "Jellyfin Web", null, true)]
+    [InlineData(true, true, "", null, true)]
+    public async Task SingleUpgrade_OnlyPreparedWebNeedsSeparatePrimarySelector(
+        bool adaptive, bool singleUpgrade, string client, string? profile, bool separate)
     {
+        _plugin.Configuration.EnableAdaptivePlayback = adaptive;
+        _plugin.Configuration.UseSingleUpgrade = singleUpgrade;
+        _viewer.Client = client;
+        if (profile != null) FederationPlaybackProfileFilter.Set(_context, new DeviceProfile { Name = profile });
+        var remote = AddPeer("primary", new Peer(0));
+        _movie.ProviderIds["FederationKey"] = _cache.GetEntriesForMapping("Movies").Single().Key;
+        var selector = FederationMediaSourceProvider.BuildSourceId(remote);
+        var primary = Assert.Single(await _provider.GetMediaSources(_movie, CancellationToken.None));
+        Assert.Equal(separate ? selector : _movie.Id.ToString("N"), primary.Id);
+
+        // An explicit file selection stays addressable under either policy.
+        _context.Request.QueryString = new QueryString($"?MediaSourceId={selector}");
+        var named = Assert.Single(await _provider.GetMediaSources(_movie, CancellationToken.None));
+        Assert.Equal(selector, named.Id);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FederatedAuto_StaysOnPlayableEncodingAfterExplicitMainPick(bool singleUpgrade)
+    {
+        _plugin.Configuration.EnableAdaptivePlayback = singleUpgrade;
+        _plugin.Configuration.UseSingleUpgrade = singleUpgrade;
         var remote = AddPeer("versions", new Peer(0, multiple: true, hevcMain: true));
         _movie.ProviderIds["FederationKey"] = _cache.GetEntriesForMapping("Movies").Single().Key;
         var itemId = _movie.Id.ToString("N");

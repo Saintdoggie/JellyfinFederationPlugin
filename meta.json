@@ -5,9 +5,9 @@
   "overview": "The Jellyfin Federation Plugin allows you to create a unified media library by aggregating content from multiple remote Jellyfin servers. Stream content from any server without file synchronization.",
   "owner": "Angablade",
   "category": "General",
-  "version": "2.4.0.0",
-  "changelog": "Retry an offline friend without losing other library choices. Repair covers from bracketed IDs and more release labels, with a poster summary under Libraries. Faster first imports batch image permissions. Jellyfin Web downloads a smaller catalog and defers background updates.",
+  "version": "2.5.0.0",
+  "changelog": "Jellyfin Web beta now offers Start small, upgrade once. Start an eligible Auto play on a lighter copy while a second owner prepares a sharper stream within the connection budget. Switch only after buffering and alignment checks. Keep manual picks pinned and stop upgrading after a fallback. Estimate a manual cap from the other server's upload under Friends.",
   "targetAbi": "12.0.0.0",
-  "timestamp": "2026-12-30T20:59:13Z",
+  "timestamp": "2026-12-30T21:45:23Z",
   "imageUrl": "https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/logo.png"
 }

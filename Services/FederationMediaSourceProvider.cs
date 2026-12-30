@@ -110,6 +110,21 @@ namespace Jellyfin.Plugin.Federation.Services
             => server.Enabled && _federationManager.GetServer(src.ServerId) == server && !LinkCatalog.IsHiddenLinkedSource(server)
                 && AllowedForViewer(_accessControl, _federationManager.Cache, server, viewer, entry, src);
 
+        // The original preview always exposed the full source list. For a
+        // single upgrade only the prepared Web player needs those selectors.
+        // Discovery and HLS follow-ups may have no profile, so keep the full
+        // list for Web and unidentified requests then. These hints affect
+        // presentation and ranking only, never authorization.
+        internal static bool UseAdaptiveSources(PluginConfiguration? config, string? client, string? profileName)
+        {
+            if (config?.EnableAdaptivePlayback != true) return false;
+            if (!config.UseSingleUpgrade) return true;
+            if (string.Equals(profileName, "Federation prepared web playback", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(client, "Federation adaptive web", StringComparison.OrdinalIgnoreCase)) return true;
+            return string.IsNullOrWhiteSpace(profileName)
+                && (string.IsNullOrWhiteSpace(client) || string.Equals(client, "Jellyfin Web", StringComparison.OrdinalIgnoreCase));
+        }
+
         /// <inheritdoc />
         public async Task<IEnumerable<MediaSourceInfo>> GetMediaSources(BaseItem item, CancellationToken cancellationToken)
         {
@@ -207,12 +222,14 @@ namespace Jellyfin.Plugin.Federation.Services
                 // before ever starting the metadata fetches) turns what would
                 // otherwise be several serial round trips per play into roughly one
                 // round trip's worth - the slowest of them, not the sum of all.
-                var adaptive = Plugin.Instance?.Configuration.EnableAdaptivePlayback == true;
+                var selectionConfig = Plugin.Instance?.Configuration;
+                var context = _httpContextAccessor.HttpContext;
+                var profile = FederationPlaybackProfileFilter.Get(context);
+                var adaptive = UseAdaptiveSources(selectionConfig, nativeIdentity.Client, profile?.Name);
 
                 // Which copy the title's own id plays can differ per device when the
                 // smart choice is on, and always on a server that may not convert:
                 // there, a copy the device cannot play as stored cannot play at all.
-                var selectionConfig = Plugin.Instance?.Configuration;
                 var deviceAwarePossible = !adaptive && localUserId.HasValue
                     && (selectionConfig?.SmartSourceSelection == true || !TranscodePolicy.MayConvertForOwnViewers(selectionConfig));
                 var deviceAwareWanted = deviceAwarePossible && entrySources.Length > 1;
@@ -220,8 +237,6 @@ namespace Jellyfin.Plugin.Federation.Services
                 // original-file capabilities even when a Proxy item's static
                 // path is current. Jellyfin's static HTTP source is not tailored
                 // to the device and can trigger an unnecessary remux.
-                var context = _httpContextAccessor.HttpContext;
-                var profile = FederationPlaybackProfileFilter.Get(context);
                 var proxyVariant = localUserId.HasValue && !adaptive && FederatedKeyframes.IsVariant(context, item.Id);
                 var webOriginalWanted = !adaptive && item is Video && localUserId.HasValue && profile != null
                     && context != null && WebOriginalRequest(context.Request, nativeIdentity.Client);
