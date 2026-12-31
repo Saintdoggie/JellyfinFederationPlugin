@@ -9,6 +9,20 @@ namespace Jellyfin.Plugin.Federation.Tests;
 public sealed class PeerIndexHashCacheTests
 {
     [Fact]
+    public void ChapterAwareHashesDoNotLeakAcrossWireFormats()
+    {
+        var cache = new PeerIndexHashCache(1);
+        var id = Guid.NewGuid();
+        var now = DateTime.UtcNow;
+        cache.Remember(id, "same", "plain", now);
+        Assert.False(cache.TryGet(id, "same", now, out _, withChapters: true));
+        cache.Remember(id, "same", "chapters", now, withChapters: true);
+        Assert.False(cache.TryGet(id, "same", now, out _));
+        Assert.True(cache.TryGet(id, "same", now, out var current, withChapters: true));
+        Assert.Equal("chapters", current);
+    }
+
+    [Fact]
     public void SequentialScanOverCapacityOnlyRefetchesTheOverflow()
     {
         var cache = new PeerIndexHashCache(1000);

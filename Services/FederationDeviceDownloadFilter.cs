@@ -10,6 +10,7 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Net;
 using MediaBrowser.Model.Activity;
 using MediaBrowser.Model.Globalization;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
 using Microsoft.Extensions.Logging;
@@ -87,9 +88,18 @@ namespace Jellyfin.Plugin.Federation.Services
             var http = context.HttpContext;
             try
             {
+                // A HEAD probe must not consume a download permit or create a
+                // usable resume pin for a file the viewer never received.
+                if (!HttpMethods.IsGet(http.Request.Method))
+                {
+                    http.Response.Headers.Allow = "GET";
+                    context.Result = Refuse(http, DeviceDownloadPlan.Refused(405, "Use GET to download this file."));
+                    return;
+                }
+
                 var info = await _authorization.GetAuthorizationInfo(http).ConfigureAwait(false);
                 var user = info?.User ?? (info != null && info.UserId != Guid.Empty ? _users.GetUserById(info.UserId) : null);
-                if (user == null)
+                if (info?.IsAuthenticated != true || user == null || user.Id == Guid.Empty)
                 {
                     context.Result = Refuse(http, DeviceDownloadPlan.Refused(403, "Sign in to download."));
                     return;
@@ -103,10 +113,20 @@ namespace Jellyfin.Plugin.Federation.Services
 
                 // Only a single range starting at zero can safely start a new copy.
                 var headers = http.Request.Headers;
-                var resume = headers.Range.Count != 0 && (headers.IfRange.Count != 0
-                    || !RangeHeaderValue.TryParse(headers.Range.ToString(), out var range)
-                    || !string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase)
-                    || range.Ranges.Count != 1 || range.Ranges.First().From != 0);
+                var resume = false;
+                if (headers.Range.Count != 0)
+                {
+                    if (!RangeHeaderValue.TryParse(headers.Range.ToString(), out var range)
+                        || !string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase)
+                        || range.Ranges.Count != 1
+                        || range.Ranges.First() is { From: null, To: 0 })
+                    {
+                        context.Result = Refuse(http, DeviceDownloadPlan.Refused(416, "Request one valid byte range to download this file."));
+                        return;
+                    }
+
+                    resume = headers.IfRange.Count != 0 || range.Ranges.First().From != 0;
+                }
                 var plan = await _downloads.PlanRequestAsync(user, item!, FederationDirectStreamRedirectFilter.RequestScheme(http.Request),
                     info?.DeviceId, resume, headers.IfRange.Count == 0 ? null : headers.IfRange.ToString(), http.RequestAborted).ConfigureAwait(false);
                 if (plan.Status != 200 || plan.Url == null)
@@ -116,6 +136,25 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 await LogActivityAsync(user, item!, info, plan.ServerName).ConfigureAwait(false);
+                // Re-read local authority after the permit and optional HTTPS
+                // probe. The initial AuthorizationInfo may now be stale.
+                var current = _users.GetUserById(user.Id);
+                if (current == null || current.Id != user.Id)
+                {
+                    context.Result = Refuse(http, DeviceDownloadPlan.Refused(403, "This download is no longer allowed."));
+                    return;
+                }
+                var visible = _library.GetItemById<BaseItem>(itemId, current);
+                if (visible == null || FederationLibraryManager.GetFederationKey(visible) != FederationLibraryManager.GetFederationKey(item))
+                {
+                    context.Result = Refuse(http, DeviceDownloadPlan.Refused(404, "Item not found."));
+                    return;
+                }
+                if (plan.Confirm?.Invoke(current) is { } refusal)
+                {
+                    context.Result = Refuse(http, refusal);
+                    return;
+                }
                 http.Response.Headers.CacheControl = "private, no-store";
                 http.Response.Headers.ETag = plan.ETag;
                 if (plan.Route == DeviceDownloadRoute.Redirect)
@@ -190,6 +229,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 http.Response.Headers.RetryAfter = plan.RetryAfterSeconds.Value.ToString(CultureInfo.InvariantCulture);
             }
 
+            http.Response.Headers.ContentDisposition = default;
             http.Response.Headers.ETag = default;
             http.Response.Headers.CacheControl = "no-store";
             return new ObjectResult(new { error = plan.Error, retryAfterSeconds = plan.RetryAfterSeconds })

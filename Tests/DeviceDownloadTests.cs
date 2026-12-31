@@ -36,7 +36,7 @@ namespace Jellyfin.Plugin.Federation.Tests;
 /// straight from the friend when it can, and every refusal says why.
 /// </summary>
 [Collection("PluginInstance")]
-public class DeviceDownloadTests : IDisposable
+public partial class DeviceDownloadTests : IDisposable
 {
     private readonly RealPluginInstance _plugin = new();
     private readonly FederationItemCache _cache = new(NullLogger<FederationItemCache>.Instance);
@@ -72,6 +72,46 @@ public class DeviceDownloadTests : IDisposable
     }
 
     [Fact]
+    public void DeviceNames_PreserveMusicAndMultiEpisodeDetails()
+    {
+        var song = new MediaBrowser.Controller.Entities.Audio.Audio
+        {
+            Name = "Song", Album = "Album", Artists = new[] { "Artist" }, IndexNumber = 2
+        };
+        Assert.Equal("Artist - Album - 02 - Song.flac", FederationDeviceDownloadService.LocalFileName(song, "flac", true));
+        var episode = new Episode { Name = "Pilot", SeriesName = "Show", ParentIndexNumber = 1, IndexNumber = 2, IndexNumberEnd = 3 };
+        Assert.Equal("Show - S01E02-E03 - Pilot.mkv", FederationDeviceDownloadService.LocalFileName(episode, "mkv", false));
+        Assert.Equal("_CON.mkv", DeviceDownload.SafeFileName("CON.mkv"));
+        Assert.Equal("_LPT².mp4", DeviceDownload.SafeFileName("LPT².mp4"));
+        Assert.Equal("_COM1.mkv", DeviceDownload.SafeFileName("COM1" + new string(' ', 200) + "title.mkv"));
+        Assert.Equal("download", DeviceDownload.SafeFileName(". . ."));
+        Assert.Equal("test.mkv", DeviceDownload.SafeFileName("test\u202e.mkv"));
+        Assert.Equal("Film.mkv", DeviceDownload.TitleFileName("Film.mkv", null, "mkv", "mp4"));
+        var unicode = DeviceDownload.SafeFileName(string.Concat(Enumerable.Repeat("\U0001F34E", 100)) + ".mkv");
+        Assert.True(Encoding.UTF8.GetByteCount(unicode) <= 200);
+        Assert.EndsWith(".mkv", unicode);
+        Assert.True(DeviceDownload.SafeFileName("test." + new string('a', 300)).Length <= 200);
+        Assert.Equal(new[] { "https://friend.example:8096/jellyfin", "https://friend.example/jellyfin" },
+            DeviceDownload.HttpsCandidates("http://friend.example:8096/jellyfin/"));
+    }
+
+    [Fact]
+    public async Task DeviceResume_RejectsMalformedRangesAndChangedRevisionBeforePermit()
+    {
+        var source = _entry.Sources.Single();
+        source.LinkedRevision = "first";
+        var handler = new PermitHandler();
+        var service = Service(handler);
+        Assert.IsType<RedirectResult>(await DownloadAsync(service, null));
+        var tag = _response.Headers.ETag.ToString();
+        foreach (var invalid in new[] { "bytes=-0", "bytes=3-2", "bytes=0-1,3-4", "other=0-1" })
+            Assert.Equal(416, Assert.IsType<ObjectResult>(await DownloadAsync(service, invalid, ifRange: tag)).StatusCode);
+        source.LinkedRevision = "second";
+        Assert.Equal(409, Assert.IsType<ObjectResult>(await DownloadAsync(service, "bytes=4-", ifRange: tag)).StatusCode);
+        Assert.Equal(1, handler.Calls);
+    }
+
+    [Fact]
     public void AttachmentHeader_KeepsUnicodeNames_AndNeverInjectsHeaders()
     {
         var header = DeviceDownload.AttachmentHeader("Amélie \"2001\"\r\nSet-Cookie: x.mkv");
@@ -93,6 +133,7 @@ public class DeviceDownloadTests : IDisposable
     public void TitleFileName_UsesYearAndTheFriendsContainer()
     {
         Assert.Equal("Dune (2021).mkv", DeviceDownload.TitleFileName("Dune", 2021, "mkv", "mp4"));
+        Assert.Equal("Dune (2021).mkv", DeviceDownload.TitleFileName("Dune.MKV", 2021, "mkv", "mp4"));
         Assert.Equal("Dune (2021).mov", DeviceDownload.TitleFileName("Dune (2021)", 2021, "mov,mp4,m4a", "mkv"));
         Assert.Equal("Dune.mkv", DeviceDownload.TitleFileName("Dune", null, "not a container!", "mkv"));
 
@@ -187,18 +228,21 @@ public class DeviceDownloadTests : IDisposable
 
     private HttpResponse _response = null!;
 
-    private async Task<IActionResult?> DownloadAsync(FederationDeviceDownloadService service, string? range, string device = "phone", string? ifRange = null)
+    private async Task<IActionResult?> DownloadAsync(FederationDeviceDownloadService service, string? range, string device = "phone", string? ifRange = null, string method = "GET")
     {
-        var info = new AuthorizationInfo { DeviceId = device };
+        var info = new AuthorizationInfo { DeviceId = device, IsAuthenticated = true };
         typeof(AuthorizationInfo).GetProperty("User")!.SetValue(info, _viewer);
         var auth = new Mock<IAuthorizationContext>();
         auth.Setup(a => a.GetAuthorizationInfo(It.IsAny<HttpContext>())).ReturnsAsync(info);
         _library.Setup(l => l.GetItemById(_movie.Id)).Returns(_movie);
         _library.Setup(l => l.GetItemById<BaseItem>(_movie.Id, _viewer)).Returns(_movie);
-        var filter = new FederationDeviceDownloadFilter(auth.Object, Mock.Of<IUserManager>(), _library.Object,
+        var users = new Mock<IUserManager>();
+        users.Setup(u => u.GetUserById(_viewer.Id)).Returns(_viewer);
+        var filter = new FederationDeviceDownloadFilter(auth.Object, users.Object, _library.Object,
             service, new FederationStreamHandler(NullLogger<FederationStreamHandler>.Instance, null!, null!, null!, null!, null!),
             NullLogger<FederationDeviceDownloadFilter>.Instance);
         var context = Context("Library", "GetDownload", _movie.Id);
+        context.HttpContext.Request.Method = method;
         context.HttpContext.Request.Scheme = "https";
         context.HttpContext.Request.Headers.Range = range;
         context.HttpContext.Request.Headers.IfRange = ifRange;

@@ -1670,6 +1670,9 @@ namespace Jellyfin.Plugin.Federation.Services
                     source.ProviderIds = remoteItem.ProviderIds;
                     source.TimelineName = ItemType is "Movie" or "Episode" ? EditionIdentity.Title(remoteItem) : remoteItem.Name ?? remoteItem.OriginalTitle;
                     source.RecoveryIdentity = PlaybackRecoveryIdentity.From(remoteItem, ItemType);
+                    // Refreshes may retain old codec hints. A missing original or
+                    // chapter list must instead retire the previous timeline.
+                    source.OriginalChapters = ChapterTimeline.Capture(remoteItem, ItemType, source);
                     source.Container = mediaSource?.Container ?? remoteItem.Container ?? source.Container;
                     if (mediaSource?.Size is > 0) source.Size = mediaSource.Size;
                     var streamRate = remoteItem.MediaStreams?.Where(stream => stream.BitRate > 0)
@@ -1783,6 +1786,38 @@ namespace Jellyfin.Plugin.Federation.Services
         }
     }
 
+    // Store only the portable fields. A native ChapterInfo can carry a private
+    // image path, a tag, and other properties that do not belong to this server.
+    internal sealed record ChapterPoint(long Start, string Name);
+
+    internal sealed record ChapterTimeline(string Copy, long Bytes, long Duration, string Cut, ChapterPoint[] Points)
+    {
+        internal static ChapterTimeline? Capture(BaseItemDto item, string kind, FederatedSource source)
+        {
+            if (item.Chapters is not { Count: > 0 and <= FederationChapters.MaxPerItem } chapters
+                || kind is not ("Movie" or "Episode") || item.Type.ToString() != kind
+                || item.Id == Guid.Empty || item.Id != source.RemoteItemId
+                || string.IsNullOrWhiteSpace(source.ServerId) || source.LinkedRevision != null
+                || item.MediaSourceCount is > 1 || item.MediaSources is not [var original]
+                || !Guid.TryParse(original.Id, out var originalId) || originalId != item.Id
+                || original.Size is not > 0 || item.RunTimeTicks is not > 0 || original.RunTimeTicks != item.RunTimeTicks
+                || WatchProgressIdentity.Edition(item.Name, item.OriginalTitle, original.Name) is not { } cut)
+                return null;
+
+            var points = new ChapterPoint[chapters.Count];
+            long previous = -1;
+            for (var i = 0; i < points.Length; i++)
+            {
+                var chapter = chapters[i];
+                if (chapter == null || chapter.StartPositionTicks <= previous || chapter.StartPositionTicks >= item.RunTimeTicks)
+                    return null;
+                previous = chapter.StartPositionTicks;
+                points[i] = new(previous, FederationChapters.CleanName(chapter.Name) ?? $"Chapter {i + 1}");
+            }
+            return new(SourceCandidateFactory.Key(source), original.Size.Value, item.RunTimeTicks.Value, cut, points);
+        }
+    }
+
     /// <summary>
     /// One remote source for a federated item.
     /// </summary>
@@ -1825,6 +1860,9 @@ namespace Jellyfin.Plugin.Federation.Services
         // Legacy cache rows have no proof of a current single-copy stream list.
         [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         internal bool HasCurrentMediaStreams { get; set; }
+
+        [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        internal ChapterTimeline? OriginalChapters { get; set; }
 
         public string ServerId { get; set; } = string.Empty;
 

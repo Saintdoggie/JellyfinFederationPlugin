@@ -17,7 +17,7 @@ the release checklist; `AGENTS.md` describes the code. No personal data here: us
 
 ## State right now
 
-The release baseline is 2.6.0. [Start small, upgrade once](docs/ONE-UPGRADE.md) is a separate, opt-in Web mode. Keep its preparation and one-way switching logic out of original-file range handling. A trial requiring owner conversion uses the receiver-only federationOwnerOnly marker on a prepared Web master request. It can only decline local fallback. The authorization and source checks still apply to every play.
+The release baseline is 2.7.0. Keep file-specific chapter lists and download validators separate from alternate copies. [Start small, upgrade once](docs/ONE-UPGRADE.md) is a separate, opt-in Web mode. Keep its preparation and one-way switching logic out of original-file range handling. A trial requiring owner conversion uses the receiver-only federationOwnerOnly marker on a prepared Web master request. It can only decline local fallback. The authorization and source checks still apply to every play.
 
 Only automatic upgrades add federationTrial=1 to a prepared video master. TrialHeadroomMbps is the free portion of a known budget. A null value means there is no reliable estimate. The last Sources check sends X-Federation-Trial-Session so only the current viewer and device can account for a reservation they already hold. Preserve the atomic admission check and exact cleanup on failed or discarded trials.
 

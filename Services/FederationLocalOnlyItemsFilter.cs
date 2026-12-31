@@ -136,17 +136,28 @@ namespace Jellyfin.Plugin.Federation.Services
             // page is full and the count is right. The browser used to hide their
             // cards after the page had been filled, which left short pages.
             HashSet<Guid>? coverless = null;
+            UnavailableIndex? offline = null;
+            IReadOnlySet<Guid>? oversizedOffline = null;
             if (IsItemsQuery(context) && context.ActionArguments.ContainsKey("excludeItemIds"))
             {
                 try
                 {
                     coverless = CanContainPosters(context) ? CoverlessFlexIds() : new();
-                    var unavailable = MergeExcluded(UnavailableItemIds(), coverless);
-                    if (unavailable.Length > 0)
+                    offline = UnavailableItems();
+                    var unavailable = offline.ForQuery(args);
+                    // A predicate larger than the database budget will be
+                    // replaced by its complement or checked in the response.
+                    // Reuse the index instead of rebuilding it twice per page.
+                    if (unavailable == null)
+                    {
+                        oversizedOffline = offline.All;
+                        unavailable = Array.Empty<Guid>();
+                    }
+                    if (coverless.Count > 0 || unavailable.Any())
                     {
                         context.ActionArguments["excludeItemIds"] = MergeExcluded(
                             context.ActionArguments.TryGetValue("excludeItemIds", out var existing) ? existing as Guid[] : null,
-                            unavailable);
+                            unavailable.Concat(coverless));
                     }
                 }
                 catch (Exception ex)
@@ -155,17 +166,19 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
             }
 
-            var residual = IsItemsQuery(context) ? BoundLibraryFilter(args, originalIds, originalExclusions) : null;
+            var residual = IsItemsQuery(context) ? BoundLibraryFilter(args, originalIds, originalExclusions, oversizedOffline) : null;
             var executed = await next().ConfigureAwait(false);
 
-            // When neither side fits, only filter Jellyfin's authorized response.
-            if ((residual != null || coverless?.Count > 0) && executed.Result is Microsoft.AspNetCore.Mvc.ObjectResult
+            // Check the authorized response against the complete set as well:
+            // a search index can return a hit outside the requested ids or kinds.
+            if ((residual != null || coverless?.Count > 0 || offline?.All.Count > 0) && executed.Result is Microsoft.AspNetCore.Mvc.ObjectResult
                 { Value: MediaBrowser.Model.Querying.QueryResult<BaseItemDto> page } filtered)
             {
-                var kept = page.Items.Where(i => (residual == null || residual(i.Id)) && coverless?.Contains(i.Id) != true).ToList();
+                var kept = page.Items.Where(i => (residual == null || residual(i.Id))
+                    && coverless?.Contains(i.Id) != true && offline?.All.Contains(i.Id) != true).ToList();
                 if (kept.Count != page.Items.Count)
                     filtered.Value = new MediaBrowser.Model.Querying.QueryResult<BaseItemDto>(
-                        page.StartIndex, Math.Max(0, page.TotalRecordCount - (page.Items.Count - kept.Count)), kept);
+                        page.StartIndex, FilteredTotal(page, kept.Count), kept);
             }
 
             // A search does not honour the id list (Jellyfin answers it from the
@@ -179,7 +192,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     if (HomeRowRule(origin?.Trim(), false, friendsOnly: friendsOnly, includeFlex: includeFlex) is { } keep)
                     {
                         var items = NarrowRow(found.Items, keep, null);
-                        answer.Value = new MediaBrowser.Model.Querying.QueryResult<BaseItemDto>(found.StartIndex, items.Count, items);
+                        answer.Value = new MediaBrowser.Model.Querying.QueryResult<BaseItemDto>(found.StartIndex, FilteredTotal(found, items.Count), items);
                     }
                 }
                 catch (Exception ex)
@@ -193,24 +206,26 @@ namespace Jellyfin.Plugin.Federation.Services
         // room for Jellyfin's own permissions, parent IDs and other predicates.
         private const int FilterBudget = 12000;
 
-        internal Func<Guid, bool>? BoundLibraryFilter(IDictionary<string, object?> args, Guid[]? originalIds, Guid[]? originalExclusions)
+        internal Func<Guid, bool>? BoundLibraryFilter(IDictionary<string, object?> args, Guid[]? originalIds, Guid[]? originalExclusions,
+            IReadOnlySet<Guid>? oversizedOffline = null)
         {
             var ids = args.TryGetValue("ids", out var include) ? include as Guid[] : null;
             var excluded = args.TryGetValue("excludeItemIds", out var exclude) ? exclude as Guid[] : null;
-            if ((ids?.Length ?? 0) + (excluded?.Length ?? 0) <= FilterBudget
-                || (ReferenceEquals(ids, originalIds) && ReferenceEquals(excluded, originalExclusions))) return null;
+            if (oversizedOffline == null && ((long)(ids?.Length ?? 0) + (excluded?.Length ?? 0) <= FilterBudget
+                || (ReferenceEquals(ids, originalIds) && ReferenceEquals(excluded, originalExclusions)))) return null;
 
             // Never pass an oversized plugin predicate through on a failed lookup.
             if (args.ContainsKey("ids")) args["ids"] = originalIds ?? Array.Empty<Guid>();
             if (args.ContainsKey("excludeItemIds")) args["excludeItemIds"] = originalExclusions ?? Array.Empty<Guid>();
             var deny = (excluded ?? Array.Empty<Guid>()).ToHashSet();
             var allow = ids is { Length: > 0 } ? ids.ToHashSet() : null;
-            bool Keep(Guid id) => (allow == null || allow.Contains(id)) && !deny.Contains(id);
+            bool Keep(Guid id) => (allow == null || allow.Contains(id)) && !deny.Contains(id) && oversizedOffline?.Contains(id) != true;
             var remaining = FilterBudget - (originalExclusions?.Length ?? 0);
             if (remaining <= 0) return Keep;
             if (allow != null)
             {
                 allow.ExceptWith(deny);
+                if (oversizedOffline != null) allow.RemoveWhere(oversizedOffline.Contains);
                 if (allow.Count <= remaining)
                 {
                     args["ids"] = allow.Count == 0 ? new[] { NoMatch } : allow.ToArray();
@@ -258,9 +273,110 @@ namespace Jellyfin.Plugin.Federation.Services
         internal Func<FederatedCacheEntry, Guid>? ItemIdOf { get; set; }
 
         private sealed record UnavailableSnapshot(FederationItemCache? Cache = null, DateTime Until = default,
-            HashSet<string>? Live = null, Guid[]? Ids = null);
+            HashSet<string>? Live = null, Lazy<UnavailableIndex>? Index = null)
+        {
+            public bool Matches(FederationItemCache cache, HashSet<string> live, DateTime now)
+                => Cache == cache && Until > now && live.SetEquals(Live!);
+        }
 
         private static UnavailableSnapshot _unavailableMemo = new();
+
+        // A native home screen asks for several short rows at once. Share the
+        // membership set, never a viewer's response or a mutable action argument.
+        // Keep the type buckets separate so, for example, thousands of offline
+        // episodes cannot force a database-wide complement scan for a movie grid.
+        private sealed class UnavailableIndex
+        {
+            public static readonly UnavailableIndex Empty = new();
+            private readonly Type? _onlyType;
+            // A null bucket has exceeded the SQLite budget. Its IDs are
+            // already in All, so no second copy of a huge season is needed.
+            private readonly Dictionary<Type, List<Guid>?> _byType = new();
+            public IReadOnlySet<Guid> All { get; }
+
+            private UnavailableIndex() => All = new HashSet<Guid>();
+
+            public UnavailableIndex(FederationItemCache cache, HashSet<string> live, Func<FederatedCacheEntry, Guid> idOf)
+            {
+                var rows = cache.GetEntriesForAvailability();
+                var all = new HashSet<Guid>();
+                string? lastKind = null;
+                Type? lastType = null;
+                List<Guid>? bucket = null;
+                int scanned = 0;
+                foreach (var entry in rows)
+                {
+                    scanned++;
+                    if (HasSourceOn(entry, live)) continue;
+
+                    // Materialize separate buckets only when a second kind
+                    // appears. Consecutive episodes reuse the last lookup.
+                    if (lastType == null || lastKind != entry.ItemType)
+                    {
+                        lastKind = entry.ItemType;
+                        var type = FederationLibraryManager.GetClrType(lastKind);
+                        if (type != lastType && lastType != null)
+                        {
+                            if (_byType.Count == 0)
+                                _byType[lastType] = all.Count > FilterBudget ? null : new List<Guid>(all);
+                            if (!_byType.TryGetValue(type, out bucket)) _byType[type] = bucket = new();
+                        }
+                        lastType = type;
+                    }
+                    var id = idOf(entry);
+                    if (!all.Add(id)) continue;
+
+                    // Estimate the initial capacity once from observed offline
+                    // density. Avoid a catalog-sized reservation for a small
+                    // outage, and cap the estimate when the sample is skewed.
+                    const int sample = 256;
+                    if (all.Count == sample && rows.TryGetNonEnumeratedCount(out var total))
+                        all.EnsureCapacity((int)Math.Min(131072L, (long)total * sample / scanned));
+                    if (bucket != null)
+                    {
+                        if (bucket.Count == FilterBudget) _byType[lastType] = bucket = null;
+                        else bucket.Add(id);
+                    }
+                }
+                if (_byType.Count == 0) _onlyType = lastType;
+                All = all;
+            }
+
+            // Null requests the bounded complement path. An empty sequence
+            // means this query can skip all offline exclusions.
+            public IEnumerable<Guid>? ForQuery(IDictionary<string, object?> args)
+            {
+                if (All.Count == 0) return All;
+                if (args.TryGetValue("ids", out var selected) && selected is Guid[] { Length: > 0 and <= FilterBudget } ids && ids.Length < All.Count)
+                    return ids.Where(All.Contains);
+
+                var include = args.TryGetValue("includeItemTypes", out var kinds) ? kinds as BaseItemKind[] : null;
+                var exclude = args.TryGetValue("excludeItemTypes", out var omitted) ? omitted as BaseItemKind[] : null;
+                if (include is not { Length: > 0 } && exclude is not { Length: > 0 })
+                    return All.Count > FilterBudget ? null : All;
+                bool Matches(Type type)
+                {
+                    // Match the CLR type Jellyfin actually materializes, including
+                    // the fallback for an unknown external provider's type.
+                    if (!Enum.TryParse<BaseItemKind>(type.Name, out var kind)) return true;
+                    return (include is not { Length: > 0 } || include.Contains(kind)) && exclude?.Contains(kind) != true;
+                }
+                if (_onlyType != null)
+                {
+                    if (!Matches(_onlyType)) return Array.Empty<Guid>();
+                    return All.Count > FilterBudget ? null : All;
+                }
+                IEnumerable<Guid>? result = null;
+                int count = 0;
+                foreach (var (type, bucket) in _byType)
+                {
+                    if (!Matches(type)) continue;
+                    if (bucket == null || (count += bucket.Count) > FilterBudget) return null;
+                    result = result == null ? bucket : result.Concat(bucket);
+                }
+                return result ?? Array.Empty<Guid>();
+            }
+        }
 
         // Only look at this Jellyfin's image store. A primary tag from upstream
         // can mean a video still or an image that failed to download. Never fetch
@@ -332,13 +448,15 @@ namespace Jellyfin.Plugin.Federation.Services
         /// holds one is switched off or known to be offline (a server not checked
         /// yet hides nothing). Remembered for a few seconds.
         /// </summary>
-        internal Guid[] UnavailableItemIds()
+        internal IReadOnlySet<Guid> UnavailableItemIds() => UnavailableItems().All;
+
+        private UnavailableIndex UnavailableItems()
         {
             var memo = Volatile.Read(ref _unavailableMemo);
             var config = Settings();
             var cache = CacheOverride ?? _federation?.Cache;
             if (cache == null || config?.RemoteServers is not { Count: > 0 } servers)
-                return Array.Empty<Guid>();
+                return UnavailableIndex.Empty;
 
             // Recheck availability before reusing a list. In the common all-live
             // case no ID sets, closures or catalog snapshots are needed.
@@ -362,23 +480,30 @@ namespace Jellyfin.Plugin.Federation.Services
             if (live == null || live.Count == seen!.Count)
             {
                 if (memo.Cache == cache) Interlocked.CompareExchange(ref _unavailableMemo, new UnavailableSnapshot(), memo);
-                return Array.Empty<Guid>();
+                return UnavailableIndex.Empty;
             }
 
             var now = DateTime.UtcNow;
-            if (memo.Cache == cache && memo.Until > now && memo.Ids != null && live.SetEquals(memo.Live!))
-                return memo.Ids;
+            if (!memo.Matches(cache, live, now))
+            {
+                var idOf = ItemIdOf ?? (_federation == null ? null : new Func<FederatedCacheEntry, Guid>(_federation.ComputeItemId));
+                if (idOf == null) return UnavailableIndex.Empty;
+                // Publish the lazy scan before reading the catalogue. A reset or
+                // host change can retire it mid-read without waiting for the scan.
+                var next = new UnavailableSnapshot(cache, now + UnavailableLife, live,
+                    new Lazy<UnavailableIndex>(() => new UnavailableIndex(cache, live, idOf)));
+                var current = Interlocked.CompareExchange(ref _unavailableMemo, next, memo);
+                memo = current.Matches(cache, live, now) ? current : next;
+            }
 
-            var idOf = ItemIdOf ?? (_federation == null ? null : new Func<FederatedCacheEntry, Guid>(_federation.ComputeItemId));
-            if (idOf == null) return Array.Empty<Guid>();
-            var unavailable = new HashSet<Guid>();
-            foreach (var entry in cache.GetEntriesForAvailability())
-                if (!HasSourceOn(entry, live)) unavailable.Add(idOf(entry));
-            var ids = unavailable.ToArray();
-            // A sync can invalidate the memo while we are scanning. Never put a
-            // stale result back after a reset or overwrite a newer scan.
-            Interlocked.CompareExchange(ref _unavailableMemo, new UnavailableSnapshot(cache, now + UnavailableLife, live, ids), memo);
-            return ids;
+            try { return memo.Index!.Value; }
+            catch
+            {
+                // Lazy caches exceptions. Let the next request retry, without
+                // retiring a newer successful scan.
+                Interlocked.CompareExchange(ref _unavailableMemo, new UnavailableSnapshot(), memo);
+                throw;
+            }
         }
 
         private static bool HasSourceOn(FederatedCacheEntry entry, HashSet<string> servers)
@@ -517,10 +642,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     var removed = page.Items.Count - matches.Count;
                     if (removed == 0 && (wanted == null || matches.Count <= wanted)) return;
                     var items = wanted is { } count ? matches.Take(count).ToList() : matches;
-                    // Partial results use Jellyfin's raw cursor space. Only an
-                    // entire result set can tell us the global filtered count.
-                    var total = page.StartIndex == 0 && page.Items.Count == page.TotalRecordCount
-                        ? matches.Count : page.TotalRecordCount;
+                    var total = FilteredTotal(page, matches.Count);
                     answer.Value = new MediaBrowser.Model.Querying.QueryResult<BaseItemDto>(page.StartIndex, total, items);
                 }
                 else if (answer.Value is IEnumerable<BaseItemDto> list)
@@ -534,8 +656,13 @@ namespace Jellyfin.Plugin.Federation.Services
             }
         }
 
+        // Partial results use Jellyfin's original offsets. Subtracting hidden
+        // hits on one page can make the next page unreachable.
+        private static int FilteredTotal(MediaBrowser.Model.Querying.QueryResult<BaseItemDto> page, int kept)
+            => page.StartIndex == 0 && page.Items.Count == page.TotalRecordCount ? kept : page.TotalRecordCount;
+
         /// <summary>How many to ask Jellyfin for so a narrowed row can still be full.</summary>
-        internal static int WidenedLimit(int asked) => Math.Min(Math.Max(asked * 5, 60), 300);
+        internal static int WidenedLimit(int asked) => asked >= 300 ? asked : Math.Clamp(asked * 5, 60, 300);
 
         /// <summary>The titles of <paramref name="items"/> that pass, cut to the asked length.</summary>
         internal static List<BaseItemDto> NarrowRow(IEnumerable<BaseItemDto> items, Func<BaseItemDto, bool> keep, int? wanted)
@@ -552,7 +679,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         internal Func<BaseItemDto, bool>? HomeRowRule(string? origin, bool localOnly, bool checkPosters = true, bool friendsOnly = false, bool includeFlex = false)
         {
-            var unavailable = UnavailableItemIds();
+            var offline = UnavailableItemIds();
             var coverless = checkPosters ? CoverlessFlexIds() : new HashSet<Guid>();
             HashSet<Guid>? onServer = null;
             HashSet<Guid>? shownFromElsewhere = null;
@@ -565,13 +692,12 @@ namespace Jellyfin.Plugin.Federation.Services
                 shownFromElsewhere = _library.GetItemIds(new InternalItemsQuery { Tags = new[] { Marker }, Recursive = true }).ToHashSet();
             }
 
-            if (onServer == null && shownFromElsewhere == null && unavailable.Length == 0 && coverless.Count == 0)
+            if (onServer == null && shownFromElsewhere == null && offline.Count == 0 && coverless.Count == 0)
             {
                 return null;
             }
 
-            var offline = unavailable.ToHashSet();
-            bool In(HashSet<Guid> set, BaseItemDto dto)
+            bool In(IReadOnlySet<Guid> set, BaseItemDto dto)
                 => set.Contains(dto.Id)
                     || (dto.SeriesId is { } series && set.Contains(series))
                     || (dto.AlbumId is { } album && set.Contains(album));

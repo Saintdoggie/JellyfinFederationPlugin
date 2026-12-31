@@ -114,11 +114,22 @@ namespace Jellyfin.Plugin.Federation.Services
                     else if (value is BaseItemDto dto)
                     {
                         var hasSource = HasOwnSource(dto);
-                        if (hasSource || standard && HasDisplayTag(dto))
+                        var route = context.ActionDescriptor.RouteValues;
+                        var detail = viewer != Guid.Empty && info?.User?.Id == viewer
+                            && HttpMethods.IsGet(context.HttpContext.Request.Method)
+                            && route.TryGetValue("controller", out var controller) && controller == "UserLibrary"
+                            && route.TryGetValue("action", out var action) && action is "GetItem" or "GetItemLegacy"
+                            && Guid.TryParse(context.RouteData.Values["itemId"]?.ToString(), out var requested)
+                            && requested == dto.Id && dto.Type is BaseItemKind.Movie or BaseItemKind.Episode;
+                        if (detail || hasSource || standard && HasDisplayTag(dto))
                         {
                             var item = _libraryManager.GetItemById(dto.Id);
                             if (standard) HideDisplayTags(dto, item);
                             if (hasSource) Visit(dto, item, viewer);
+                            if (detail && FederationLibraryManager.GetFederationKey(item) is { } key
+                                && _federation.Cache.GetEntryByKey(key) is { SourceCount: 1 } entry
+                                && AvailableCopies(entry, viewer).SingleOrDefault() is { Source: { } source, Server: { Kind: ServerKind.Jellyfin, IsThroughLink: false } })
+                                ApplyChapters(dto, entry, source);
                         }
                     }
                     else if (Page(value) is { } items)
@@ -133,6 +144,32 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             await next().ConfigureAwait(false);
+        }
+
+        internal static void ApplyChapters(BaseItemDto dto, FederatedCacheEntry entry, FederatedSource source)
+        {
+            if (dto.Chapters?.Any() == true || dto.MediaSources is { Length: > 1 } || dto.MediaSourceCount > 1
+                || source.LinkedRevision != null || source.RunTimeTicks is not > 0
+                || dto.RunTimeTicks != source.RunTimeTicks || entry.Metadata.RunTimeTicks != dto.RunTimeTicks
+                || source.OriginalChapters is not { Points: { Length: > 0 and <= FederationChapters.MaxPerItem } chapters } timeline
+                || timeline.Copy != SourceCandidateFactory.Key(source) || timeline.Duration != source.RunTimeTicks
+                || timeline.Bytes <= 0 || timeline.Bytes != source.Size
+                || WatchProgressIdentity.Edition(entry.Metadata.Name, entry.Metadata.OriginalTitle, source.TimelineName) != timeline.Cut
+                || entry.SingleSource() != source) return;
+
+            if (dto.MediaSources is [var file] && (file == null
+                || file.Size is > 0 && file.Size != timeline.Bytes
+                || file.RunTimeTicks is > 0 && file.RunTimeTicks != timeline.Duration)) return;
+
+            long prior = -1;
+            var clean = new List<MediaBrowser.Model.Entities.ChapterInfo>(chapters.Length);
+            foreach (var chapter in chapters)
+            {
+                if (chapter == null || chapter.Start <= prior || chapter.Start >= timeline.Duration) return;
+                prior = chapter.Start;
+                clean.Add(new() { Name = FederationChapters.CleanName(chapter.Name) ?? $"Chapter {clean.Count + 1}", StartPositionTicks = prior });
+            }
+            dto.Chapters = clean;
         }
 
         private static IEnumerable<BaseItemDto>? Page(object value)

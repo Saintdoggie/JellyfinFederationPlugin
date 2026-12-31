@@ -102,7 +102,11 @@ Compatible native clients receive the signed proxy playback address on the recei
 
 The two-server fixture covers HEVC with TrueHD and DTS, 4K original-file delivery, nonzero byte ranges and Moonfin Android TV and tvOS request patterns. Re-run the high-bitrate path with `FEDERATION_QA_4K_TRANSPORT=1 FEDERATION_QA_NATIVE_AUDIO=truehd python3 scripts/federation_peer_smoke.py`. Actual living-room playback and WAN buffering still need verification.
 
-## State right now (2026-12-30, Saintdoggie repository)
+## State right now (2026-12-31, Saintdoggie repository)
+
+Version 2.7.0 integrates the native app and setup work. Run scripts/federation_first_import_smoke.py on two isolated servers for address checking, administrator permissions, import and user previews, chapters and episode priority. See README.md for controls. Chapter-aware catalog hashes must remain separate from plain hashes. Keep the original ID, file and timeline checks on both ends. Verify that disabling a friend during an in-flight import or download stops delivery.
+
+For TV imports, run StarterImportTests and ImportRecoveryRegressionTests. A queued request is a hint. The first episode must survive a restart with its series and season before the full library finishes. Check UserPreviewTests for visibility before paging and DeviceDownloadTests for current permission and file checks. Physical TV and phone checks remain separate.
 
 Version 2.6.0 keeps the 2.5.0 **Start small, upgrade once** mode opt-in for Jellyfin Web. See docs/ONE-UPGRADE.md for setup, the connection preset, Stream info and bandwidth limits. Keep manual choices pinned and exclude resumes from automatic upgrades. When an upgrade requires conversion at the owner, never fall back to converting the original on the receiver.
 

@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "2.7.0.0",
+        "changelog": "Check a friend's address before sending an invitation, preview saved library changes and local user access, and prioritize a first episode during indexed imports. Compatible native apps can show original chapters. Browsing and seeking reuse more verified information. Device downloads recheck access and file identity on resume.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-31T22:57:38Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/2.7.0/Jellyfin.Federation.zip",
+        "checksum": "2846d452099cd856b4660eb3a899c861"
+      },
+      {
         "version": "2.6.0.0",
         "changelog": "Jellyfin Web can now prepare a lighter backup before a slowdown drains the buffer. Automatic upgrades use spare capacity on a shared connection and respect Data Saver. Stream info shows the actual resolution and buffer. The connection calculator can set a bitrate and picture limit together. Local poster repair recognizes more missing and translated titles.",
         "targetAbi": "12.0.0.0",
@@ -849,6 +857,14 @@
     "owner": "Angablade",
     "category": "General",
     "versions": [
+      {
+        "version": "2.7.0.0",
+        "changelog": "Optional Plex integration for Federation 2.7.0.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-31T22:57:38Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/2.7.0/Jellyfin.FederationPlex.zip",
+        "checksum": "98aeca2f2a9b3c0af13512e7ba96f719"
+      },
       {
         "version": "2.6.0.0",
         "changelog": "Optional Plex integration for Federation 2.6.0.",

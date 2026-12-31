@@ -259,6 +259,9 @@
                 #federationConfigPage .fed-libmeta { opacity: 0.55; font-size: 0.85em; }
                 #federationConfigPage .fed-libtype { width: auto; max-width: 12em; font-size: 0.9em; }
                 #fedPickerTools[hidden], #fedMatchPreview[hidden], #fedMatchNotice:empty { display:none; }
+                #fedStarter[hidden], #fedStarterChoices[hidden], #fedImportPreview[hidden], #fedPreviewMore[hidden] { display:none; }
+                #fedStarter, #fedImportPreview, #fedUserPreview, #fedFriendReport { overflow-wrap:anywhere; }
+                #federationConfigPage :is(#fedStarter, #fedImportPreview, #fedUserPreview) select { display:block; width:100%; min-width:0; max-width:100%; box-sizing:border-box; }
                 #fedMatchPreview { display:flex; align-items:flex-start; flex-wrap:wrap; gap:.55em 1em; background:var(--fed-input-bg); border-radius:.55em; padding:.85em 1em; }
                 #fedMatchPreview details { flex:1 1 17em; min-width:0; overflow-wrap:anywhere; }
                 #fedMatchPreview summary { cursor:pointer; font-weight:600; }
@@ -937,6 +940,11 @@
                         <label class="inputLabel" for="fedFriendUrl">Friend's server address</label>
                         <input type="text" id="fedFriendUrl" class="emby-input" placeholder="https://friend.example.com" autocapitalize="off" autocorrect="off" spellcheck="false" />
                     </div>
+                    <div class="fed-inline">
+                        <button id="fedFriendCheck" type="button" class="emby-button button-flat" data-fed-action="check-friend-address" aria-controls="fedFriendReport">Check address</button>
+                        <span class="fed-hint">Press Enter to check without sharing anything. Choose Send request to invite this friend.</span>
+                    </div>
+                    <div id="fedFriendReport" role="status" aria-live="polite"></div>
                     <h4 class="fed-subhead">What they can see of my library</h4>
                     <div id="fedNewFriendShare"></div>
                     <p class="fed-hint">They get a request. Once their admin accepts, both servers connect.</p>
@@ -1265,11 +1273,63 @@
                         <div id="fedPickerList"></div>
                     </div>
 
+                    <details id="fedImportPreview" class="fed-details" hidden>
+                        <summary>Preview the next import</summary>
+                        <div class="fed-details-body">
+                            <p class="fieldDescription">Check a saved library and its sources. This leaves unsaved choices, titles and watch history alone.</p>
+                            <div class="fed-inline">
+                                <div class="fed-input-container">
+                                    <label class="fed-label" for="fedImportDestination">Saved library</label>
+                                    <select class="emby-select fed-select" id="fedImportDestination"></select>
+                                </div>
+                                <button type="button" class="emby-button raised" id="fedImportCheck">Preview changes</button>
+                            </div>
+                            <p role="status" id="fedImportSummary"></p>
+                            <ul id="fedImportBreakdown"></ul>
+                            <p class="fieldDescription">Each source copy counts separately. Sync checks proposed removals again before applying changes.</p>
+                        </div>
+                    </details>
+
                     <div class="fed-savebar" id="fedLibrariesSaveBar" data-dirty="false">
                         <span class="fed-savebar-text" id="fedLibrariesSaveText">No unsaved changes.</span>
                         <button is="emby-button" type="button" class="emby-button button-flat" data-fed-action="libraries-discard" id="fedBtnDiscardLibraries" disabled>Undo</button>
                         <button is="emby-button" type="submit" id="fedBtnSave" class="raised button-submit emby-button" disabled><span>Save library choices</span></button>
                     </div>
+
+                    <details id="fedStarter" class="fed-details" hidden>
+                        <summary>Import a first episode early</summary>
+                        <p class="fieldDescription">Choose a saved TV library and a series. Jellyfin will try to add its first numbered episode while the rest of the catalog syncs.</p>
+                        <label for="fedStarterSource" class="inputLabel">Friend and library</label>
+                        <select id="fedStarterSource" class="emby-select"></select>
+                        <button type="button" class="emby-button button-flat" data-fed-action="starter-list">Show recent series</button>
+                        <div id="fedStarterChoices" hidden>
+                            <label for="fedStarterShow" class="inputLabel">Series</label>
+                            <select id="fedStarterShow" class="emby-select"></select>
+                            <div class="fed-inline">
+                                <button type="button" class="emby-button button-flat" data-fed-action="starter-back">Previous</button>
+                                <button type="button" class="emby-button button-flat" data-fed-action="starter-next">Next</button>
+                                <button type="button" class="emby-button raised" data-fed-action="starter-prioritize">Prioritize first episode</button>
+                            </div>
+                        </div>
+                        <div id="fedStarterStatus" class="fed-hint" role="status" aria-live="polite"></div>
+                    </details>
+
+                    <details class="fed-details" id="fedUserPreview">
+                        <summary>Check a user's access <span class="fed-summary-hint">browse, play and download</span></summary>
+                        <div class="fed-details-body">
+                            <p class="fieldDescription">Check saved library choices without signing in as the user or starting a transfer. The owner makes the final decision when the user presses Play or Download.</p>
+                            <div style="display:flex;flex-wrap:wrap;gap:.75em">
+                                <label style="flex:1 1 13em;min-width:0">Local user<select id="fedPreviewUser" class="emby-select"></select></label>
+                                <label style="flex:1 1 13em;min-width:0">Friend<select id="fedPreviewFriend" class="emby-select"></select></label>
+                                <label style="flex:1 1 13em;min-width:0">Library<select id="fedPreviewLibrary" class="emby-select"></select></label>
+                            </div>
+                            <label>Imported title<input type="search" class="emby-input" id="fedPreviewSearch" autocomplete="off" maxlength="128" placeholder="Leave blank to browse" /></label>
+                            <button type="button" class="emby-button raised" id="fedPreviewCheck" disabled>Check access</button>
+                            <p class="fieldDescription" id="fedPreviewStatus" role="status"></p>
+                            <ul id="fedPreviewRows" style="overflow-wrap:anywhere"></ul>
+                            <button type="button" class="emby-button button-flat" id="fedPreviewMore" hidden>Show next page</button>
+                        </div>
+                    </details>
 
                     <div id="fedSyncStatusCard" class="fed-card" tabindex="-1">
                         <h4 class="fed-card-title">Sync status</h4>
@@ -5385,6 +5445,51 @@
                         return { ShareAll: !!choice.ShareAll, FolderIds: choice.FolderIds.slice() };
                     }
 
+                    var friendCheck = null;
+                    function clearFriendCheck() {
+                        if (friendCheck) { friendCheck.abort(); friendCheck = null; }
+                        var panel = activePage && activePage.querySelector('#fedNewFriend');
+                        if (!panel) { return; }
+                        panel.querySelector('#fedFriendCheck').disabled = false;
+                        panel.querySelector('#fedFriendReport').textContent = '';
+                    }
+
+                    function checkFriendAddress() {
+                        var field = q('#fedFriendUrl');
+                        var url = field.value.trim();
+                        var report = q('#fedFriendReport');
+                        if (!url) { report.textContent = 'Enter a server address first.'; field.focus(); return; }
+                        if (friendCheck) { return; }
+                        var request = friendCheck = new AbortController();
+                        var owner = serverEditor();
+                        var button = q('#fedFriendCheck');
+                        function active() { return request === friendCheck && currentServerEditor(owner); }
+                        button.disabled = true;
+                        report.textContent = 'Checking the address…';
+                        fedFetch('/Plugins/Federation/Friends/Check', {
+                            method: 'POST', body: JSON.stringify({ Url: url }), signal: request.signal
+                        }).then(readJson).then(function (result) {
+                            if (!active() || field.value.trim() !== url) { return; }
+                            var rows = privacyValue(result, 'checks');
+                            var message = privacyValue(result, 'message');
+                            if (!Array.isArray(rows) || !message) { throw new Error(); }
+                            report.textContent = message;
+                            var list = privacyNode(report, 'ul');
+                            rows.forEach(function (step) {
+                                var row = privacyNode(list, 'li');
+                                privacyNode(row, 'strong', privacyValue(step, 'label') + ' · ' + privacyValue(step, 'status'));
+                                row.appendChild(document.createTextNode(' — ' + (privacyValue(step, 'detail') || '')));
+                            });
+                        }).catch(function () {
+                            if (active()) { report.textContent = 'The address check failed. Check your dashboard connection and try again.'; }
+                        }).finally(function () {
+                            if (!active()) { return; }
+                            if (field.value.trim() !== url) { report.textContent = ''; }
+                            button.disabled = false;
+                            friendCheck = null;
+                        });
+                    }
+
                     function showNewFriendDialog(open, url) {
                         var panel = q('#fedNewFriend');
                         var opener = q('#fedNewFriendOpen');
@@ -5392,6 +5497,7 @@
                             return;
                         }
 
+                        clearFriendCheck();
                         panel.style.display = open ? 'block' : 'none';
                         if (opener) {
                             opener.style.display = open ? 'none' : '';
@@ -5554,6 +5660,121 @@
                         .finally(function () { button.disabled = false; });
                     }
 
+                    // Only use saved mappings. A draft may point at a different destination.
+                    var starterSources = [], starterRequest = null, starterOffset = 0;
+                    function resetStarter(dispose) {
+                        if (starterRequest) { starterRequest.abort(); starterRequest = null; }
+                        starterOffset = 0;
+                        if (dispose) { starterSources = []; }
+                        var panel = activePage && activePage.querySelector('#fedStarter');
+                        if (!panel) { return; }
+                        panel.querySelector('#fedStarterShow').textContent = '';
+                        panel.querySelector('#fedStarterStatus').textContent = '';
+                        panel.querySelector('#fedStarterChoices').hidden = true;
+                        panel.querySelectorAll('button, select').forEach(function (item) { item.disabled = false; });
+                        if (dispose) {
+                            panel.querySelector('#fedStarterSource').textContent = '';
+                            panel.open = false;
+                            panel.hidden = true;
+                        }
+                    }
+
+                    function refreshStarter() {
+                        var sources = [];
+                        (currentConfig.LibraryMappings || []).forEach(function (mapping) {
+                            if (mapping.Enabled === false || mapping.MediaType !== 'Series') { return; }
+                            (mapping.RemoteLibrarySources || []).forEach(function (src) {
+                                if (!src || !src.RemoteLibraryId) { return; }
+                                var friend = currentConfig.RemoteServers[serverIndex(src.ServerId)];
+                                if (!friend || friend.Kind !== 0 || friend.Enabled === false || friend.Paired || friend.ViaLinkedServerId) { return; }
+                                sources.push({
+                                    label: (friend.Name || 'Friend') + ' · ' + (src.RemoteLibraryName || 'TV') + ' → ' + mapping.LocalLibraryName,
+                                    mapping: { serverId: friend.Id, remoteLibraryId: src.RemoteLibraryId, localLibraryName: mapping.LocalLibraryName }
+                                });
+                            });
+                        });
+                        if (JSON.stringify(sources) === JSON.stringify(starterSources)) { return; }
+                        resetStarter();
+                        starterSources = sources;
+                        var select = q('#fedStarterSource');
+                        select.textContent = '';
+                        sources.forEach(function (source, i) { select.add(new Option(source.label, String(i))); });
+                        q('#fedStarter').hidden = !sources.length;
+                    }
+
+                    function starterAction(action) {
+                        var source = starterSources[q('#fedStarterSource').selectedIndex];
+                        var show = q('#fedStarterShow');
+                        var prioritize = action === 'starter-prioritize';
+                        if (!source || starterRequest || (prioritize && !show.value)) { return; }
+                        var offset = action === 'starter-list' ? 0 : Math.max(0, starterOffset + (action === 'starter-next' ? 25 : -25));
+                        var options = new AbortController();
+                        starterRequest = options;
+                        var owner = serverEditor();
+                        var status = q('#fedStarterStatus');
+                        function active() { return starterRequest === options && currentServerEditor(owner); }
+                        status.textContent = prioritize ? 'Requesting priority…' : 'Loading series…';
+                        var controls = qa('#fedStarter button:enabled, #fedStarter select:enabled');
+                        controls.forEach(function (item) { item.disabled = true; });
+                        var params = Object.assign({}, source.mapping);
+                        var path = '/Plugins/Federation/Starter/';
+                        var request = { signal: options.signal };
+                        if (prioritize) {
+                            path += 'Prioritize';
+                            params.seriesId = show.value;
+                            request.method = 'POST';
+                            request.body = JSON.stringify(params);
+                        } else {
+                            params.startIndex = offset;
+                            path += 'Series?' + new URLSearchParams(params);
+                        }
+                        fedFetch(path, request).then(readJson).then(function (data) {
+                            if (!active()) { return; }
+                            if (prioritize) {
+                                status.textContent = privacyValue(data, 'message') || 'Priority could not be confirmed. Check sync status.';
+                                if (privacyValue(data, 'success')) { loadSyncStatus(); }
+                                return;
+                            }
+                            var items = privacyValue(data, 'items');
+                            if (!Array.isArray(items) || items.length > 25 || items.some(function (item) {
+                                var id = privacyValue(item, 'id'), name = privacyValue(item, 'name');
+                                return typeof id !== 'string' || !id.trim() || typeof name !== 'string' || !name.trim();
+                            })) { throw new Error(); }
+                            show.textContent = '';
+                            items.forEach(function (item) {
+                                var year = privacyValue(item, 'year');
+                                show.add(new Option(privacyValue(item, 'name') + (year ? ' (' + year + ')' : ''), privacyValue(item, 'id')));
+                            });
+                            starterOffset = offset;
+                            q('#fedStarterChoices').hidden = false;
+                            status.textContent = items.length
+                                ? 'Showing series ' + (offset + 1) + '–' + (offset + items.length) + '.'
+                                : 'No series found on this page.';
+                            return { more: privacyValue(data, 'hasMore') === true && offset < 100000 };
+                        }).catch(function () {
+                            if (active()) {
+                                // A failed page load must not leave the previous
+                                // series selected under the new request's status.
+                                if (!prioritize) {
+                                    show.textContent = '';
+                                    q('#fedStarterChoices').hidden = true;
+                                }
+                                status.textContent = prioritize ? 'Priority could not be confirmed. Check sync status before retrying.'
+                                    : 'Could not load series. Check this friend’s connection and saved library, then try again.';
+                            }
+                        }).then(function (page) {
+                            if (!active()) { return; }
+                            starterRequest = null;
+                            controls.forEach(function (item) { item.disabled = false; });
+                            if (!prioritize) {
+                                show.disabled = !show.options.length;
+                                q('[data-fed-action="starter-prioritize"]').disabled = !show.value;
+                                q('[data-fed-action="starter-back"]').disabled = !starterOffset;
+                                q('[data-fed-action="starter-next"]').disabled = !page || !page.more;
+                            }
+                        });
+                    }
+
                     function sendFriendRequest() {
                         var urlEl = q('#fedFriendUrl');
                         var url = urlEl ? urlEl.value.trim() : '';
@@ -5608,10 +5829,6 @@
 
                             if (res.success) {
                                 loadPools();
-                                // loadConfiguration's own seenServerIds diff notices
-                                // this new server and pulls in all of its libraries
-                                // automatically - no separate trip to the Libraries
-                                // tab needed for the common case of wanting everything.
                                 setFriendStatus('Connected. Updating libraries…', 'info');
                                 return loadConfiguration(true).then(function () {
                                     if (work.active()) { setFriendStatus('Connected. You can review what to import in Libraries.', 'ok'); }
@@ -9172,6 +9389,241 @@
                         .catch(function () { /* diagnostics are best-effort */ });
                     }
 
+                    /* User preview:start */
+                    function initUserPreview(page) {
+                        var panel = page.querySelector('#fedUserPreview');
+                        if (!panel) { return; }
+                        function el(id) { return panel.querySelector('#fedPreview' + id); }
+                        var user = el('User'), friend = el('Friend'), library = el('Library'), search = el('Search');
+                        var check = el('Check'), more = el('More'), status = el('Status'), rows = el('Rows');
+                        var revision = 0, next = 0, controller, requestedFriend;
+                        function current(id) { return revision === id && panel.open && dashboardActive(); }
+                        function field(obj, key) { return obj[key] ?? obj[key[0].toLowerCase() + key.slice(1)]; }
+                        function downloadSize(bytes) {
+                            if (!Number.isSafeInteger(bytes) || bytes <= 0) { return 'Download size unknown'; }
+                            var units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'], index = 0;
+                            while (bytes >= 1024 && index < units.length - 1) { bytes /= 1024; index++; }
+                            return 'Estimated download size ' + bytes.toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' ' + units[index];
+                        }
+                        function clearResults() {
+                            revision++;
+                            if (controller) { controller.abort(); controller = null; }
+                            rows.textContent = status.textContent = '';
+                            more.hidden = true;
+                            check.disabled = !(user.value && friend.value && library.value);
+                        }
+                        function clearPanel() {
+                            user.textContent = friend.textContent = library.textContent = search.value = '';
+                            clearResults();
+                        }
+                        function libraries(preferred) {
+                            library.textContent = '';
+                            var names = new Set();
+                            currentConfig.LibraryMappings.forEach(function (m) {
+                                var sources = m.RemoteLibrarySources || [];
+                                var linked = sources.some(function (s) { return s.ServerId === friend.value; })
+                                    || (m.RemoteServerIds || []).includes(friend.value);
+                                if (linked && m.LocalLibraryName) { names.add(m.LocalLibraryName); }
+                            });
+                            names.forEach(function (name) { library.add(new Option(name, name)); });
+                            if (preferred !== undefined) { library.value = preferred; }
+                            clearResults();
+                            if (!friend.value) { status.textContent = 'This friend is no longer available. Choose another Jellyfin friend.'; }
+                            else if (!library.value && names.size) { status.textContent = 'The saved library changed. Choose a library to check.'; }
+                            else if (!library.value) { status.textContent = 'Save a library for this friend, then reopen this check.'; }
+                        }
+                        function friends(preferred) {
+                            friend.textContent = '';
+                            currentConfig.RemoteServers.forEach(function (s) {
+                                if (!s.IsThroughLink && !s.ViaLinkedServerId && (s.Kind == null || s.Kind === 0 || s.Kind === 'Jellyfin')) {
+                                    friend.add(new Option(s.Name || 'Jellyfin friend', s.Id));
+                                }
+                            });
+                            if (preferred != null) { friend.value = preferred; }
+                        }
+                        panel.ontoggle = function () {
+                            clearPanel();
+                            if (!panel.open) { requestedFriend = null; return; }
+                            friends(requestedFriend);
+                            if (!friend.options.length) { status.textContent = 'Connect a Jellyfin friend first, then reopen this check.'; return; }
+                            var id = revision;
+                            friend.disabled = search.disabled = true;
+                            status.textContent = 'Loading local users…';
+                            controller = new AbortController();
+                            fedFetch('/Users', { signal: controller.signal }).then(readJson).then(function (users) {
+                                if (!current(id)) { return; }
+                                users.forEach(function (u) { user.add(new Option(field(u, 'Name'), field(u, 'Id'))); });
+                                friend.disabled = search.disabled = false;
+                                requestedFriend = null;
+                                libraries();
+                                if (!user.value) { status.textContent = 'No local users found.'; }
+                            }).catch(function () {
+                                if (current(id)) { status.textContent = 'Could not load users. Reopen this check as an administrator.'; }
+                            });
+                        };
+                        // Preserve valid selections, never a permission verdict or an outstanding response.
+                        page.refreshUserPreview = function () {
+                            if (!panel.open) { return; }
+                            if (!user.options.length) { panel.ontoggle(); return; }
+                            var savedLibrary = requestedFriend && requestedFriend !== friend.value ? undefined : library.value;
+                            friends(requestedFriend || friend.value);
+                            requestedFriend = null;
+                            libraries(savedLibrary);
+                            if (!check.disabled) { status.textContent = 'Review the saved choices and check access again.'; }
+                        };
+                        page.openUserPreview = function (id) {
+                            requestedFriend = id;
+                            if (panel.open) { search.value = ''; page.refreshUserPreview(); }
+                            else { panel.open = true; }
+                        };
+                        function run(offset) {
+                            if (!panel.open || check.disabled || !user.value || !friend.value || !library.value) { return; }
+                            clearResults();
+                            var id = revision;
+                            check.disabled = true;
+                            status.textContent = 'Checking saved access…';
+                            controller = new AbortController();
+                            fedFetch('/Plugins/Federation/UserPreview', { method: 'POST', signal: controller.signal, body: JSON.stringify({
+                                UserId: user.value, ServerId: friend.value, MappingName: library.value, Search: search.value.trim(), Offset: offset
+                            }) }).then(readJson).then(function (data) {
+                                if (!current(id)) { return; }
+                                var items = field(data, 'Items');
+                                if (!Array.isArray(items)) { throw new Error(); }
+                                items.forEach(function (item) {
+                                    var row = document.createElement('li'), title = document.createElement('strong');
+                                    var visible = field(item, 'Browse') === true;
+                                    title.textContent = visible && field(item, 'Name') || 'Restricted title';
+                                    row.append(title, document.createElement('br'));
+                                    row.append(['Browse', 'Play', 'Download'].map(function (key) {
+                                        return key + (visible && field(item, key) === true ? ' allowed locally' : ' unavailable');
+                                    }).join(' · '));
+                                    if (visible && field(item, 'Download') === true) {
+                                        row.append(document.createElement('br'), downloadSize(field(item, 'EstimatedBytes')));
+                                    }
+                                    var reasons = new Set([field(item, 'Reason'), field(item, 'DownloadReason')]);
+                                    reasons.forEach(function (reason) { if (reason) { row.append(document.createElement('br'), reason); } });
+                                    rows.append(row);
+                                });
+                                next = field(data, 'NextOffset');
+                                more.hidden = !(field(data, 'HasMore') === true && Number.isSafeInteger(next) && next > offset);
+                                var availability = field(data, 'Availability');
+                                var source = availability === 'online' ? 'Friend online at last check. '
+                                    : availability === 'offline' ? 'Friend offline at last check. ' : 'Friend availability unknown. ';
+                                status.textContent = source + (field(data, 'Message') || (items.length ? 'Local access checked.' : 'No matching imported titles.'));
+                                check.disabled = false;
+                            }).catch(function () {
+                                if (!current(id)) { return; }
+                                clearResults();
+                                status.textContent = 'Could not check access. Verify the saved library and your administrator sign-in, then retry.';
+                            });
+                        }
+                        friend.onchange = function () { libraries(); };
+                        user.onchange = library.onchange = search.oninput = clearResults;
+                        search.onkeydown = function (e) {
+                            if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); run(0); }
+                        };
+                        check.onclick = function () { run(0); };
+                        more.onclick = function () { run(next); };
+                        page.userPreviewDispose = function () {
+                            requestedFriend = page.refreshUserPreview = page.openUserPreview = null;
+                            friend.onchange = user.onchange = library.onchange = search.oninput = search.onkeydown = null;
+                            check.onclick = more.onclick = null;
+                            panel.ontoggle = null;
+                            panel.open = false;
+                            clearPanel();
+                        };
+                    }
+                    /* User preview:end */
+
+                    /* Import preview:start */
+                    function initImportPreview(page) {
+                        var panel = page.querySelector('#fedImportPreview');
+                        if (!panel) { return; }
+                        var destination = panel.querySelector('#fedImportDestination');
+                        var check = panel.querySelector('#fedImportCheck');
+                        var summary = panel.querySelector('#fedImportSummary');
+                        var rows = panel.querySelector('#fedImportBreakdown');
+                        var pending;
+                        function reset() {
+                            if (pending) { pending.abort(); pending = null; }
+                            summary.textContent = rows.textContent = '';
+                            check.disabled = !destination.value;
+                        }
+                        page.refreshImportPreview = function () {
+                            var previous = destination.value;
+                            destination.textContent = '';
+                            (currentConfig.LibraryMappings || []).forEach(function (mapping) {
+                                if (!mapping || mapping.Enabled === false || !mapping.LocalLibraryName
+                                    || !(mapping.RemoteLibrarySources || []).length) { return; }
+                                var option = document.createElement('option');
+                                option.value = option.textContent = mapping.LocalLibraryName;
+                                option.selected = previous === mapping.LocalLibraryName;
+                                destination.appendChild(option);
+                            });
+                            panel.hidden = !destination.options.length;
+                            if (previous && destination.value !== previous) { destination.selectedIndex = -1; }
+                            reset();
+                            if (!panel.hidden && !destination.value) { summary.textContent = 'The saved library changed. Select a library to preview.'; }
+                        };
+                        function get(obj, key) {
+                            return obj && (obj[key] !== undefined ? obj[key] : obj[key.charAt(0).toLowerCase() + key.slice(1)]);
+                        }
+                        function show(data) {
+                            if (typeof get(data, 'Complete') !== 'boolean') { throw new Error(); }
+                            var complete = get(data, 'Complete') === true;
+                            summary.textContent = (complete ? 'Preview complete. ' : 'Incomplete preview. ') + (get(data, 'Message') || '');
+                            var labels = {
+                                Added: 'New titles', Updated: 'Updates', Existing: 'Unchanged copies',
+                                Merged: 'Additional copies', Conflicts: 'Separate versions', Unmatched: 'Unmatched episodes',
+                                Filtered: 'Filtered out', Removals: 'Proposed removals'
+                            };
+                            Object.keys(labels).forEach(function (key) {
+                                var group = get(data, key);
+                                var count = get(group, 'Count');
+                                if (!Number.isSafeInteger(count) || count < 0) { return; }
+                                var row = document.createElement('li');
+                                row.textContent = labels[key] + ' · ' + count.toLocaleString();
+                                var samples = get(group, 'Samples');
+                                if (Array.isArray(samples) && samples.length) {
+                                    var examples = document.createElement('div');
+                                    examples.className = 'fieldDescription';
+                                    examples.textContent = samples.slice(0, 5).join(' · ');
+                                    row.appendChild(examples);
+                                }
+                                rows.appendChild(row);
+                            });
+                        }
+                        destination.onchange = reset;
+                        panel.ontoggle = function () { if (!panel.open) { reset(); } };
+                        check.onclick = function () {
+                            if (!panel.open || !destination.value || pending) { return; }
+                            reset();
+                            var request = pending = new AbortController();
+                            check.disabled = true;
+                            summary.textContent = 'Checking saved sources…';
+                            fedFetch('/Plugins/Federation/ImportPreview', {
+                                method: 'POST', signal: request.signal,
+                                body: JSON.stringify({ LocalLibraryName: destination.value })
+                            }).then(readJson).then(function (data) {
+                                if (pending === request && panel.open && dashboardActive()) { show(data); }
+                            }).catch(function () {
+                                if (pending !== request) { return; }
+                                summary.textContent = 'Could not check this saved library. Refresh the library list and try again.';
+                            }).then(function () {
+                                if (pending === request) { pending = null; check.disabled = false; }
+                            });
+                        };
+                        page.importPreviewDispose = function () {
+                            panel.ontoggle = destination.onchange = check.onclick = null;
+                            panel.open = false;
+                            panel.hidden = true;
+                            destination.textContent = '';
+                            reset();
+                            page.refreshImportPreview = page.importPreviewDispose = null;
+                        };
+                    }
+                    /* Import preview:end */
+
                     /* Library backup:start */
                     var backupDispose = function () {};
                     function backupInit(page) {
@@ -10161,6 +10613,9 @@
                                 if (serverIndex(id) < 0) { serverWrites.delete(id); }
                             });
                             if (!currentConfig.LibraryMappings) { currentConfig.LibraryMappings = []; }
+                            if (typeof activePage !== 'undefined' && activePage && activePage.refreshImportPreview) { activePage.refreshImportPreview(); }
+                            if (typeof activePage !== 'undefined' && activePage && activePage.refreshUserPreview) { activePage.refreshUserPreview(); }
+                            if (typeof refreshStarter === 'function') { refreshStarter(); }
                             if (!librariesDirty) {
                                 customMappings = savedCustomDraft();
                             }
@@ -10230,7 +10685,12 @@
                             loadBrowseServers();
 
                             pickerConfigReady = true;
-                            if (!offerPendingSetup()) { ensureLibraryPicker(); }
+                            // The existing chooser handles both sides of an accepted invitation.
+                            // Keep its library tab visible after the dialog closes. Leave drafts alone.
+                            var openingSetup = offerPendingSetup();
+                            if (!openingSetup) { ensureLibraryPicker(); }
+                            else if (activeTab === 'friends' && newlyConnectedIds.length && pageIsVisible()
+                                && q('#fedNewFriend').style.display === 'none') { switchTab('libraries'); }
                         })
                         .catch(function (e) {
                             if (read !== configRead || !currentServerEditor(read.owner)) { return; }
@@ -10270,7 +10730,7 @@
 
                     // Search boxes outside the settings form: Enter runs their search.
                     var SEARCH_ON_ENTER = {
-                        fedFriendUrl: function () { sendFriendRequest(); },
+                        fedFriendUrl: function () { checkFriendAddress(); },
                         fedDiscoverySearch: function () { searchDiscovery(); },
                         fedNewPoolName: function () { createPool(); },
                         fedCatalogSearch: function () {
@@ -10415,6 +10875,9 @@
                             if (librarySave) {
                                 // A queued settings save may run before the next GET.
                                 currentConfig.LibraryMappings = librarySave.mappings;
+                                if (typeof activePage !== 'undefined' && activePage && activePage.refreshImportPreview) { activePage.refreshImportPreview(); }
+                                if (typeof activePage !== 'undefined' && activePage && activePage.refreshUserPreview) { activePage.refreshUserPreview(); }
+                                if (typeof refreshStarter === 'function') { refreshStarter(); }
                             }
                             if (librarySave && librarySave.revision === libraryRevision) {
                                 pickerLibs.forEach(function (lib) { lib.suggested = lib.touched = false; });
@@ -10694,6 +11157,7 @@
                         }, true);
 
                         page.addEventListener('input', function (e) {
+                            if (e.target && e.target.id === 'fedFriendUrl') { clearFriendCheck(); return; }
                             if (e.target && e.target.classList.contains('fed-upload-rate')) {
                                 e.target.linkSample = null;
                                 e.target.closest('.fed-upload-budget').querySelector('.fed-budget-save').textContent = '';
@@ -10756,6 +11220,7 @@
                             }
 
                             if (e.key === 'Enter' && e.target && SEARCH_ON_ENTER[e.target.id]) {
+                                if (e.isComposing) { return; }
                                 e.preventDefault();
                                 SEARCH_ON_ENTER[e.target.id]();
                                 return;
@@ -10808,6 +11273,15 @@
                                     break;
                                 case 'add-account-server':
                                     addAccountServer();
+                                    break;
+                                case 'check-friend-address':
+                                    checkFriendAddress();
+                                    break;
+                                case 'starter-list':
+                                case 'starter-back':
+                                case 'starter-next':
+                                case 'starter-prioritize':
+                                    starterAction(t.getAttribute('data-fed-action'));
                                     break;
                                 case 'send-friend-request':
                                     sendFriendRequest();
@@ -11333,6 +11807,7 @@
                             }
                             if (t.id === 'fedChkJellyfinLayout') { updateLayoutOptions(); }
                             if (t.id === 'fedChkSingleUpgrade' || t.id === 'fedChkAdaptivePlayback') { updateAdaptiveOptions(t); }
+                            if (t.id === 'fedStarterSource') { resetStarter(); return; }
                             if (t.id === 'fedPickerFilter') { renderPicker(); return; }
                             if (t.id === 'fedPickerSearch') { return; }
                             if (t.classList.contains('fed-link-direction')) {
@@ -11807,6 +12282,7 @@
                     var activePage = null;
 
                     function stopPagePolling() {
+                        if (activePage && typeof clearFriendCheck === 'function') { clearFriendCheck(); resetStarter(true); }
                         if (typeof stopPairingPoll === 'function') { stopPairingPoll(); }
                         if (typeof clearSyncChecks === 'function') { clearSyncChecks(); }
                         if (typeof serverWrites !== 'undefined') {
@@ -11814,6 +12290,8 @@
                             serverWrites.clear();
                         }
                         if (typeof backupDispose === 'function') { backupDispose(); }
+                        if (activePage && activePage.importPreviewDispose) { activePage.importPreviewDispose(); }
+                        if (activePage && activePage.userPreviewDispose) { activePage.userPreviewDispose(); }
                         if (activePage && activePage.movieRequestsDispose) { activePage.movieRequestsDispose(); }
                         if (typeof fedHealth !== 'undefined') { fedHealth.stop(); }
                         armCatalogSentinel(false);
@@ -11869,6 +12347,8 @@
                         if (!dashboardOwner) { dashboardOwner = serverEditor(); }
                         if (!dashboardActive()) { return; }
                         if (typeof backupInit === 'function') { backupInit(page); }
+                        if (typeof initImportPreview === 'function') { initImportPreview(page); }
+                        if (typeof initUserPreview === 'function') { initUserPreview(page); }
                         attachHandlers(page);
                         initMovieRequests(page);
 

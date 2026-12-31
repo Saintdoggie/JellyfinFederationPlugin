@@ -12,7 +12,7 @@ namespace Jellyfin.Plugin.Federation.Services;
 /// </summary>
 internal sealed class PeerIndexHashCache
 {
-    private readonly record struct Entry(string Etag, string Hash, DateTime Computed);
+    private readonly record struct Entry(string Etag, string Hash, DateTime Computed, bool WithChapters);
     private readonly ConcurrentDictionary<Guid, Entry> _values = new();
     // One node per admitted ID. Replacements keep the old, earlier deadline
     // until that node reaches the head, so repeated edits cannot grow the queue.
@@ -26,9 +26,9 @@ internal sealed class PeerIndexHashCache
         _capacity = capacity;
     }
 
-    internal bool TryGet(Guid id, string etag, DateTime now, [NotNullWhen(true)] out string? hash)
+    internal bool TryGet(Guid id, string etag, DateTime now, [NotNullWhen(true)] out string? hash, bool withChapters = false)
     {
-        if (_values.TryGetValue(id, out var entry) && entry.Etag == etag
+        if (_values.TryGetValue(id, out var entry) && entry.Etag == etag && entry.WithChapters == withChapters
             && now >= entry.Computed && now - entry.Computed < Lifetime)
         {
             hash = entry.Hash;
@@ -38,13 +38,13 @@ internal sealed class PeerIndexHashCache
         return false;
     }
 
-    internal void Remember(Guid id, string etag, string hash, DateTime now)
+    internal void Remember(Guid id, string etag, string hash, DateTime now, bool withChapters = false)
     {
         lock (_deadlines)
         {
             if (_values.TryGetValue(id, out var existing))
             {
-                if (existing.Computed <= now) _values[id] = new(etag, hash, now);
+                if (existing.Computed <= now) _values[id] = new(etag, hash, now, withChapters);
                 return;
             }
 
@@ -61,7 +61,7 @@ internal sealed class PeerIndexHashCache
                 else _values.TryRemove(oldest, out _);
             }
             if (_deadlines.Count >= _capacity) return;
-            _values[id] = new(etag, hash, now);
+            _values[id] = new(etag, hash, now, withChapters);
             _deadlines.Enqueue(id, now);
         }
     }

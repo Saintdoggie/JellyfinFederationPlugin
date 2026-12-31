@@ -319,6 +319,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     queryParams.Add($"sortOrder={Uri.EscapeDataString(sortOrder)}");
                 }
 
+                var includeChapters = !slim && _server.Kind == ServerKind.Jellyfin && !IsThroughLink;
                 if (slim)
                 {
                     queryParams.Add("slim=true");
@@ -330,6 +331,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     queryParams.Add("includeMediaSources=true");
                     // Only the fields ParseItem reads (see PeerCatalogWire).
                     queryParams.Add("compact=true");
+                    if (includeChapters) queryParams.Add("includeChapters=true");
                 }
 
                 var url = "/Plugins/Federation/Peer/Items" + (queryParams.Count > 0 ? $"?{string.Join("&", queryParams)}" : string.Empty);
@@ -376,6 +378,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     try
                     {
                         var item = ParseItem(itemElement);
+                        if (includeChapters && !IsThroughLink) ReadChapters(itemElement, item);
                         if (item.Id == Guid.Empty)
                         {
                             throw new FormatException("Remote catalog item has no usable Id.");
@@ -891,6 +894,9 @@ namespace Jellyfin.Plugin.Federation.Services
             try
             {
                 var queryParams = new List<string> { "index=true", "includeMediaSources=true", $"limit={limit}" };
+                // Ask for the same hash as the full import. Index replies
+                // remain [id, hash] pairs, even when the timeline changed.
+                if (_server.Kind == ServerKind.Jellyfin && !IsThroughLink) queryParams.Add("includeChapters=true");
                 if (cursor.HasValue)
                 {
                     queryParams.Add($"cursor={cursor.Value}");
@@ -2554,6 +2560,46 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 _httpClient.Dispose();
             }
+        }
+
+        // Treat chapters as optional metadata. A malformed timeline must never
+        // invalidate a complete catalog page, or attach a path to a local item.
+        internal static void ReadChapters(JsonElement row, BaseItemDto item)
+        {
+            if (!row.TryGetProperty("Chapters", out var chapters) || chapters.ValueKind != JsonValueKind.Array
+                || chapters.GetArrayLength() is 0 or > FederationChapters.MaxPerItem
+                || item.Type is not (Jellyfin.Data.Enums.BaseItemKind.Movie or Jellyfin.Data.Enums.BaseItemKind.Episode)
+                || item.Id == Guid.Empty || item.Etag != null || row.TryGetProperty("LinkedRevision", out _)
+                || item.RunTimeTicks is not > 0
+                || item.MediaSources is not [var file] || file.RunTimeTicks != item.RunTimeTicks
+                || !row.TryGetProperty("ChapterSourceId", out var evidence) || evidence.ValueKind != JsonValueKind.String
+                || !Guid.TryParseExact(evidence.GetString(), "N", out var original) || original != item.Id)
+                return;
+
+            // Compact pages omit the ordinary source ID. An owner sending both
+            // must agree on the original. Never copy an opaque selector or URL.
+            if (row.TryGetProperty("MediaSources", out var files)
+                && (files.ValueKind != JsonValueKind.Array || files.GetArrayLength() != 1
+                    || files[0].ValueKind != JsonValueKind.Object
+                    || (files[0].TryGetProperty("Id", out var id) && (id.ValueKind != JsonValueKind.String
+                        || !Guid.TryParse(id.GetString(), out var version) || version != original))))
+                return;
+
+            var result = new List<ChapterInfo>(chapters.GetArrayLength());
+            long previous = -1;
+            foreach (var chapter in chapters.EnumerateArray())
+            {
+                if (chapter.ValueKind != JsonValueKind.Object
+                    || !chapter.TryGetProperty("StartPositionTicks", out var start)
+                    || start.ValueKind != JsonValueKind.Number || !start.TryGetInt64(out var ticks)
+                    || ticks <= previous || ticks >= item.RunTimeTicks) return;
+                var name = chapter.TryGetProperty("Name", out var label) && label.ValueKind == JsonValueKind.String
+                    ? FederationChapters.CleanName(label.GetString()) : null;
+                result.Add(new ChapterInfo { Name = name, StartPositionTicks = ticks });
+                previous = ticks;
+            }
+            file.Id = original.ToString("N");
+            item.Chapters = result;
         }
 
         private BaseItemDto ParseItem(JsonElement itemElement)

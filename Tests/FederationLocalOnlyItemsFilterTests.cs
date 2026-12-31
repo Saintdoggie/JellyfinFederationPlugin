@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.Federation.Services;
 using MediaBrowser.Controller.Entities;
@@ -14,6 +15,7 @@ using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Xunit;
+using BaseItemKind = Jellyfin.Data.Enums.BaseItemKind;
 
 namespace Jellyfin.Plugin.Federation.Tests;
 
@@ -422,6 +424,195 @@ public class FederationLocalOnlyItemsFilterTests
     /// had been filled, which left short pages. The server leaves them out.
     /// </summary>
     [Fact]
+    public async Task NativeMovieAndExplicitPagesIgnoreThousandsOfUnrelatedOfflineEpisodes()
+    {
+        FederationLocalOnlyItemsFilter.ResetMemo();
+        var library = new Mock<ILibraryManager>(MockBehavior.Strict);
+        var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+        var config = new Configuration.PluginConfiguration { RemoteServers =
+            [new() { Id = "down", Enabled = false }, new() { Id = "up", Enabled = true }] };
+        Guid Add(string kind)
+        {
+            var id = Guid.NewGuid();
+            cache.UpsertRaw("Mixed", "down", id, new() { Id = id }, 0, kind);
+            return id;
+        }
+        var movie = Add("Movie");
+        var external = Add("ExternalMovie");
+        var show = Add("Series");
+        var album = Add("MusicAlbum");
+        var episode = Add("Episode");
+        var episodes = Enumerable.Range(0, 12000).Select(_ => Add("Episode")).Append(episode).ToList();
+        var caller = Guid.NewGuid();
+        int reads = 0;
+        var filter = new FederationLocalOnlyItemsFilter(library.Object, NullLogger<FederationLocalOnlyItemsFilter>.Instance)
+        {
+            CacheOverride = cache, Settings = () => config,
+            ItemIdOf = entry => { reads++; return entry.SingleSource()!.RemoteItemId; }
+        };
+        async Task Check(BaseItemKind[] include, BaseItemKind[] exclude, Guid[] selected, params Guid[] expected)
+        {
+            var args = new Dictionary<string, object?>
+            {
+                ["ids"] = selected, ["excludeItemIds"] = new[] { caller },
+                ["includeItemTypes"] = include, ["excludeItemTypes"] = exclude, ["startIndex"] = 12, ["limit"] = 6
+            };
+            await RunAsync("GetItems", "", [], library, args, provided: filter);
+            Assert.Same(selected, args["ids"]);
+            Assert.Equal(12, args["startIndex"]);
+            Assert.Equal(6, args["limit"]);
+            Assert.Equal(expected.Append(caller).Order(), ((Guid[])args["excludeItemIds"]!).Order());
+        }
+        await Check([BaseItemKind.Movie], [], [], movie, external);
+        await Check([BaseItemKind.Series, BaseItemKind.Movie, BaseItemKind.Episode],
+            [BaseItemKind.Episode, BaseItemKind.MusicAlbum], [], movie, external, show);
+        await Check([], [BaseItemKind.Episode, BaseItemKind.Movie], [], show, album);
+        await Check([], [], [Guid.NewGuid(), episode], episode);
+        await Check([BaseItemKind.Audio], [], []);
+        library.Verify(l => l.GetItemIds(It.IsAny<InternalItemsQuery>()), Times.Never);
+
+        // Home rows must retain parent visibility and avoid rebuilding an ID
+        // set per row. A single copy of this set would already exceed 256 KiB.
+        var card = new MediaBrowser.Model.Dto.BaseItemDto { Id = Guid.NewGuid(), SeriesId = show };
+        Assert.False(filter.HomeRowRule(null, false, false)!(card));
+        card.SeriesId = null;
+        card.AlbumId = album;
+        Assert.False(filter.HomeRowRule(null, false, false)!(card));
+        card.AlbumId = null;
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 10; i++)
+            if (!filter.HomeRowRule(null, false, false)!(card)) throw new InvalidOperationException("Local card hidden");
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.True(allocated < 256 * 1024, $"Ten warm rows allocated {allocated} bytes");
+        Assert.Equal(12005, reads);
+
+        // Even a matching 12,001-ID predicate must fit SQLite's parameter
+        // budget. Include just the surviving local ID and keep caller exclusions.
+        var local = Guid.NewGuid();
+        episodes.AddRange([caller, local]);
+        library.Setup(l => l.GetItemIds(It.Is<InternalItemsQuery>(q =>
+            q.IncludeItemTypes.Contains(BaseItemKind.Episode)))).Returns(episodes);
+        var pageArgs = new Dictionary<string, object?>
+        {
+            ["includeItemTypes"] = new[] { BaseItemKind.Episode },
+            ["ids"] = Array.Empty<Guid>(), ["excludeItemIds"] = new[] { caller }
+        };
+        await RunAsync("GetItems", "", [], library, pageArgs, provided: filter);
+        Assert.Equal(local, Assert.Single((Guid[])pageArgs["ids"]!));
+        Assert.Equal(caller, Assert.Single((Guid[])pageArgs["excludeItemIds"]!));
+        FederationLocalOnlyItemsFilter.ResetMemo();
+    }
+
+    [Theory]
+    [InlineData(0, 3, 3)]
+    [InlineData(2, 5, 5)]
+    [InlineData(0, 2, 1)]
+    public async Task SearchCanIgnoreRequestedIdsWithoutLosingOfflineFilteringOrTheLastPage(int start, int total, int expectedTotal)
+    {
+        FederationLocalOnlyItemsFilter.ResetMemo();
+        var local = Guid.NewGuid();
+        var offline = Guid.NewGuid();
+        var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+        cache.UpsertRaw("Shows", "down", offline, new() { Id = offline }, 0, "Episode");
+        var config = new Configuration.PluginConfiguration { RemoteServers = [new() { Id = "down", Enabled = false }] };
+        var filter = new FederationLocalOnlyItemsFilter(Mock.Of<ILibraryManager>(), NullLogger<FederationLocalOnlyItemsFilter>.Instance)
+        {
+            CacheOverride = cache, Settings = () => config, ItemIdOf = entry => entry.SingleSource()!.RemoteItemId
+        };
+        var http = new DefaultHttpContext();
+        http.Request.QueryString = new QueryString("?searchTerm=example");
+        var descriptor = new ActionDescriptor { RouteValues = new Dictionary<string, string?> { ["controller"] = "Items", ["action"] = "GetItems" } };
+        var args = new Dictionary<string, object?>
+        {
+            ["ids"] = new[] { local }, ["excludeItemIds"] = Array.Empty<Guid>(), ["includeItemTypes"] = new[] { BaseItemKind.Movie },
+            ["startIndex"] = start, ["limit"] = 2
+        };
+        var ctx = new ActionExecutingContext(new ActionContext(http, new RouteData(), descriptor), new List<IFilterMetadata>(), args, new object());
+        var result = new ObjectResult(new MediaBrowser.Model.Querying.QueryResult<MediaBrowser.Model.Dto.BaseItemDto>(start, total,
+            new List<MediaBrowser.Model.Dto.BaseItemDto> { new() { Id = offline }, new() { Id = local } }));
+        await filter.OnActionExecutionAsync(ctx, () => Task.FromResult(new ActionExecutedContext(ctx, new List<IFilterMetadata>(), new object()) { Result = result }));
+        Assert.Empty((Guid[])args["excludeItemIds"]!);
+        var page = Assert.IsType<MediaBrowser.Model.Querying.QueryResult<MediaBrowser.Model.Dto.BaseItemDto>>(result.Value);
+        Assert.Equal(start, page.StartIndex);
+        Assert.Equal(expectedTotal, page.TotalRecordCount);
+        Assert.Equal(local, Assert.Single(page.Items).Id);
+        FederationLocalOnlyItemsFilter.ResetMemo();
+    }
+
+    [Fact]
+    public async Task ConcurrentNativeRowsShareOneColdScanAndRetryFailedScans()
+    {
+        FederationLocalOnlyItemsFilter.ResetMemo();
+        var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+        var config = new Configuration.PluginConfiguration { RemoteServers = [new() { Id = "down", Enabled = true }] };
+        var movie = Guid.NewGuid();
+        cache.UpsertRaw("Movies", "down", movie, new(), 0, "Movie");
+        int reads = 0;
+        using var release = new ManualResetEventSlim();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var filter = new FederationLocalOnlyItemsFilter(Mock.Of<ILibraryManager>(), NullLogger<FederationLocalOnlyItemsFilter>.Instance)
+        {
+            CacheOverride = cache, Settings = () => config, IsOffline = _ => true,
+            ItemIdOf = _ =>
+            {
+                Interlocked.Increment(ref reads);
+                started.TrySetResult();
+                if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+                return movie;
+            }
+        };
+        var first = Task.Run(filter.UnavailableItemIds);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        // The second request reads the memo before checking live status.
+        // Unblock the first scan only after this second request arrives.
+        filter.IsOffline = _ => { release.Set(); return true; };
+        var second = filter.UnavailableItemIds();
+        Assert.Same(await first, second);
+        Assert.Equal(movie, Assert.Single(second));
+        Assert.Equal(1, reads);
+
+        FederationLocalOnlyItemsFilter.ResetMemo();
+        filter.ItemIdOf = _ => throw new InvalidOperationException("Interrupted lookup");
+        Assert.Throws<InvalidOperationException>(() => filter.UnavailableItemIds());
+        filter.ItemIdOf = _ => movie;
+        Assert.Equal(movie, Assert.Single(filter.UnavailableItemIds()));
+        FederationLocalOnlyItemsFilter.ResetMemo();
+    }
+
+    [Fact]
+    public async Task InFlightScanCannotReplaceThePostSyncIndex()
+    {
+        FederationLocalOnlyItemsFilter.ResetMemo();
+        var cache = new FederationItemCache(NullLogger<FederationItemCache>.Instance);
+        var config = new Configuration.PluginConfiguration { RemoteServers =
+            [new() { Id = "down", Enabled = false }, new() { Id = "up", Enabled = true }] };
+        var movie = Guid.NewGuid();
+        var entry = cache.UpsertRaw("Movies", "down", movie, new(), 0, "Movie");
+        using var release = new ManualResetEventSlim();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var filter = new FederationLocalOnlyItemsFilter(Mock.Of<ILibraryManager>(), NullLogger<FederationLocalOnlyItemsFilter>.Instance)
+        {
+            CacheOverride = cache, Settings = () => config,
+            ItemIdOf = _ =>
+            {
+                started.TrySetResult();
+                if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+                return movie;
+            }
+        };
+        var first = Task.Run(filter.UnavailableItemIds);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        entry.AddSource("up", Guid.NewGuid(), 1);
+        FederationLocalOnlyItemsFilter.ResetMemo();
+        var fresh = filter.UnavailableItemIds();
+        release.Set();
+        Assert.Equal(movie, Assert.Single(await first));
+        Assert.Empty(fresh);
+        Assert.Same(fresh, filter.UnavailableItemIds());
+        FederationLocalOnlyItemsFilter.ResetMemo();
+    }
+
+    [Fact]
     public void OfflineMemoTracksChangingHostsAndDoesNotOutliveSyncInvalidation()
     {
         FederationLocalOnlyItemsFilter.ResetMemo();
@@ -594,6 +785,8 @@ public class FederationLocalOnlyItemsFilterTests
         Assert.Same(paged, library1);
 
         Assert.Equal(300, FederationLocalOnlyItemsFilter.WidenedLimit(100));
+        Assert.Equal(450, FederationLocalOnlyItemsFilter.WidenedLimit(450));
+        Assert.Equal(int.MaxValue, FederationLocalOnlyItemsFilter.WidenedLimit(int.MaxValue));
     }
 
     private static async Task<(ActionExecutingContext Context, bool NextCalled)> RunAsync(

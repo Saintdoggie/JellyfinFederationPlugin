@@ -394,18 +394,25 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 // An exact lookup by Jellyfin's source manager only consumes one id.
-                // A known single-file copy may need its metadata or grant refreshed.
-                // An uncertain result rejoins the normal parallel lookup.
+                // Refresh the metadata and grant on the negotiated owner first.
+                // An uncertain file or a slow owner rejoins the parallel lookup.
                 var only = -1;
+                MediaSourceInfo? onlyFile = null;
                 if (!adaptive && candidates.Count > 1 && profile == null && localUserId is Guid viewer
                     && !string.IsNullOrWhiteSpace(authorization?.DeviceId)
                     && Guid.TryParse(FederationMediaSourceManager.RequestedSourceId(item.Id), out var exact) && exact == item.Id
-                    && ViewerCopyBinding.Shared.Find(viewer, authorization.DeviceId, item.Id) is { RemoteMediaSourceId: null } boundCopy)
+                    && ViewerCopyBinding.Shared.Find(viewer, authorization.DeviceId, item.Id, out var expected) is { } boundCopy)
                 {
                     // Without smart selection only the current primary can
                     // represent the item. A prior device choice cannot override it.
-                    var at = candidates.FindIndex(c => (deviceAwareWanted || c.Index == primaryIndex)
-                        && c.Src.RecoveryIdentity != null && c.Src.LinkedRevision == null && !c.Server.IsThroughLink
+                    // Multi-file catalog entries intentionally lack cross-owner
+                    // recovery evidence. Only the exact negotiated file qualifies.
+                    var version = boundCopy.RemoteMediaSourceId;
+                    var at = candidates.FindIndex(c => (version == null
+                            ? (deviceAwareWanted || c.Index == primaryIndex) && c.Src.RecoveryIdentity != null
+                            : deviceAwareWanted && anchor != null && !string.IsNullOrWhiteSpace(version)
+                                && expected?.Version == version && (expected.Size > 0 || !string.IsNullOrWhiteSpace(expected.Tag)))
+                        && c.Src.LinkedRevision == null && !c.Server.IsThroughLink
                         && IsPeerDirect(c.Server) && SourceCandidateFactory.Key(c.Src) == boundCopy.CopyKey);
                     if (at >= 0)
                     {
@@ -413,7 +420,8 @@ namespace Jellyfin.Plugin.Federation.Services
                         // Start both checks together. After metadata expiry a seek
                         // should still depend on this owner alone when it answers.
                         if ((!fetchTasks[at].IsCompleted || !pathTasks[at].IsCompleted)
-                            && !(fetchTasks[at].IsCompletedSuccessfully && fetchTasks[at].Result.Count != 1)
+                            && !(fetchTasks[at].IsCompletedSuccessfully && (version == null
+                                ? fetchTasks[at].Result.Count != 1 : fetchTasks[at].Result.Count < 2))
                             && !(pathTasks[at].IsCompletedSuccessfully && pathTasks[at].Result == null))
                         {
                             try { await Task.WhenAll(fetchTasks[at], pathTasks[at]).WaitAsync(AlternateWait, playPathCts.Token).ConfigureAwait(false); }
@@ -421,11 +429,15 @@ namespace Jellyfin.Plugin.Federation.Services
                             catch (OperationCanceledException) when (playPathCts.IsCancellationRequested) { return []; }
                         }
                         if (fetchTasks[at].IsCompletedSuccessfully && pathTasks[at].IsCompletedSuccessfully
-                            && pathTasks[at].Result != null && fetchTasks[at].Result is [var file]
-                            && EditionIdentity.Automatic(candidates[at].Src, file, true)
+                            && pathTasks[at].Result != null
+                            && ExactBoundFile(candidates[at].Src, fetchTasks[at].Result, version, expected) is { } file
                             && Current(at, _federationManager.Cache.GetEntryByKey(entry.Key)?.GetSourcesSnapshot())
-                            && ViewerCopyBinding.Shared.Find(viewer, authorization.DeviceId, item.Id) == boundCopy)
+                            && ViewerCopyBinding.Shared.Find(viewer, authorization.DeviceId, item.Id, out var latest) == boundCopy
+                            && latest == expected)
+                        {
                             only = at;
+                            onlyFile = file;
+                        }
                     }
                 }
 
@@ -591,8 +603,15 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
 
                     var direct = server.StreamingMode == StreamingMode.Direct && server.Kind == ServerKind.Jellyfin;
+                    // The owner resolves a version by ID. A second file with that
+                    // ID makes a byte offset ambiguous even when only one size fits.
+                    if (pin != null && remotes.Count > 1
+                        && (string.IsNullOrWhiteSpace(pin.Expected.Version)
+                            || remotes.Count(f => string.Equals(f.Id, pin.Expected.Version, StringComparison.OrdinalIgnoreCase)) != 1))
+                        return [];
                     foreach (var remote in direct ? remotes : remotes.Take(1))
                     {
+                        if (onlyFile != null && !ReferenceEquals(remote, onlyFile)) continue;
                         _logger.LogInformation(
                             "[Federation] GetMediaSources: {Name} source #{Index} on {ServerName} -> id={MediaSourceId}, container={Container}, streams={StreamCount}, bitrate={Bitrate}",
                             item.Name,
@@ -618,7 +637,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 var hasLive = playable.Count > 0;
-                if (!hasLive && named == null)
+                if (!hasLive && named == null && pin == null)
                 {
                     // Live preflight failed for every candidate. Skipping them all
                     // leaves PlaybackInfo empty and the Play button dead; the
@@ -1004,6 +1023,29 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 _logger.LogDebug("[Federation] Playback source preparation finished in {ElapsedMs} ms", preparationTimer.Elapsed.TotalMilliseconds);
             }
+        }
+
+        private static MediaSourceInfo? ExactBoundFile(FederatedSource source, IReadOnlyList<MediaSourceInfo> files,
+            string? version, ViewerCopyBinding.FileChoice? expected)
+        {
+            if (version == null)
+                return files is [var single] && EditionIdentity.Automatic(source, single, true)
+                    && (expected == null || ViewerCopyBinding.FileChoice.From(SourceCandidateFactory.Key(source), single) == expected)
+                    ? single : null;
+
+            if (files.Count < 2 || source.RunTimeTicks is not > 0 || string.IsNullOrWhiteSpace(source.TimelineName))
+                return null;
+
+            MediaSourceInfo? match = null;
+            foreach (var file in files)
+            {
+                if (!string.Equals(file.Id, version, StringComparison.OrdinalIgnoreCase)) continue;
+                if (match != null || file.RunTimeTicks is not > 0
+                    || ViewerCopyBinding.FileChoice.From(SourceCandidateFactory.Key(source), file) != expected
+                    || !EditionIdentity.Automatic(source, file, ReferenceEquals(file, files[0]))) return null;
+                match = file;
+            }
+            return match;
         }
 
         private async Task ObserveCanceledAlternatesAsync(Task batch)

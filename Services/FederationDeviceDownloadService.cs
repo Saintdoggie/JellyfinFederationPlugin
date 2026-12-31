@@ -38,6 +38,7 @@ namespace Jellyfin.Plugin.Federation.Services
     {
         // Opaque receiver validator, never the friend's download permit.
         internal string? ETag { get; init; }
+        internal Func<User, DeviceDownloadPlan?>? Confirm { get; init; }
 
         /// <summary>A refusal.</summary>
         public static DeviceDownloadPlan Refused(int status, string error, int? retryAfterSeconds = null)
@@ -56,9 +57,20 @@ namespace Jellyfin.Plugin.Federation.Services
     {
         // A fresh start gets a new strong validator, even after eviction or restart.
         // Only the pinned server and exact item can answer with that validator.
-        private sealed record SourcePin(string ServerId, Guid RemoteItemId, long? Size)
+        private sealed record SourcePin(string ServerId, Guid RemoteItemId, string Binding, long? Size, long? Runtime,
+            string? Revision, string? Container, PlaybackRecoveryIdentity? Identity)
         {
             public string ETag { get; } = $"\"{Guid.NewGuid():N}\"";
+
+            public static SourcePin Capture(RemoteServer server, FederatedSource source)
+                => new(server.Id, source.RemoteItemId, new RemoteServerBinding(server).Fingerprint,
+                    source.Size, source.RunTimeTicks, source.LinkedRevision, source.Container, source.RecoveryIdentity);
+
+            public bool SameFile(RemoteServer server, FederatedSource source)
+                => ServerId == server.Id && ServerId == source.ServerId && RemoteItemId == source.RemoteItemId
+                    && Size == source.Size && Runtime == source.RunTimeTicks && Revision == source.LinkedRevision
+                    && Identity == source.RecoveryIdentity && string.Equals(Container, source.Container, StringComparison.OrdinalIgnoreCase)
+                    && Binding == new RemoteServerBinding(server).Fingerprint;
 
             public bool Matches(FederatedCacheEntry entry, string? ifRange)
             {
@@ -119,7 +131,7 @@ namespace Jellyfin.Plugin.Federation.Services
         internal async Task<DeviceDownloadPlan> PlanRequestAsync(User user, BaseItem item, string requestScheme,
             string? deviceId, bool resume, string? ifRange, CancellationToken cancellationToken)
         {
-            if (!user.HasPermission(PermissionKind.EnableContentDownloading))
+            if (user.HasPermission(PermissionKind.IsDisabled) || !user.HasPermission(PermissionKind.EnableContentDownloading))
             {
                 return DeviceDownloadPlan.Refused(403, "Downloading is turned off for your account.");
             }
@@ -137,7 +149,8 @@ namespace Jellyfin.Plugin.Federation.Services
 
             var key = (user.Id, deviceId ?? string.Empty, item.Id);
             SourcePin? pin = null;
-            if (resume && (!_pins.TryGetValue(key, out pin) || pin == null || !pin.Matches(entry, ifRange)))
+            var identified = !string.IsNullOrWhiteSpace(deviceId);
+            if (resume && (!identified || !_pins.TryGetValue(key, out pin) || pin == null || !pin.Matches(entry, ifRange)))
             {
                 return DeviceDownloadPlan.Refused(409, "The original download source is unknown. Restart the download from the beginning.");
             }
@@ -153,7 +166,7 @@ namespace Jellyfin.Plugin.Federation.Services
             DeviceDownloadPlan? refusal = null;
             foreach (var (server, source) in candidates)
             {
-                if (pin != null && pin.Size != source.Size)
+                if (pin != null && !pin.SameFile(server, source))
                 {
                     return DeviceDownloadPlan.Refused(409, "The original file has changed. Restart the download from the beginning.");
                 }
@@ -164,7 +177,28 @@ namespace Jellyfin.Plugin.Federation.Services
                     continue;
                 }
 
+                // Capture before contacting the owner. An in-place catalog or
+                // pairing update while waiting must not relabel this permit.
+                var expected = pin ?? SourcePin.Capture(server, source);
+                var mode = server.StreamingMode;
+                var viewerId = user.Id;
+                DeviceDownloadPlan? Check(User viewer)
+                {
+                    if (viewer.Id != viewerId || viewer.HasPermission(PermissionKind.IsDisabled)
+                        || !viewer.HasPermission(PermissionKind.EnableContentDownloading) || !client.CurrentPairing
+                        || _federation.GetServer(expected.ServerId) is not { Enabled: true } current
+                        || Entry(item) is not { } latest || latest.Key != entry.Key || !latest.ContainsSource(source)
+                        || !FriendAllows(current, viewerId, latest.MappingName, expected.RemoteItemId, _federation.Cache))
+                        return DeviceDownloadPlan.Refused(403, "This download is no longer allowed.");
+                    if (mode != current.StreamingMode || !expected.SameFile(current, source)
+                        || resume && (!_pins.TryGetValue(key, out SourcePin? saved) || !ReferenceEquals(saved, expected)
+                            || !expected.Matches(latest, ifRange)))
+                        return DeviceDownloadPlan.Refused(409, "The original file has changed. Restart the download from the beginning.");
+                    return null;
+                }
+
                 var permit = await GetPermitAsync(client, server, source, user, cancellationToken).ConfigureAwait(false);
+                if (Check(user) is { } denied) return denied;
                 if (permit.Token == null)
                 {
                     // Keep the first friend's reason; another friend may still allow it.
@@ -197,14 +231,17 @@ namespace Jellyfin.Plugin.Federation.Services
                 var (route, baseUrl, reason) = server.Paired
                     ? (DeviceDownloadRoute.Relay, friendBase, "the friend is paired and has no address the app can reach")
                     : DeviceDownload.Decide(permit.FriendNamesFile, friendBase, requestScheme, httpsBase, server.StreamingMode == StreamingMode.Proxy);
-                if (pin == null)
+                if (Check(user) is { } changed) return changed;
+                DeviceDownloadPlan? Confirm(User viewer)
                 {
-                    pin = new SourcePin(server.Id, source.RemoteItemId, source.Size);
-                    _pins.Set(key, pin, new MemoryCacheEntryOptions
+                    if (Check(viewer) is { } deniedAtDelivery) return deniedAtDelivery;
+                    // A failed visibility check cannot prime a later bare range.
+                    if (pin == null && identified) _pins.Set(key, expected, new MemoryCacheEntryOptions
                     {
                         Size = 1,
                         SlidingExpiration = TimeSpan.FromHours(12)
                     });
+                    return null;
                 }
 
                 return new DeviceDownloadPlan(
@@ -215,7 +252,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     DeviceDownload.FriendDownloadUrl(baseUrl, source.RemoteItemId, permit.Token, audio),
                     LocalFileName(item, source.Container ?? entry.Metadata.Container, audio),
                     server.Name,
-                    reason) { ETag = pin.ETag };
+                    reason) { ETag = expected.ETag, Confirm = Confirm };
             }
 
             return refusal ?? DeviceDownloadPlan.Refused(502, "The friend that has this title couldn't be reached.");
@@ -293,11 +330,22 @@ namespace Jellyfin.Plugin.Federation.Services
         internal static string LocalFileName(BaseItem item, string? container, bool audio)
         {
             var fallback = audio ? "mp3" : "mkv";
+            if (item is MediaBrowser.Controller.Entities.Audio.Audio song)
+            {
+                var artist = song.Artists?.FirstOrDefault(a => !string.IsNullOrWhiteSpace(a))
+                    ?? song.AlbumArtists?.FirstOrDefault(a => !string.IsNullOrWhiteSpace(a));
+                var track = song.IndexNumber is > 0 ? $"{song.IndexNumber.Value:00}" : null;
+                var parts = new[] { artist, song.Album, track, song.Name };
+                return DeviceDownload.TitleFileName(string.Join(" - ", parts.Where(p => !string.IsNullOrWhiteSpace(p))), null, container, fallback);
+            }
+
             if (item is Episode episode && !string.IsNullOrWhiteSpace(episode.SeriesName))
             {
                 var code = episode.ParentIndexNumber.HasValue && episode.IndexNumber.HasValue
                     ? $" - S{episode.ParentIndexNumber.Value:00}E{episode.IndexNumber.Value:00}"
                     : string.Empty;
+                if (code.Length != 0 && episode.IndexNumberEnd > episode.IndexNumber)
+                    code += $"-E{episode.IndexNumberEnd.Value:00}";
                 return DeviceDownload.TitleFileName(episode.SeriesName + code + " - " + episode.Name, null, container, fallback);
             }
 

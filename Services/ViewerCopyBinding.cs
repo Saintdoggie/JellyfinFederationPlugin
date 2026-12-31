@@ -39,10 +39,10 @@ namespace Jellyfin.Plugin.Federation.Services
 
         // A stream offset belongs to a file, not a title. Keep the physical
         // source separate from the Auto ID Jellyfin sends on subsequent seeks.
-        internal sealed record FileChoice(string Copy, string? Version, long? Size, string? Tag)
+        internal sealed record FileChoice(string Copy, string? Version, long? Size, string? Tag, long? Duration, string Cut)
         {
             internal static FileChoice From(string copy, MediaSourceInfo file)
-                => new(copy, file.Id, file.Size, file.ETag);
+                => new(copy, file.Id, file.Size, file.ETag, file.RunTimeTicks, EditionIdentity.Key(file.Name));
         }
 
         private static readonly object RangeKey = new();
@@ -80,7 +80,13 @@ namespace Jellyfin.Plugin.Federation.Services
 
         /// <summary>The copy bound for this viewer's device, refreshed by being asked for; null when none.</summary>
         internal (string CopyKey, string? RemoteMediaSourceId)? Find(Guid userId, string? deviceId, Guid itemId)
+            => Find(userId, deviceId, itemId, out _);
+
+        // Read the file evidence and selector from the same binding. A later
+        // play on this device may replace both while a lookup is in flight.
+        internal (string CopyKey, string? RemoteMediaSourceId)? Find(Guid userId, string? deviceId, Guid itemId, out FileChoice? file)
         {
+            file = null;
             var scope = Scope(userId, deviceId, itemId);
             // A skip can overlap a new play or stop. Touch or expire only
             // the exact choice we read, never a newer binding for the device.
@@ -93,6 +99,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
                 else if (_bound.TryUpdate(scope, bound with { SeenUtc = now }, bound))
                 {
+                    file = bound.File;
                     return (bound.CopyKey, bound.RemoteMediaSourceId);
                 }
             }
@@ -109,7 +116,10 @@ namespace Jellyfin.Plugin.Federation.Services
         private static string Scope(Guid userId, string? deviceId, Guid itemId)
         {
             var device = deviceId?.Trim().ToLowerInvariant() ?? string.Empty;
-            return userId.ToString("N") + "|" + (device.Length <= 128 ? device : device.Substring(0, 128)) + "|" + itemId.ToString("N");
+            // Keep the key bounded without collapsing devices with a common prefix.
+            if (device.Length > 128)
+                device = "long:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(device)));
+            return userId.ToString("N") + "|" + device + "|" + itemId.ToString("N");
         }
 
         private sealed record Bound(string CopyKey, string? RemoteMediaSourceId, DateTime SeenUtc, FileChoice? File);

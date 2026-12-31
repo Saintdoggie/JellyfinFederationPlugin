@@ -5010,7 +5010,8 @@ namespace Jellyfin.Plugin.Federation.Api
             [FromQuery] int? cursor = null,
             [FromQuery] bool compact = false,
             [FromQuery] bool index = false,
-            [FromQuery] string? ids = null)
+            [FromQuery] string? ids = null,
+            [FromQuery] bool includeChapters = false)
         {
             var caller = FederationTokenAuth.ResolveCaller(Request);
             if (caller == null)
@@ -5026,6 +5027,7 @@ namespace Jellyfin.Plugin.Federation.Api
             // friend can download only what changed; ids= then fetches those
             // titles. Both always use the compact form the hash describes.
             compact |= index;
+            var withChapters = includeChapters && includeMediaSources && compact && !slim;
             List<Guid>? requestedIds = null;
             if (!string.IsNullOrEmpty(ids))
             {
@@ -5181,7 +5183,7 @@ namespace Jellyfin.Plugin.Federation.Api
                     {
                         var id = stableOrder[rawCursor + offset];
                         if (useRememberedHashes && stable!.Etags.TryGetValue(id, out var etag)
-                            && IndexHashes.TryGet(id, etag, now, out var known))
+                            && IndexHashes.TryGet(id, etag, now, out var known, withChapters))
                         {
                             rows.Add((id, null, known));
                         }
@@ -5248,6 +5250,8 @@ namespace Jellyfin.Plugin.Federation.Api
                 // Removing each kept node detaches it from the fetched page's
                 // array, so it can be re-parented into the response array below
                 // (a JsonNode may only ever have one parent).
+                var chapterPage = withChapters ? new FederationChapters() : null;
+                List<(int Position, System.Text.Json.Nodes.JsonObject Item)>? deferred = null;
                 var consumed = 0;
                 foreach (var (rowId, item, rememberedHash) in rows)
                 {
@@ -5286,6 +5290,8 @@ namespace Jellyfin.Plugin.Federation.Api
 
                         if (!index) items.Remove(item);
                         var outgoing = fromLink ? native : item;
+                        if (!fromLink && outgoing is System.Text.Json.Nodes.JsonObject original)
+                            chapterPage?.Consider(itemGuid, original);
                         if (!fromLink && outgoing is System.Text.Json.Nodes.JsonObject detail)
                             _peerAccess.FilterSources(caller, remoteUserId, itemGuid, detail);
                         if (compact && outgoing is System.Text.Json.Nodes.JsonObject compactable)
@@ -5293,10 +5299,20 @@ namespace Jellyfin.Plugin.Federation.Api
                             PeerCatalogWire.CompactItem(compactable);
                             if (index)
                             {
+                                // Calculate chapter-aware hashes after the one batched
+                                // chapter read. Keep the original positions alongside
+                                // cache hits even if this is a partial internal page.
+                                if (chapterPage != null && !fromLink)
+                                {
+                                    (deferred ??= new()).Add((indexItems!.Count, compactable));
+                                    indexItems.Add((itemGuid, string.Empty));
+                                    if (VisibleCount() >= target) break;
+                                    continue;
+                                }
                                 var hash = PeerCatalogWire.ItemHash(compactable);
                                 if (!fromLink && useRememberedHashes && stable!.Etags.TryGetValue(itemGuid, out var etag))
                                 {
-                                    IndexHashes.Remember(itemGuid, etag, hash, now);
+                                    IndexHashes.Remember(itemGuid, etag, hash, now, withChapters);
                                 }
 
                                 indexItems!.Add((itemGuid, hash));
@@ -5319,6 +5335,23 @@ namespace Jellyfin.Plugin.Federation.Api
                     }
                 }
 
+                if (chapterPage != null)
+                {
+                    if (!lease.Current()) return StatusCode(403);
+                    await chapterPage.AttachAsync(HttpContext.RequestServices, cancellationToken).ConfigureAwait(false);
+                    if (!lease.Current()) return StatusCode(403);
+                    if (deferred != null)
+                    {
+                        foreach (var (position, detail) in deferred)
+                        {
+                            var id = indexItems![position].Id;
+                            var hash = PeerCatalogWire.ItemHash(detail);
+                            indexItems[position] = (id, hash);
+                            if (useRememberedHashes && stable!.Etags.TryGetValue(id, out var etag))
+                                IndexHashes.Remember(id, etag, hash, now, withChapters);
+                        }
+                    }
+                }
                 rawCursor += consumed;
                 if (stableOrder != null && rawCursor >= stableOrder.Count)
                 {

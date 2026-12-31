@@ -2,6 +2,13 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 2.7.0 · Connections, previews and native playback
+
+- [x] Check a server address separately from sending an invitation. Preview a saved import and local account access without changing permissions.
+- [x] Prioritize one series and numbered episode during an indexed import, retain checkpoints and recheck access when replies arrive.
+- [x] Deliver chapters for an exact original, reuse verified native selections and reject changed or unauthorized device download resumes.
+- [ ] Verify chapters and downloads on physical devices and compare cold and warm browsing on large household catalogs.
+
 ## 2.6.0 · Shared connections, early recovery and poster repair
 
 - [x] Estimate spare capacity per friend. Admit speculative upgrades without reducing other reservations. Release only the matching trial on rejection, discard or stop.

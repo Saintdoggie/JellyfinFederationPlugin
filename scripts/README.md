@@ -1,5 +1,9 @@
 # Repeatable validation and pushes
 
+## Connection, preview and first episode
+
+Run `JELLYFIN_TEST_IMAGE=docker.io/jellyfin/jellyfin:12.4 python3 scripts/federation_first_import_smoke.py` with a Release build, local Podman image and Playwright Chromium. Two isolated servers check the invitation protocol, admin-only operations, local account and library previews, chapter timestamps and an indexed TV import. Only synthetic media and disposable accounts are used.
+
 ## One-time quality upgrade in Jellyfin Web
 
 Use a normal Release build, a preloaded Jellyfin 12.4 image, Podman, Python Playwright and Chromium with per-URL network shaping. Run the cases separately.

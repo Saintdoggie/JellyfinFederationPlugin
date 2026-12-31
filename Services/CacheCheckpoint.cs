@@ -23,14 +23,22 @@ public partial class FederationItemCache
 
     internal bool BloodCheckpointUsed { get; private set; }
 
-    internal bool SaveCheckpoint()
+    internal bool SaveCheckpoint() => SaveCheckpointCore(publishing: false);
+
+    // Ordinary progress can be discarded if a later checkpoint tears. Once a
+    // starter is visible in Jellyfin, its ancestry and indexes must also be in
+    // the last good base. Otherwise an offline restart could prune those rows.
+    internal bool SavePublishedCheckpoint() => SaveCheckpointCore(publishing: true);
+
+    private bool SaveCheckpointCore(bool publishing)
     {
         lock (_saveGate)
         {
             CheckSavedFiles();
             if (_closing || _replaceBase || !ConsolidateDelta()) return false;
             _syncCommit = null;
-            return WriteSnapshot(recovered: false, checkpoint: true);
+            return WriteSnapshot(recovered: false, checkpoint: !publishing, coordinated: publishing)
+                && (!publishing || (!_hasProgress && !_hasDelta));
         }
     }
 

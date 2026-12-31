@@ -821,6 +821,158 @@ public sealed class PlaybackRecoveryControllerTests : IDisposable
         Assert.Equal(2, (await _provider.GetMediaSources(_movie, default)).Count());
     }
 
+    private (FederationMediaSourceManager Manager, MediaSourceInfo File) BindVersion(int owner, int version)
+    {
+        NativePlayback("versions");
+        foreach (var source in _entry.GetSourcesSnapshot())
+        {
+            var item = _peers[source.ServerId].Item;
+            var first = item.MediaSources![0];
+            first.Size = 200_000_000;
+            first.ETag = "original";
+            item.MediaSources = [first, new MediaSourceInfo
+            {
+                Id = Guid.NewGuid().ToString("N"), Container = first.Container, RunTimeTicks = first.RunTimeTicks,
+                MediaStreams = first.MediaStreams, Bitrate = 6_000_000, Size = 100_000_000, ETag = "smaller"
+            }];
+            _entry.UpdateFromRemote(item, source.ServerId, item.Id, source.Priority);
+            Assert.Null(source.RecoveryIdentity);
+        }
+
+        var selected = _entry.GetSourcesSnapshot()[owner];
+        var file = _peers[selected.ServerId].Item.MediaSources![version];
+        ViewerCopyBinding.Shared.Bind(_user.Id, "web", _movie.Id, SourceCandidateFactory.Key(selected), file.Id, file);
+        _controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+        var inner = new Mock<IMediaSourceManager>();
+        inner.Setup(m => m.GetPlaybackMediaSources(_movie, _user, false, false, It.IsAny<CancellationToken>()))
+            .Returns(async () => (await _provider.GetMediaSources(_movie, default)).ToList());
+        return (new FederationMediaSourceManager(inner.Object), file);
+    }
+
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(0, 1)]
+    [InlineData(1, 0)]
+    [InlineData(1, 1)]
+    public async Task ExactVersionLookupSkipsTheSlowDuplicateEvenAfterMetadataExpires(int owner, int version)
+    {
+        var (manager, file) = BindVersion(owner, version);
+        var source = _entry.GetSourcesSnapshot()[owner];
+        var duplicate = _peers[owner == 0 ? "alternate" : "origin"];
+        duplicate.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var auto = _movie.Id.ToString("N");
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                if (attempt == 2) RemoteServerClient.InvalidatePlaybackInfo(source.ServerId, [source.RemoteItemId]);
+                var result = Assert.Single(await manager.GetSelectedSourcesAsync(_movie, _user, auto, false, default)
+                    .WaitAsync(TimeSpan.FromSeconds(3)));
+                Assert.Equal(auto, result.Id);
+                Assert.StartsWith($"https://{source.ServerId}.invalid/", result.Path);
+                Assert.Contains("&mediaSourceId=" + file.Id, result.Path);
+                Assert.Equal(file.Size, result.Size);
+                Assert.Equal(file.MediaStreams.Select(s => s.Index), result.MediaStreams.Select(s => s.Index));
+                Assert.Null(FederationMediaSourceManager.RequestedSourceId(_movie.Id));
+            }
+            Assert.Equal(2, _peers[source.ServerId].Calls);
+            Assert.False(duplicate.Waiting.Task.IsCompleted);
+            Assert.False(duplicate.GrantViewer.Task.IsCompleted);
+        }
+        finally { duplicate.Hold.TrySetResult(); }
+
+        // A general listing still includes all four playable originals.
+        Assert.Equal(4, (await _provider.GetMediaSources(_movie, default)).Count());
+    }
+
+    [Theory]
+    [InlineData("other device")]
+    [InlineData("changed size")]
+    [InlineData("changed tag")]
+    [InlineData("new play during lookup")]
+    [InlineData("explicit pick")]
+    public async Task ExactVersionShortcutRequiresCurrentEvidenceAndAnAutoLookup(string change)
+    {
+        var (manager, file) = BindVersion(1, 1);
+        var original = _entry.GetSourcesSnapshot()[0];
+        var selector = _movie.Id.ToString("N");
+        switch (change)
+        {
+            case "other device": _auth.DeviceId = "desktop"; break;
+            case "changed size": file.Size++; break;
+            case "changed tag": file.ETag = "replacement"; break;
+            case "new play during lookup":
+                _peers["alternate"].During = () =>
+                {
+                    var replacement = _peers["origin"].Item.MediaSources![0];
+                    ViewerCopyBinding.Shared.Bind(_user.Id, "web", _movie.Id, SourceCandidateFactory.Key(original),
+                        replacement.Id, replacement);
+                };
+                break;
+            case "explicit pick":
+                selector = FederationMediaSourceProvider.BuildSourceId(original, _peers["origin"].Item.MediaSources![1].Id);
+                break;
+        }
+        var results = await manager.GetSelectedSourcesAsync(_movie, _user, selector, false, default);
+        Assert.Equal(1, _peers["origin"].Calls);
+        var pick = Assert.Single(results, s => s.Id == selector);
+        if (change is "new play during lookup" or "explicit pick")
+            Assert.StartsWith("https://origin.invalid/", pick.Path);
+        if (change == "explicit pick")
+            Assert.Contains("&mediaSourceId=" + _peers["origin"].Item.MediaSources![1].Id, pick.Path);
+    }
+
+    [Theory]
+    [InlineData("size")]
+    [InlineData("tag")]
+    [InlineData("duration")]
+    [InlineData("version")]
+    [InlineData("edition")]
+    [InlineData("ambiguous id")]
+    [InlineData("owner denied")]
+    [InlineData("revoked during lookup")]
+    public async Task BoundVersionRangeRejectsChangesWithoutAskingAnAlternateOwner(string change)
+    {
+        var (manager, file) = BindVersion(1, 1);
+        var owner = _peers["alternate"];
+        var server = _plugin.Configuration.RemoteServers[1];
+        _controller.Request.Headers.Range = "bytes=123456-";
+        var guard = ViewerCopyBinding.Shared.GuardRange(_controller.HttpContext, _user.Id, "web", _movie.Id);
+        Assert.NotNull(guard);
+        switch (change)
+        {
+            case "size": file.Size++; break;
+            case "tag": file.ETag = "replacement"; break;
+            case "duration": file.RunTimeTicks += TimeSpan.TicksPerSecond; break;
+            case "version": file.Id = Guid.NewGuid().ToString("N"); break;
+            case "edition": file.Name = "Extended Cut"; break;
+            case "ambiguous id": owner.Item.MediaSources![0].Id = file.Id!.ToUpperInvariant(); break;
+            case "owner denied": owner.Status = HttpStatusCode.Forbidden; break;
+            case "revoked during lookup":
+                owner.During = () => server.FriendUserAccessRules.Add(new RemoteUserAccessRule
+                    { RemoteUserId = _user.Id.ToString("N"), Mode = RemoteUserAccessMode.Blocked });
+                break;
+        }
+        Assert.Empty(await manager.GetSelectedSourcesAsync(_movie, _user, _movie.Id.ToString("N"), false, default));
+        Assert.Null(guard.Verified);
+        Assert.Equal(1, owner.Calls);
+        Assert.Equal(0, _peers["origin"].Calls);
+        Assert.False(_peers["origin"].GrantViewer.Task.IsCompleted);
+    }
+
+    [Fact]
+    public void LongDeviceIdsWithTheSamePrefixCannotShareAFileOrRange()
+    {
+        var binding = new ViewerCopyBinding();
+        var prefix = new string('x', 128);
+        var file = new MediaSourceInfo { Id = Guid.NewGuid().ToString("N"), Size = 50_000_000 };
+        binding.Bind(_user.Id, prefix + "tv", _movie.Id, "owner", file.Id, file);
+        Assert.Null(binding.Find(_user.Id, prefix + "phone", _movie.Id, out var choice));
+        Assert.Null(choice);
+        _controller.Request.Headers.Range = "bytes=123456-";
+        Assert.Null(binding.GuardRange(_controller.HttpContext, _user.Id, prefix + "phone", _movie.Id));
+    }
+
     [Theory]
     [InlineData(true, false)]
     [InlineData(false, false)]

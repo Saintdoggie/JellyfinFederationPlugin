@@ -10,7 +10,7 @@ their titles in your own libraries without copying the files. A reachable Direct
 This is NOT true federation: it does not connect you to unknown public Jellyfin servers. You only
 connect with servers whose admins you send a friend request to (or accept one from).
 
-Current release: **2.6.0** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
+Current release: **2.7.0** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
 
 ## Get started
 
@@ -21,6 +21,19 @@ Current release: **2.6.0** for Jellyfin 12. [Download the release](https://githu
 If a server is unavailable in **Libraries**, choose **Retry** beside its name. That request only asks that server. Your other selections stay editable. A failed or incomplete reply keeps the saved sources that could not be checked. When a friend explicitly reports zero shared libraries, the picker shows that empty list.
 
 If an import stops, choose **Review libraries** and retry just that friend. Saved progress survives a restart. **Troubleshooting → Full resync** clears and rebuilds a library, so try a normal retry first.
+
+### Check a connection and preview an import
+
+1. In **Friends → Add a friend**, enter the Jellyfin server address including its base path. **Check address** or Enter tests the public server response and invitation protocol. The other server still needs to accept an invitation. Only **Send request** sends one. Older servers may report unknown compatibility.
+2. Save the sources in **Libraries**. Open **Preview the next import**, choose a saved library and select **Preview changes**. Counts are per source copy. Unsaved choices stay separate. A partial preview cannot establish removals. The preview handles up to 16 sources, 100,000 index records and 2,000 changed records in 30 seconds.
+3. For an indexed TV library, open **Import a first episode early → Show recent series**, select a show and choose **Prioritize first episode**. Federation looks for the first numbered episode among the first 25 entries in the owner’s episode order. One show can take priority per sync. Already running work continues. The episode must still pass all import checks.
+4. In **Libraries → Check a user's access**, select a local account, friend and library. Check whether the account can browse, play and download a particular copy. This is a local estimate. The owner still checks permissions and limits at request time.
+
+### Chapters, browsing and downloads
+
+Update both servers for chapter support. A normal sync can bring in chapter names and times for a movie or episode with one confirmed original. Older catalog entries may need their next detail refresh. Apps that display Jellyfin chapters can use them from the item details. Alternate cuts, ambiguous sources and conflicting timelines are skipped.
+
+Home rows reuse an index of unavailable copies. A device seeking a previously selected version can check the exact owner first. If a file or connection changes during a download, restart the download from the beginning. The server checks current permissions again before sending a file.
 
 ### One Jellyfin library
 
@@ -138,9 +151,9 @@ With both peers on 1.5.0 or newer, a warmed index page can send only the changed
 
 The built-in compressor works automatically. [Optional Rust and Blood compression and build instructions](native/blood/README.md) are available for Linux x64.
 
-### Upgrading to 2.6
+### Upgrading to 2.7
 
-Federation 2.6 keeps the existing Jellyfin 12 catalog and plugin ID. Keep your existing friends and library mappings. You do not need to pair again. You can upgrade one server at a time. Update the receiving server and reload Jellyfin Web. If you already enabled **Start small, upgrade once**, the new playback checks apply automatically. If you use Plex, update your existing Plex integration to the matching 2.6.0 package.
+Federation 2.7 keeps the existing Jellyfin 12 catalog and plugin ID. Keep your existing friends and library mappings. You do not need to pair again. You can upgrade one server at a time. Update the receiving server and reload Jellyfin Web. If you already enabled **Start small, upgrade once**, the new playback checks apply automatically. If you use Plex, update your existing Plex integration to the matching 2.7.0 package.
 
 Back up the Jellyfin configuration, database and Federation plugin data before upgrading. Install the new version, restart Jellyfin and check the last successful sync for each library. For rollback, stop Jellyfin and restore the previous plugin and matching backup together.
 
@@ -199,7 +212,7 @@ Open **Settings → Advanced** to search all settings.
 
 ## Requirements
 
-- Jellyfin 12.x for the current release (2.6.0, built for .NET 10).
+- Jellyfin 12.x for the current release (2.7.0, built for .NET 10).
 - Jellyfin 10.11.x: use 0.0.135 (the last 10.11 build). The 12.x plugin cannot load on 10.11.
 - Use a server address your friends can reach, or [pair by code](docs/PAIRING.md) on supported Linux servers. Pairing requires outbound UDP, QUIC and ML-KEM support on both sides. Some routers prevent a direct server link.
 
@@ -209,7 +222,7 @@ Open **Settings → Advanced** to search all settings.
    `https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/manifest.json`
 2. Install the **Jellyfin Federation** plugin from the catalog.
 3. Restart Jellyfin, then open Dashboard → Plugins → Federation.
-4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-2.6.0.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
+4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-2.7.0.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
 
 Existing friend connections and settings are kept when you update. Plex settings and cached titles
 are also retained while the add-in is absent, but those sources cannot refresh or play until it is installed.

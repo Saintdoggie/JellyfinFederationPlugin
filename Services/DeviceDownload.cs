@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using MediaBrowser.Controller.Entities;
 using Microsoft.Net.Http.Headers;
 
@@ -55,15 +56,42 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             var cleaned = new string(fileName
-                .Where(c => !char.IsControl(c) && Array.IndexOf(Invalid, c) < 0)
+                .Where(c => !char.IsControl(c) && Array.IndexOf(Invalid, c) < 0
+                    && c is not (>= '\u202a' and <= '\u202e' or >= '\u2066' and <= '\u2069'))
                 .ToArray())
                 .Trim()
                 .Trim('.')
                 .Trim();
-            if (cleaned.Length > 200)
+            if (cleaned.All(c => c == '.' || char.IsWhiteSpace(c))) return "download";
+
+            // Device names are reserved on Windows even before an extension.
+            // Truncating a padded name can produce one, so check the result too.
+            static bool Reserved(string name)
+            {
+                var stem = name.Split('.', 2)[0].TrimEnd().ToUpperInvariant();
+                return stem is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$"
+                    || (stem.Length == 4 && stem[..3] is "COM" or "LPT"
+                        && stem[3] is >= '1' and <= '9' or '¹' or '²' or '³');
+            }
+            if (Reserved(cleaned)) cleaned = "_" + cleaned;
+
+            // Bound UTF-8 bytes as well as characters. Never cut an emoji in
+            // half or let a pathological "extension" consume the whole budget.
+            if (Encoding.UTF8.GetByteCount(cleaned) > 200)
             {
                 var extension = Path.GetExtension(cleaned);
-                cleaned = cleaned[..(200 - extension.Length)].TrimEnd() + extension;
+                if (Encoding.UTF8.GetByteCount(extension) > 32) extension = string.Empty;
+                var budget = 200 - Encoding.UTF8.GetByteCount(extension);
+                var end = 0;
+                foreach (var rune in cleaned.EnumerateRunes())
+                {
+                    budget -= rune.Utf8SequenceLength;
+                    if (budget < 0) break;
+                    end += rune.Utf16SequenceLength;
+                }
+
+                cleaned = cleaned[..end].TrimEnd(' ', '.') + extension;
+                if (Reserved(cleaned)) cleaned = "_" + cleaned;
             }
 
             return cleaned.Length == 0 ? "download" : cleaned;
@@ -99,18 +127,17 @@ namespace Jellyfin.Plugin.Federation.Services
         public static string TitleFileName(string? title, int? year, string? container, string fallbackExtension)
         {
             var name = string.IsNullOrWhiteSpace(title) ? "download" : title.Trim();
-            if (year is > 1800 and < 3000 && !name.Contains("(" + year.Value + ")", StringComparison.Ordinal))
-            {
-                name += " (" + year.Value + ")";
-            }
-
             var extension = (container ?? string.Empty).Split(',')[0].Trim().TrimStart('.');
             if (extension.Length == 0 || extension.Length > 8 || !extension.All(char.IsLetterOrDigit))
             {
                 extension = fallbackExtension;
             }
 
-            return SafeFileName(name + "." + extension.ToLowerInvariant());
+            var suffix = "." + extension.ToLowerInvariant();
+            if (name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) name = name[..^suffix.Length].TrimEnd();
+            if (year is > 1800 and < 3000 && !name.Contains("(" + year.Value + ")", StringComparison.Ordinal))
+                name += " (" + year.Value + ")";
+            return SafeFileName(name + suffix);
         }
 
         /// <summary>
@@ -180,7 +207,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 var uri = new Uri(friendBaseUrl);
                 if (!uri.IsDefaultPort && uri.Port != 443)
                 {
-                    list.Add(new UriBuilder(uri) { Scheme = Uri.UriSchemeHttps, Port = -1 }.Uri.GetLeftPart(UriPartial.Authority));
+                    list.Add(new UriBuilder(uri) { Scheme = Uri.UriSchemeHttps, Port = -1 }.Uri.GetLeftPart(UriPartial.Path).TrimEnd('/'));
                 }
             }
 
@@ -190,7 +217,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// <summary>The https form of an http friend address (same host and port), or null.</summary>
         public static string? HttpsForm(string friendBaseUrl)
             => Uri.TryCreate(friendBaseUrl, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttp
-                ? new UriBuilder(uri) { Scheme = Uri.UriSchemeHttps, Port = uri.IsDefaultPort ? -1 : uri.Port }.Uri.GetLeftPart(UriPartial.Authority)
+                ? new UriBuilder(uri) { Scheme = Uri.UriSchemeHttps, Port = uri.IsDefaultPort ? -1 : uri.Port }.Uri.GetLeftPart(UriPartial.Path).TrimEnd('/')
                 : null;
 
         /// <summary>

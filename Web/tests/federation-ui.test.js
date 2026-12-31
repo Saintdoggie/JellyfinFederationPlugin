@@ -7,8 +7,9 @@ const test = require('node:test');
 const { JSDOM } = require('jsdom');
 
 const root = path.resolve(__dirname, '../..');
-const badgeScript = fs.readFileSync(path.join(root, 'Web/client/federation-badge.js'), 'utf8');
-const configPage = fs.readFileSync(path.join(root, 'Web/admin/configPage.html'), 'utf8');
+// The source extractors below use LF boundaries, including on Windows checkouts.
+const badgeScript = fs.readFileSync(path.join(root, 'Web/client/federation-badge.js'), 'utf8').replace(/\r\n/g, '\n');
+const configPage = fs.readFileSync(path.join(root, 'Web/admin/configPage.html'), 'utf8').replace(/\r\n/g, '\n');
 const plexPage = fs.readFileSync(path.join(root, 'Plex/Web/admin/plexPage.html'), 'utf8');
 const itemId = '11111111111111111111111111111111';
 

@@ -193,11 +193,17 @@ public class PairedLinkTests
         await Assert.ThrowsAnyAsync<Exception>(() => QuicTransportHost.ConnectPaired(portE, new IPEndPoint(IPAddress.Loopback, portF), eve, Fp(b), key, transcript, 8, CancellationToken.None));
         await Assert.ThrowsAnyAsync<Exception>(() => pinned);
 
-        // Another address gets nothing, even with the right certificate and key.
-        var portG = FreeUdpPort();
+        // Hold the expected port until the rejection has been verified.
+        // Two successive bind-to-zero calls can otherwise return the same
+        // port, accidentally testing an authorized endpoint.
+        using var reserved = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        reserved.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        var portG = ((IPEndPoint)reserved.LocalEndPoint!).Port;
         var portH = FreeUdpPort();
         var onlyG = QuicTransportHost.AcceptPaired(portH, new IPEndPoint(IPAddress.Loopback, portG), b, Fp(a), key, transcript, 8, TimeSpan.FromSeconds(4), CancellationToken.None);
-        await Assert.ThrowsAnyAsync<Exception>(() => QuicTransportHost.ConnectPaired(FreeUdpPort(), new IPEndPoint(IPAddress.Loopback, portH), a, Fp(b), key, transcript, 8, CancellationToken.None));
+        var unexpectedPort = FreeUdpPort();
+        Assert.NotEqual(portG, unexpectedPort);
+        await Assert.ThrowsAnyAsync<Exception>(() => QuicTransportHost.ConnectPaired(unexpectedPort, new IPEndPoint(IPAddress.Loopback, portH), a, Fp(b), key, transcript, 8, CancellationToken.None));
         await Assert.ThrowsAnyAsync<Exception>(() => onlyG);
     }
 

@@ -1643,6 +1643,8 @@ namespace Jellyfin.Plugin.Federation.Services
             }
             else
             {
+                if (!await ImportStarterPairAsync(plan, mapping, server, source, config, client, seen, cancellationToken).ConfigureAwait(false))
+                    return SourceSyncResult.Failure();
                 foreach (var indexPlan in plan.ByType)
                 {
                     var count = await ApplyIndexPlanAsync(indexPlan, mapping, server, source, config, client, seen, cancellationToken).ConfigureAwait(false);
@@ -1815,7 +1817,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     cancellationToken: cancellationToken,
                     cursor: cursor).ConfigureAwait(false);
 
-                if (page == null)
+                if (page == null || !client.CurrentPairing || LinkCatalog.IsHiddenLinkedSource(server))
                 {
                     return null;
                 }
@@ -1994,6 +1996,10 @@ namespace Jellyfin.Plugin.Federation.Services
 
             public List<Guid> ToFetch { get; } = new();
 
+            public StarterSelection? Starter { get; set; }
+            public bool StarterHandled { get; set; }
+            public bool Reordered { get; set; }
+
             public HashSet<Guid> Changed { get; } = new();
 
             public int Removed { get; set; }
@@ -2072,7 +2078,8 @@ namespace Jellyfin.Plugin.Federation.Services
             RemoteLibrarySource source,
             PluginConfiguration config,
             CancellationToken cancellationToken,
-            RemoteServerClient.PeerCheck? peerCheck = null)
+            RemoteServerClient.PeerCheck? peerCheck = null,
+            int? previewLimit = null)
         {
             var key = StatusKey(mapping, source);
             var plan = new SourcePlan();
@@ -2141,7 +2148,8 @@ namespace Jellyfin.Plugin.Federation.Services
             IReadOnlySet<Guid> changedSeries = new HashSet<Guid>();
             foreach (var mediaType in MediaTypesFor(mapping))
             {
-                var indexPlan = await PlanIndexAsync(mapping, server, source, config, client, mediaType, changedSeries, cancellationToken).ConfigureAwait(false);
+                var indexPlan = await PlanIndexAsync(mapping, server, source, config, client, mediaType, changedSeries, cancellationToken,
+                    entryLimit: previewLimit, readOnly: previewLimit.HasValue).ConfigureAwait(false);
                 if (indexPlan == null)
                 {
                     plan.Failed = true;
@@ -2157,6 +2165,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
 
                 plan.ByType.Add(indexPlan.Plan!);
+                previewLimit -= indexPlan.Plan!.Count;
                 if (string.Equals(mediaType, "Series", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(mediaType, "MusicAlbum", StringComparison.OrdinalIgnoreCase))
                 {
@@ -2235,11 +2244,16 @@ namespace Jellyfin.Plugin.Federation.Services
             RemoteServerClient client,
             string mediaType,
             IReadOnlySet<Guid> changedSeries,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            int? entryLimit = null,
+            bool readOnly = false)
         {
             var key = $"{mapping.LocalLibraryName}|{server.Id}|{source.RemoteLibraryId}|{mediaType}";
 
             var stored = _cache.GetSyncIndex(key);
+            // A dashboard dry run has a strict working-set budget, including
+            // any existing prefix we would otherwise copy before the first read.
+            if (entryLimit is int limit && (limit < 0 || stored?.Items.Count > limit)) throw new PreviewIndexLimitException();
             // A matching ordered prefix already lives in the trusted dictionary.
             // Only allocate another index on divergence or if a repair is due.
             Dictionary<Guid, string>? index = null;
@@ -2288,17 +2302,19 @@ namespace Jellyfin.Plugin.Federation.Services
                     "A title-list page",
                     server,
                     cancellationToken).ConfigureAwait(false);
-                if (indexPage == null)
+                if (indexPage == null || !client.CurrentPairing || LinkCatalog.IsHiddenLinkedSource(server))
                 {
                     return null;
                 }
 
                 if (!indexPage.Supported)
                 {
-                    _cache.RemoveSyncIndex(key);
+                    if (!readOnly) _cache.RemoveSyncIndex(key);
                     return IndexPlanResult.Unsupported;
                 }
 
+                if (entryLimit is int cap && indexPage.Entries.Count > cap - (index?.Count ?? matched))
+                    throw new PreviewIndexLimitException();
                 foreach (var (id, hash) in indexPage.Entries)
                 {
                     if (index == null && previous != null && matched < previous.Length
@@ -2432,7 +2448,7 @@ namespace Jellyfin.Plugin.Federation.Services
         // Only explicit ID batches are independent. Cursor pages, media types and
         // cache writes must stay ordered (series before episodes, albums before songs).
         private async IAsyncEnumerable<List<BaseItemDto>?> DownloadBatchesAsync(
-            IndexPlan plan, RemoteServer server, RemoteLibrarySource source, RemoteServerClient client,
+            IndexPlan plan, RemoteServer server, RemoteLibrarySource source, RemoteServerClient client, string destination,
             [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
         {
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -2443,6 +2459,7 @@ namespace Jellyfin.Plugin.Federation.Services
             var checkedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             async Task<List<BaseItemDto>?> Read(Guid[] ids)
             {
+                if (!client.CurrentPairing || LinkCatalog.IsHiddenLinkedSource(server)) return null;
                 if (ids.Length > 100 && client.SmallBatches)
                 {
                     var first = await Read(ids[..100]).ConfigureAwait(false);
@@ -2462,7 +2479,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     return await Read(ids).ConfigureAwait(false);
                 if (items == null || items.Count != ids.Length) return null;
                 var expected = ids.ToHashSet();
-                return items.All(item => expected.Remove(item.Id)) ? items : null;
+                return items.All(item => expected.Remove(item.Id)
+                    && string.Equals(item.Type.ToString(), plan.MediaType, StringComparison.OrdinalIgnoreCase)) ? items : null;
             }
 
             try
@@ -2482,9 +2500,13 @@ namespace Jellyfin.Plugin.Federation.Services
                     var limited = busy || client.SmallBatches || System.Threading.Volatile.Read(ref slow) != 0;
                     var width = !limited && ramp && target > 100 ? 4 : 2;
                     var size = limited ? Math.Min(100, target) : target;
+                    PromoteStarter(plan, source, destination, position);
                     while (position < plan.ToFetch.Count && pending.Count < width)
                     {
-                        var ids = new Guid[Math.Min(size, plan.ToFetch.Count - position)];
+                        // Let a requested pilot complete independently of its
+                        // neighbours. Keep the normal prefetch window behind it.
+                        var first = plan.Starter?.Episode == plan.ToFetch[position];
+                        var ids = new Guid[first ? 1 : Math.Min(size, plan.ToFetch.Count - position)];
                         plan.ToFetch.CopyTo(position, ids, 0, ids.Length);
                         position += ids.Length;
                         pending.Enqueue(WithRetriesAsync(() => Read(ids), "A download batch", server, stop.Token));
@@ -2562,7 +2584,7 @@ namespace Jellyfin.Plugin.Federation.Services
             try
             {
                 var bytesBefore = client.CatalogBytesReceived;
-                await foreach (var items in DownloadBatchesAsync(plan, server, source, client, cancellationToken).ConfigureAwait(false))
+                await foreach (var items in DownloadBatchesAsync(plan, server, source, client, mapping.LocalLibraryName, cancellationToken).ConfigureAwait(false))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     // Both in-flight requests share a byte counter. Charge its delta once.
@@ -2570,6 +2592,13 @@ namespace Jellyfin.Plugin.Federation.Services
                     var received = bytesNow - bytesBefore;
                     bytesBefore = bytesNow;
                     Status.Update(statusKey, s => s.BytesReceived += received);
+                    // A prefetched batch can outlive the connection that
+                    // requested it, including while an earlier batch is saved.
+                    if (!client.CurrentPairing || LinkCatalog.IsHiddenLinkedSource(server))
+                    {
+                        Status.Fail(statusKey, "The connection changed during download. Cached titles were kept.");
+                        return null;
+                    }
                     if (items == null)
                     {
                         Status.Fail(statusKey, $"Downloading titles from {server.Name} failed part-way" + (client.LastCatalogFailure != null ? $" ({client.LastCatalogFailure})" : ".") + " Nothing was removed; the next sync continues.");
@@ -2623,6 +2652,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
 
                     Status.Update(statusKey, s => s.Downloaded += items.Count);
+                    if (plan.Starter != null)
+                        await PublishStarterAsync(plan, mapping, client, config, seen, cancellationToken).ConfigureAwait(false);
 
                     // Only publish immutable snapshots. A full dictionary copy per
                     // batch grows quadratically. Copy at disk checkpoints instead.
@@ -2651,7 +2682,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     // Kept items were inserted first and changed items last.
                     // Restore peer order so the next unchanged pass has identical
                     // page boundaries and an identical on-disk fingerprint.
-                    if (imported > 0 && plan.Index.Count > plan.ToFetch.Count)
+                    if (plan.Reordered || imported > 0 && plan.Index.Count > plan.ToFetch.Count)
                     {
                         var ordered = new Dictionary<Guid, SyncIndexItem>(plan.Next.Items.Count);
                         foreach (var id in plan.Index.Keys)

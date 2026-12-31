@@ -4,7 +4,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const { JSDOM } = require('jsdom');
-const html = fs.readFileSync(path.join(__dirname, '../admin/configPage.html'), 'utf8');
+// The onboarding helper below delimits functions with LF on every platform.
+const html = fs.readFileSync(path.join(__dirname, '../admin/configPage.html'), 'utf8').replace(/\r\n/g, '\n');
 const start = html.indexOf('/* Friend privacy: start */');
 const stop = html.indexOf('/* Friend privacy: end */');
 const deadline = '2030-06-12T22:13:25.123Z';

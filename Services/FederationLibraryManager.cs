@@ -1502,7 +1502,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// URL on Path, and BaseItem.LocationType already resolves a non-file path to
         /// Remote on its own.
         /// </summary>
-        private static Type GetClrType(string itemType)
+        internal static Type GetClrType(string itemType)
         {
             return itemType switch
             {
