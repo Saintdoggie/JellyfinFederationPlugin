@@ -5,9 +5,9 @@
   "overview": "The Jellyfin Federation Plugin allows you to create a unified media library by aggregating content from multiple remote Jellyfin servers. Stream content from any server without file synchronization.",
   "owner": "Angablade",
   "category": "General",
-  "version": "2.7.1.0",
-  "changelog": "A ready playlist can skip slow backup checks. TV retries can reuse in-progress segments after seeks. Friend versions of local titles get faster probes. An optional shorter video probe also covers mounted libraries.",
+  "version": "2.7.2.0",
+  "changelog": "Start a fresh native HLS conversion with a ready owner instead of waiting for a slow duplicate. Keep full negotiation for resumes and selected tracks or versions. Add a repeatable slow-owner TV test.",
   "targetAbi": "12.0.0.0",
-  "timestamp": "2027-01-01T20:16:58Z",
+  "timestamp": "2027-01-01T20:41:19Z",
   "imageUrl": "https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/logo.png"
 }

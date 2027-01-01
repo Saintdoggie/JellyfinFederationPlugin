@@ -472,7 +472,54 @@ namespace Jellyfin.Plugin.Federation.Services
                 var previous = resume != null && deviceAwareWanted && localUserId is Guid owner
                     && authorization?.DeviceId is { Length: > 0 and <= 128 } device
                     ? _continuity?.Find(new PlaybackContinuity.Viewer(owner, device), item, resume: true) : null;
-                if (failed == null && !batch.IsCompleted && candidates.Count > 1 && automatic && !adaptive
+                async Task<bool> FinishReadyAsync(int candidate)
+                {
+                    try { await batch.WaitAsync(AlternateWait, playPathCts.Token).ConfigureAwait(false); }
+                    catch (TimeoutException)
+                    {
+                        if (batch.IsCompleted || playPathCts.IsCancellationRequested) return true;
+                        if (!Current(candidate, _federationManager.Cache.GetEntryByKey(entry.Key)?.GetSourcesSnapshot())) return false;
+                        skipped = fetchTasks.Select((task, i) => !task.IsCompleted || !pathTasks[i].IsCompleted).ToArray();
+                        if (candidates.FindIndex(c => c.Index == primaryIndex) is >= 0 and var primary && skipped[primary])
+                            primaryAvailable = false;
+                        playPathCts.Cancel();
+                    }
+                    catch (OperationCanceledException) when (playPathCts.IsCancellationRequested) { }
+                    return true;
+                }
+
+                // A client that explicitly requires a conversion cannot use an
+                // original offered later. A live, authorized owner with a grant
+                // can start while an optional duplicate is still timing out.
+                if (!batch.IsCompleted && candidates.Count > 1 && automatic && !adaptive
+                    && failed == null && profile != null && localUserId.HasValue && item is Video
+                    && context != null && FederationPlaybackProfileFilter.ConversionStart(context)
+                    && !FederationRemoteTranscodeFilter.IsBrowser(context.Request, authorization)
+                    && profile.TranscodingProfiles?.Any(p => string.Equals(p.Protocol.ToString(), "hls", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(p.Type.ToString(), "Video", StringComparison.OrdinalIgnoreCase)) == true
+                    && candidates.All(c => IsPeerDirect(c.Server) && c.Src.LinkedRevision == null && !c.Server.IsThroughLink))
+                {
+                    var remaining = Enumerable.Range(0, candidates.Count)
+                        .Where(c => deviceAwareWanted || candidates[c].Index == primaryIndex)
+                        .Select(c => (Index: c, Ready: Task.WhenAll(fetchTasks[c], pathTasks[c]))).ToList();
+                    while (remaining.Count > 0 && !batch.IsCompleted && !playPathCts.IsCancellationRequested)
+                    {
+                        var ready = await Task.WhenAny(remaining.Select(x => x.Ready)).ConfigureAwait(false);
+                        var at = remaining.FindIndex(x => x.Ready == ready);
+                        var c = remaining[at].Index;
+                        remaining.RemoveAt(at);
+                        var (_, src, server, _) = candidates[c];
+                        if (!ready.IsCompletedSuccessfully || pathTasks[c].Result is not { } path
+                            || fetchTasks[c].Result is not [var file] || !EditionIdentity.Automatic(src, file, true)
+                            || !UsesRemoteTranscode(server) || PeerPlaybackGrants.TokenFromDirectPath(path) == null
+                            || file.MediaStreams?.Any(t => t.Type == MediaStreamType.Video && !string.IsNullOrEmpty(t.Codec)) != true
+                            || !PlayerReach.PlayerCanOpen(path, context.Connection.RemoteIpAddress)) continue;
+                        if (!await FinishReadyAsync(c).ConfigureAwait(false)) continue;
+                        break;
+                    }
+                }
+
+                if (skipped == null && failed == null && !batch.IsCompleted && candidates.Count > 1 && automatic && !adaptive
                     && (webStart || nativeOriginalWanted || (context != null && NativeClientCapabilities.UsesAndroidStaticVideo(context.Request, nativeIdentity.Client)))
                     && profile != null && localUserId.HasValue && item is Video && anchor?.RecoveryIdentity != null
                     && (webAudio?.Limit ?? FederationPlaybackProfileFilter.StartBitrateLimit(context) ?? (previous != null ? resume?.Limit : null)) is long limit
@@ -505,17 +552,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             || !FitsDirectStart(server, file, path, profile, limit, authorization?.User?.AudioLanguagePreference))
                             continue;
 
-                        try { await batch.WaitAsync(AlternateWait, playPathCts.Token).ConfigureAwait(false); }
-                        catch (TimeoutException)
-                        {
-                            if (batch.IsCompleted || playPathCts.IsCancellationRequested) break;
-                            if (!Current(candidate, _federationManager.Cache.GetEntryByKey(entry.Key)?.GetSourcesSnapshot())) continue;
-                            skipped = fetchTasks.Select((task, i) => !task.IsCompleted || !pathTasks[i].IsCompleted).ToArray();
-                            if (candidates.FindIndex(c => c.Index == primaryIndex) is >= 0 and var primary && skipped[primary])
-                                primaryAvailable = false;
-                            playPathCts.Cancel();
-                        }
-                        catch (OperationCanceledException) when (playPathCts.IsCancellationRequested) { }
+                        if (!await FinishReadyAsync(candidate).ConfigureAwait(false)) continue;
                         break;
                     }
                 }

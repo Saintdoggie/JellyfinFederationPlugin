@@ -19,6 +19,28 @@ public class NativeClientCapabilitiesTests
         Assert.True(FederationRemoteTranscodeFilter.IsBrowser(request, info));
     }
 
+    [Theory]
+    [InlineData("", true)]
+    [InlineData("?StartTimeTicks=0&SubtitleStreamIndex=-1", true)]
+    [InlineData("?StartTimeTicks=100", false)]
+    [InlineData("?MediaSourceId=pick", false)]
+    [InlineData("?AudioStreamIndex=1", false)]
+    [InlineData("?SubtitleStreamIndex=0", false)]
+    [InlineData("?EnableDirectPlay=true", false)]
+    [InlineData("?EnableTranscoding=false", false)]
+    [InlineData("?IsPlayback=false", false)]
+    public void OnlyFreshForcedConversionCanSkipSlowAlternates(string query, bool expected)
+    {
+        var request = new DefaultHttpContext().Request;
+        request.QueryString = new QueryString(query);
+        var body = new { IsPlayback = true, EnableDirectPlay = false, EnableDirectStream = false, EnableTranscoding = true };
+        Assert.Equal(expected, FederationPlaybackProfileFilter.FreshConversion(body, _ => null, request.Query));
+        var dto = new { EnableDirectPlay = false, EnableDirectStream = false, EnableTranscoding = true };
+        Assert.Equal(expected, FederationPlaybackProfileFilter.FreshConversion(dto, _ => null, request.Query));
+        Assert.False(FederationPlaybackProfileFilter.FreshConversion(new { EnableTranscoding = true }, _ => null, request.Query));
+        Assert.False(FederationPlaybackProfileFilter.FreshConversion(body, k => k == "LiveStreamId" ? "active" : null, request.Query));
+    }
+
     [Fact]
     public void Identify_UsesSessionThenStandardHeadersWithoutReturningToken()
     {

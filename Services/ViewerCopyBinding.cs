@@ -180,6 +180,44 @@ namespace Jellyfin.Plugin.Federation.Services
         internal static long? StartBitrateLimit(HttpContext? context)
             => context != null && context.Items.TryGetValue(StartKey, out var limit) ? limit as long? : null;
 
+        private static readonly object ConversionStartKey = new();
+        internal static bool ConversionStart(HttpContext? context)
+            => context?.Items.ContainsKey(ConversionStartKey) == true;
+
+        // A forced conversion is a separate case from the direct-play shortcut.
+        // A resume, track selection or conflicting query must get full negotiation.
+        internal static bool FreshConversion(object body, Func<string, object?> argument, IQueryCollection query)
+        {
+            foreach (var field in new[] { "IsPlayback", "EnableTranscoding", "EnableDirectPlay", "EnableDirectStream",
+                "StartTimeTicks", "AudioStreamIndex", "SubtitleStreamIndex", "LiveStreamId", "MediaSourceId" })
+            {
+                bool? expected = field switch
+                {
+                    "IsPlayback" or "EnableTranscoding" => true,
+                    "EnableDirectPlay" or "EnableDirectStream" => false,
+                    _ => null
+                };
+                var found = false;
+                foreach (var raw in new[] { body.GetType().GetProperty(field)?.GetValue(body), argument(field), query[field].ToString() })
+                {
+                    if (raw?.ToString() is not { Length: > 0 } value) continue;
+                    if (expected == null)
+                    {
+                        if (field == "StartTimeTicks" && value == "0") continue;
+                        if (field == "SubtitleStreamIndex" && value == "-1") continue;
+                        return false;
+                    }
+                    if (!bool.TryParse(value, out var flag) || flag != expected) return false;
+                    found = true;
+                }
+                // Jellyfin 12.4 does not expose the body IsPlayback value on
+                // this DTO. Still honor an explicit false and require all three
+                // conversion switches, including both direct modes off.
+                if (field != "IsPlayback" && expected != null && !found) return false;
+            }
+            return true;
+        }
+
         private static bool IsPlaybackStart(ActionExecutingContext action, object body, out long limit, out long position)
         {
             limit = long.MaxValue;
@@ -331,6 +369,10 @@ namespace Jellyfin.Plugin.Federation.Services
                             context.HttpContext.Items[SourceKey] = sourceId;
                         }
 
+                        if (FreshConversion(argument,
+                            name => context.ActionArguments.TryGetValue(char.ToLowerInvariant(name[0]) + name[1..], out var value) ? value : null,
+                            context.HttpContext.Request.Query))
+                            context.HttpContext.Items[ConversionStartKey] = true;
                         DivertOwnedTitlePick(context, argument);
                         PlaybackContinuity.MarkResume(context.HttpContext, argument);
                         if (IsPlaybackStart(context, argument, out var limit, out var position))

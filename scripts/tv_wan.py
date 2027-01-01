@@ -56,6 +56,8 @@ def test(receiver,friends,item,movie):
         return [line.strip() for line in data.decode().splitlines() if line and not line.startswith('#')]
     for ms,rate in args.link or [(7,80),(135,18),(175,5)]:
         for peer in friends:shape(peer,ms,rate)
+        if args.alternate_ms:
+            shape(friends[1],args.alternate_ms,rate)
         t=time.perf_counter()
         wan(friends[0],'/System/Info/Public')
         measured=round(1000*(time.perf_counter()-t))
@@ -65,7 +67,7 @@ def test(receiver,friends,item,movie):
             def now():return round(time.perf_counter()-t,3)
             info=qa.request(base,'/Items/'+item+'/PlaybackInfo?userId='+receiver['viewer_id'],viewer,body)
             s=next(s for s in info['MediaSources'] if s['Id'].replace('-','')==item.replace('-',''))
-            stats=dict(delay_ms=ms,link_mbps=rate,http_probe_ms=measured,trial=trial+1,info_s=now())
+            stats=dict(delay_ms=ms,alternate_ms=args.alternate_ms or ms,link_mbps=rate,http_probe_ms=measured,trial=trial+1,info_s=now())
             master=urls(get(s['TranscodingUrl']))
             stats.update(master_s=now(),variants=len(master))
             playlist=get(master[0])
@@ -95,7 +97,10 @@ if __name__=='__main__':
     parser.add_argument('archive',type=Path)
     parser.add_argument('--link',type=int,action='append',nargs=2,metavar=('DELAY_MS','MBPS'))
     parser.add_argument('--trials',type=int,default=2)
+    parser.add_argument('--alternate-ms',type=int,help='Override one owner delay to simulate a slow duplicate')
     args=parser.parse_args()
+    if args.alternate_ms is not None and not 1<=args.alternate_ms<=10000:
+        parser.error('Use 1 to 10000 ms for the second owner.')
     if not 1<=args.trials<=20 or any(not 1<=ms<=2000 or not 1<=rate<=10000 for ms,rate in args.link or []):
         parser.error('Use 1 to 20 trials, 1 to 2000 ms, and 1 to 10000 Mbps.')
     with tempfile.TemporaryDirectory() as tmp:
@@ -105,4 +110,7 @@ if __name__=='__main__':
         with zipfile.ZipFile(args.archive) as z:
             dst.write_bytes(z.read(dst.name))
             print('VERSION',json.loads(z.read('meta.json'))['version'],flush=True)
+        # Keep synthetic media, test sessions and logs inside the temporary
+        # directory so the fixture does not accumulate files across runs.
+        tempfile.tempdir=tmp
         lab.smoke(recovery=test,mkv=True,isolated=True)
