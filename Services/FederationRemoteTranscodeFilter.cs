@@ -886,6 +886,8 @@ namespace Jellyfin.Plugin.Federation.Services
             return new Handoff(url, issuer.ServerId, server.Name, user.Id, normalizedSourceId, peerBase, path.Kind, playerBase, viaLink, source.Bitrate is > 0 ? source.Bitrate : null)
             {
                 Viewer = viewer,
+                PositionTicks = path.Kind == RemoteMediaKind.HlsMaster
+                    ? HlsResume.Position(request, user.Id, info.DeviceId, item.Id) : 0,
                 Source = source,
                 Entry = entry,
                 ItemId = item.Id,
@@ -1363,7 +1365,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             if (handoff.Kind == RemoteMediaKind.HlsMaster && !handoff.ViaLink)
                             {
                                 // Warm only the top level: the others start when a player asks.
-                                HandoffPlaylistLinks.WarmUp(text, handoff.PeerBase, PeerTranscodeCapability.HasSharedSegments(handoff.ServerId), _logger);
+                                HandoffPlaylistLinks.WarmUp(text, handoff.PeerBase, PeerTranscodeCapability.HasSharedSegments(handoff.ServerId), _logger, handoff.PositionTicks);
                             }
                         }
 
@@ -1390,6 +1392,7 @@ namespace Jellyfin.Plugin.Federation.Services
         internal sealed record Handoff(string Url, string ServerId, string ServerName, Guid UserId, string SourceId, string PeerBase, RemoteMediaKind Kind, string PlayerBase, bool ViaLink, long? SourceBitrate = null)
         {
             internal LocalPlaybackViewer Viewer { get; init; }
+            internal long PositionTicks { get; init; }
             public Guid ItemId { get; init; }
             public string Pairing { get; init; } = string.Empty;
             public PeerPlaybackGrants.Issuer? Origin { get; init; }

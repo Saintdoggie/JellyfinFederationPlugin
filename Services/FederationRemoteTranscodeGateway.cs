@@ -321,7 +321,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         target.ItemId == path.ItemId
                             ? gatewayBase + target.ToNativePath(target.ItemId, target.MediaSourceId) + RemoteMediaPath.FilterQuery(RemoteMediaPath.ParseQuery(query))
                             : null);
-                    var bytes = Encoding.UTF8.GetBytes(rewritten);
+                    var bytes = HlsPlaylistTransfer.Encode(context, rewritten);
                     response.ContentType = string.IsNullOrEmpty(contentType) ? "application/vnd.apple.mpegurl" : contentType;
                     response.ContentLength = bytes.Length;
                     response.Headers.CacheControl = "private, no-store";

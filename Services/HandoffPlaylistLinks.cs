@@ -42,7 +42,8 @@ namespace Jellyfin.Plugin.Federation.Services
         private static readonly Regex UriAttribute = new("URI=\"(?<uri>[^\"]*)\"", RegexOptions.Compiled);
 
         private const int MaxPrefetched = 32;
-        private const int MaxPrefetchedBytes = 64 * 1024 * 1024;
+        private static readonly long MaxPrefetchedBytes = Math.Clamp(
+            GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / 32, 1024 * 1024, 64L * 1024 * 1024);
 
         private static readonly ConcurrentDictionary<string, (DateTime FetchedUtc, string Text, string ContentType)> Prefetched = new(StringComparer.Ordinal);
 
@@ -143,6 +144,39 @@ namespace Jellyfin.Plugin.Federation.Services
             return null;
         }
 
+        private static readonly ConcurrentDictionary<string, TaskCompletionSource> Warming = new(StringComparer.Ordinal);
+        private static readonly SemaphoreSlim WarmSlots = new(Math.Clamp((int)(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (768L * 1024 * 1024)), 1, 8));
+
+        // Do not start a second transfer of the same signed variant while
+        // the first is still arriving. Only an exact URL can join. Abandoning
+        // the wait must not cancel work other requests are still using.
+        internal static async Task<(string Text, string ContentType)?> TakeOrWaitAsync(string url, CancellationToken token)
+        {
+            if (TakePrefetched(url) is { } ready) return ready;
+            if (Warming.TryGetValue(url, out var job))
+            {
+                try { await job.Task.WaitAsync(TimeSpan.FromMilliseconds(750), token).ConfigureAwait(false); }
+                catch (TimeoutException) { }
+            }
+            return TakePrefetched(url);
+        }
+
+        internal static bool BeginWarm(string url, out TaskCompletionSource job)
+        {
+            job = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!WarmSlots.Wait(0)) return false;
+            if (Warming.TryAdd(url, job)) return true;
+            WarmSlots.Release();
+            return false;
+        }
+
+        internal static void EndWarm(string url, TaskCompletionSource job)
+        {
+            if (!Warming.TryRemove(new System.Collections.Generic.KeyValuePair<string, TaskCompletionSource>(url, job))) return;
+            WarmSlots.Release();
+            job.TrySetResult();
+        }
+
         /// <summary>
         /// Right after the master playlist went to the player: fetches the
         /// variant playlist it will ask for next (kept for the relay), and when
@@ -152,9 +186,12 @@ namespace Jellyfin.Plugin.Federation.Services
         /// the player's round trips to the friend at start. Never throws.
         /// </summary>
         public static void WarmUp(string masterFromFriend, string peerBase, bool startConversion, ILogger logger)
+            => WarmUp(masterFromFriend, peerBase, startConversion, logger, 0);
+
+        internal static void WarmUp(string masterFromFriend, string peerBase, bool startConversion, ILogger logger, long positionTicks)
         {
             var variantUrl = FirstUri(masterFromFriend, peerBase);
-            if (variantUrl == null || !IsPlaylist(variantUrl))
+            if (variantUrl == null || !IsPlaylist(variantUrl) || !BeginWarm(variantUrl, out var job))
             {
                 return;
             }
@@ -169,17 +206,19 @@ namespace Jellyfin.Plugin.Federation.Services
                     // Keep a deadline across both phases so a stalled warm-up cannot
                     // retain a response and connection forever in the background.
                     using var playlistTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-                    using var response = await Http.GetAsync(variantUrl, HttpCompletionOption.ResponseHeadersRead, playlistTimeout.Token).ConfigureAwait(false);
+                    using var request = HlsPlaylistTransfer.Request(variantUrl);
+                    using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, playlistTimeout.Token).ConfigureAwait(false);
                     if (!response.IsSuccessStatusCode)
                     {
                         return;
                     }
 
-                    var text = await HttpContentReader.ReadTextAsync(response.Content, 8 * 1024 * 1024, playlistTimeout.Token).ConfigureAwait(false);
+                    var text = await HlsPlaylistTransfer.ReadAsync(response, playlistTimeout.Token).ConfigureAwait(false);
                     Prefetched[variantUrl] = (DateTime.UtcNow, text, response.Content.Headers.ContentType?.ToString() ?? "application/vnd.apple.mpegurl");
                     TrimPrefetched();
 
-                    var firstSegment = startConversion ? FirstUri(text, peerBase) : null;
+                    EndWarm(variantUrl, job);
+                    var firstSegment = startConversion ? HlsResume.Target(text, variantUrl, peerBase, positionTicks) : null;
                     if (firstSegment == null || IsPlaylist(firstSegment))
                     {
                         return;
@@ -201,8 +240,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 }
                 catch (Exception ex)
                 {
-                    logger.LogDebug(ex, "[Federation] Could not warm up a friend's playback");
+                    logger.LogDebug("[Federation] Could not warm up a friend's playback ({Kind})", ex.GetType().Name);
                 }
+                finally { EndWarm(variantUrl, job); }
             });
         }
 
@@ -214,7 +254,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 Prefetched.TryRemove(expired, out _);
             }
 
-            while (Prefetched.Count > MaxPrefetched || Prefetched.Values.Sum(v => System.Text.Encoding.UTF8.GetByteCount(v.Text)) > MaxPrefetchedBytes)
+            while (Prefetched.Count > MaxPrefetched || Prefetched.Values.Sum(v => (long)v.Text.Length * sizeof(char)) > MaxPrefetchedBytes)
             {
                 var oldest = Prefetched.OrderBy(kv => kv.Value.FetchedUtc).FirstOrDefault();
                 if (oldest.Key == null)

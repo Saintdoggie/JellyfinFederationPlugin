@@ -9,6 +9,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.Federation.Configuration;
 using Jellyfin.MediaEncoding.Keyframes;
+using Jellyfin.Data;
+using Jellyfin.Database.Implementations.Enums;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Net;
@@ -361,7 +363,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 // exceptions (returning null = source skipped), so a timeout
                 // degrades to "this source isn't playable right now" instead of
                 // throwing out of the provider.
-                using var playPathCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                using var playPathCts = CancellationTokenSource.CreateLinkedTokenSource(
+                    cancellationToken, context?.RequestAborted ?? CancellationToken.None);
                 playPathCts.CancelAfter(TimeSpan.FromSeconds(20));
 
                 var cues = proxyVariant ? new ConcurrentDictionary<MediaSourceInfo, KeyframeData>() : null;
@@ -472,9 +475,23 @@ namespace Jellyfin.Plugin.Federation.Services
                 var previous = resume != null && deviceAwareWanted && localUserId is Guid owner
                     && authorization?.DeviceId is { Length: > 0 and <= 128 } device
                     ? _continuity?.Find(new PlaybackContinuity.Viewer(owner, device), item, resume: true) : null;
-                async Task<bool> FinishReadyAsync(int candidate)
+                if (context != null && profile != null && localUserId is Guid viewerId && authorization?.IsAuthenticated == true)
+                    HlsResume.MarkRequest(context, viewerId, authorization.DeviceId, item.Id, PlaybackContinuity.RequestedPosition(context));
+                var native = NativePlaybackRequest.Get(context);
+                var nativeStart = native?.Automatic == true && context != null
+                    && authorization is { IsAuthenticated: true, DeviceId.Length: > 0 }
+                    && !FederationRemoteTranscodeFilter.IsBrowser(context.Request, authorization)
+                    && (nativeOriginalWanted || NativeClientCapabilities.UsesAndroidStaticVideo(context.Request, nativeIdentity.Client));
+                var userCanConvert = authorization?.User?.HasPermission(PermissionKind.EnableVideoPlaybackTranscoding) == true;
+
+                async Task<bool> FinishReadyAsync(int candidate, bool fitsPlayer = false)
                 {
-                    try { await batch.WaitAsync(AlternateWait, playPathCts.Token).ConfigureAwait(false); }
+                    // A compatible original is already the best delivery mode.
+                    // Give close rivals a short window. A conversion waits a bit
+                    // longer in case another source can avoid encoding altogether.
+                    var budget = fitsPlayer ? 180 : nativeStart ? 430 : 750;
+                    var wait = AlternateWait > TimeSpan.FromMilliseconds(budget) ? TimeSpan.FromMilliseconds(budget) : AlternateWait;
+                    try { await batch.WaitAsync(wait, playPathCts.Token).ConfigureAwait(false); }
                     catch (TimeoutException)
                     {
                         if (batch.IsCompleted || playPathCts.IsCancellationRequested) return true;
@@ -488,12 +505,13 @@ namespace Jellyfin.Plugin.Federation.Services
                     return true;
                 }
 
-                // A client that explicitly requires a conversion cannot use an
-                // original offered later. A live, authorized owner with a grant
-                // can start while an optional duplicate is still timing out.
+                // Native players can advertise direct play AND HLS. Check the
+                // actual file against the device before abandoning a duplicate.
+                // For an over-budget file require a usable conversion grant.
                 if (!batch.IsCompleted && candidates.Count > 1 && automatic && !adaptive
                     && failed == null && profile != null && localUserId.HasValue && item is Video
-                    && context != null && FederationPlaybackProfileFilter.ConversionStart(context)
+                    && context != null && (FederationPlaybackProfileFilter.ConversionStart(context)
+                        || (nativeStart && anchor?.RecoveryIdentity != null))
                     && !FederationRemoteTranscodeFilter.IsBrowser(context.Request, authorization)
                     && profile.TranscodingProfiles?.Any(p => string.Equals(p.Protocol.ToString(), "hls", StringComparison.OrdinalIgnoreCase)
                         && string.Equals(p.Type.ToString(), "Video", StringComparison.OrdinalIgnoreCase)) == true
@@ -511,10 +529,26 @@ namespace Jellyfin.Plugin.Federation.Services
                         var (_, src, server, _) = candidates[c];
                         if (!ready.IsCompletedSuccessfully || pathTasks[c].Result is not { } path
                             || fetchTasks[c].Result is not [var file] || !EditionIdentity.Automatic(src, file, true)
-                            || !UsesRemoteTranscode(server) || PeerPlaybackGrants.TokenFromDirectPath(path) == null
+                            || PeerPlaybackGrants.TokenFromDirectPath(path) == null
                             || file.MediaStreams?.Any(t => t.Type == MediaStreamType.Video && !string.IsNullOrEmpty(t.Codec)) != true
                             || !PlayerReach.PlayerCanOpen(path, context.Connection.RemoteIpAddress)) continue;
-                        if (!await FinishReadyAsync(c).ConfigureAwait(false)) continue;
+                        var fitsPlayer = false;
+                        if (nativeStart)
+                        {
+                            if (anchor == null || !native!.Compatible(anchor, src, file)
+                                || (native.Position > 0 && (pin != null || refreshBinding || previous != null))) continue;
+                            fitsPlayer = !native.Forced && FitsDirectStart(server, file, path, profile, native.MaxBits ?? long.MaxValue,
+                                authorization?.User?.AudioLanguagePreference);
+                            if (!fitsPlayer && !native.Forced)
+                            {
+                                if (!userCanConvert || !native.Hls) continue;
+                                var fit = DevicePlayFit.Evaluate(profile, file.Container, file.MediaStreams, authorization?.User?.AudioLanguagePreference);
+                                if (!native.NeedsLowerRate(SourceBitrate(file)) && fit.Fit != PlayFit.Convert) continue;
+                            }
+                        }
+
+                        if (!fitsPlayer && !UsesRemoteTranscode(server)) continue;
+                        if (!await FinishReadyAsync(c, fitsPlayer).ConfigureAwait(false)) continue;
                         break;
                     }
                 }
@@ -562,7 +596,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 // snapshot. A late sibling may never re-enter this negotiation.
                 if (skipped == null) await batch.ConfigureAwait(false);
                 else _ = ObserveCanceledAlternatesAsync(batch);
-                if (cancellationToken.IsCancellationRequested || !playbackViewer.Allowed(waitedForPeer ? context : null)) return [];
+                if (cancellationToken.IsCancellationRequested || context?.RequestAborted.IsCancellationRequested == true
+                    || !playbackViewer.Allowed(waitedForPeer ? context : null)) return [];
                 var remoteResults = skipped == null ? fetchWhenAll.Result
                     : fetchTasks.Select((fetch, i) => skipped[i] ? Array.Empty<MediaSourceInfo>() : fetch.Result).ToArray();
                 var paths = skipped == null ? pathWhenAll.Result
@@ -942,8 +977,14 @@ namespace Jellyfin.Plugin.Federation.Services
                         PeerPlaybackGrants.RecordDirect(localUserId.Value, item.Id, sourceId, candidate.Issuer, candidate.Src.RemoteItemId, subtitleToken, candidate.RemoteMediaSourceId);
                     }
 
-                    var mustConvert = SourceOverageBitrate(candidate.Server, remote) > 0
-                        && (linkedOriginal || handoff || candidate.Server.StreamingMode == StreamingMode.Proxy || candidate.Server.Kind != ServerKind.Jellyfin);
+                    // Jellyfin skips its normal bitrate check for IsRemote.
+                    // Only suppress the original if this request explicitly
+                    // allows HLS and has a conversion path for the viewer.
+                    var exceedsDevice = !adaptive && !linkedOriginal && IsPeerDirect(candidate.Server)
+                        && userCanConvert && (handoff || canConvert)
+                        && native?.NeedsLowerRate(SourceBitrate(remote)) == true;
+                    var mustConvert = exceedsDevice || (SourceOverageBitrate(candidate.Server, remote) > 0
+                        && (linkedOriginal || handoff || candidate.Server.StreamingMode == StreamingMode.Proxy || candidate.Server.Kind != ServerKind.Jellyfin));
                     var canOpen = candidate.Server.StreamingMode != StreamingMode.Direct
                         || PlayerReach.PlayerCanOpen(candidate.Path, _httpContextAccessor.HttpContext?.Connection.RemoteIpAddress);
                     // Long-GOP files can leave holes between the advertised HLS
@@ -1157,7 +1198,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     is { Fit: PlayFit.Direct, HasPreferredLanguage: true };
         }
 
-        // Only starts with a compatible direct copy get this optional wait.
+        // Upper bound for the optional wait after a verified direct or HLS candidate.
         internal TimeSpan AlternateWait { get; set; } = TimeSpan.FromMilliseconds(750);
 
         /// <summary>Test seam: the own file's tracks (Jellyfin reads them from its database).</summary>

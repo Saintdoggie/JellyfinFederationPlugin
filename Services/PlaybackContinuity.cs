@@ -50,7 +50,14 @@ public sealed class PlaybackContinuity(ISessionManager sessions, RemoteTranscode
     internal static void MarkResume(HttpContext context, object body)
     {
         if (body.GetType().GetProperty("StartTimeTicks")?.GetValue(body) is long ticks && ticks > 0)
-            context.Items[ResumeKey] = true;
+            context.Items[ResumeKey] = ticks;
+    }
+
+    internal static long RequestedPosition(HttpContext context)
+    {
+        var query = context.Request.Query["StartTimeTicks"].ToString();
+        if (query.Length > 0) return long.TryParse(query, out var ticks) && ticks > 0 ? ticks : 0;
+        return context.Items[ResumeKey] is long position ? position : 0;
     }
 
     internal static Copy Identify(FederatedSource source, MediaSourceInfo remote)

@@ -10,15 +10,22 @@ their titles in your own libraries without copying the files. A reachable Direct
 This is NOT true federation: it does not connect you to unknown public Jellyfin servers. You only
 connect with servers whose admins you send a friend request to (or accept one from).
 
-Current release: **2.7.2** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
+Current release: **2.8.0** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
 
 ## Faster video starts
 
-Update both the player-facing server and the server with the file. A ready playlist can skip a slow backup server. For a new native HLS request that explicitly requires conversion, a ready owner can also start before a slow duplicate answers. Resumes, track choices and explicit versions retain full negotiation. When a TV retries a segment during a start or seek, the owner can reuse that conversion even after earlier segments filled the cache. A friend's version of a local title gets the same shorter analysis window as other peer streams.
+Update the receiving server and the owner for all improvements. Existing libraries and friendships stay in place.
 
-The owner keeps at most two retry segments in memory. Each is limited to 1/64 of the memory available to the runtime, up to 96 MiB. The retry cache writes nothing to disk. The optional receiver playback cache and Jellyfin's own transcode files have separate limits.
+* **Automatic playback.** A native client that asks for direct play and conversion together can start with a ready, authorized owner while another copy is still connecting. The plugin checks the device profile and the selected sound track. A named version stays pinned. Switching for a time-based resume requires matching file and timeline evidence. A byte offset always belongs to the negotiated file.
+* **Connection speed.** If a TV requests a lower bitrate than the original and conversion is available, the server can offer HLS within that budget. A compatible original can still play directly. Supported Moonfin Android players using a local HTTP address can follow a safe upgrade to a public HTTPS owner.
+* **Playlists.** Compatible players and updated owners can use gzip for HLS playlists. The receiver can reuse a playlist request already in progress. For a known VOD resume, it can start the requested transport-stream segment instead of asking for the beginning of the title.
+* **Conversions.** Advanced settings includes **Start converted video with shorter segments**. This defaults to two seconds on eligible local and federated video conversions. A duration specified by the player wins. Disable this option if frequent segment requests make a connection less reliable.
 
-If your library uses a network mount, open Advanced settings and enable **Shorten video probes on network drives and friend streams** along with **Start friends' titles faster**. Jellyfin will analyze 1.5 seconds of indexed H.264 or HEVC video in MKV and MP4 files, including local files. This setting is off by default. Turn it off if an audio or subtitle track goes missing. The window measures video time. Actual startup depends on the connection and the server.
+The owner can share two in-progress HLS segments across retries. Each slot is limited to 1/64 of the runtime memory budget, up to 96 MiB. The retry cache writes nothing to disk. The optional receiver playback cache and Jellyfin's transcode files have separate limits.
+
+For indexed MKV or MP4 video on slow storage, try **Shorten video probes on network drives and friend streams** along with **Start friends' titles faster**. The optional 1.5-second probe applies to H.264 and HEVC video, including local files. It measures video time. Turn it off if tracks are missing. The server still needs enough sustained input bandwidth to read the original.
+
+See the [TV test instructions](scripts/README.md#android-tv-playback-under-wan-delay) for repeatable startup measurements.
 
 ## Get started
 
@@ -161,7 +168,7 @@ The built-in compressor works automatically. [Optional Rust and Blood compressio
 
 ### Upgrading to 2.7
 
-Federation 2.7 keeps the existing Jellyfin 12 catalog and plugin ID. Keep your existing friends and library mappings. You do not need to pair again. You can upgrade one server at a time. Update the receiving server and reload Jellyfin Web. If you already enabled **Start small, upgrade once**, the new playback checks apply automatically. If you use Plex, update your existing Plex integration to the matching 2.7.2 package.
+Federation 2.7 keeps the existing Jellyfin 12 catalog and plugin ID. Keep your existing friends and library mappings. You do not need to pair again. You can upgrade one server at a time. Update the receiving server and reload Jellyfin Web. If you already enabled **Start small, upgrade once**, the new playback checks apply automatically. If you use Plex, update your existing Plex integration to the matching 2.8.0 package.
 
 Back up the Jellyfin configuration, database and Federation plugin data before upgrading. Install the new version, restart Jellyfin and check the last successful sync for each library. For rollback, stop Jellyfin and restore the previous plugin and matching backup together.
 
@@ -220,7 +227,7 @@ Open **Settings → Advanced** to search all settings.
 
 ## Requirements
 
-- Jellyfin 12.x for the current release (2.7.2, built for .NET 10).
+- Jellyfin 12.x for the current release (2.8.0, built for .NET 10).
 - Jellyfin 10.11.x: use 0.0.135 (the last 10.11 build). The 12.x plugin cannot load on 10.11.
 - Use a server address your friends can reach, or [pair by code](docs/PAIRING.md) on supported Linux servers. Pairing requires outbound UDP, QUIC and ML-KEM support on both sides. Some routers prevent a direct server link.
 
@@ -230,7 +237,7 @@ Open **Settings → Advanced** to search all settings.
    `https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/manifest.json`
 2. Install the **Jellyfin Federation** plugin from the catalog.
 3. Restart Jellyfin, then open Dashboard → Plugins → Federation.
-4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-2.7.2.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
+4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-2.8.0.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
 
 Existing friend connections and settings are kept when you update. Plex settings and cached titles
 are also retained while the add-in is absent, but those sources cannot refresh or play until it is installed.

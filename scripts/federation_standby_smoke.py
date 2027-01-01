@@ -35,7 +35,7 @@ def hls_version():
 
 
 def smoke(*, recovery=None, mode='Direct', isolated=False, mkv=False, alternate_encode=False,
-          single_upgrade=False, signal=False, extended=False):
+          single_upgrade=False, signal=False, extended=False, long_video=False):
     work = Path(tempfile.mkdtemp(prefix='federation-standby-qa-')); os.chmod(work, 0o700)
     suffix = secrets.token_hex(5)
     network = 'fed-standby-' + suffix
@@ -50,7 +50,14 @@ def smoke(*, recovery=None, mode='Direct', isolated=False, mkv=False, alternate_
             movie = movie.with_suffix('.mp4')
         qa.FFMPEG_PREFIX = ['podman', 'run', '--rm', '--security-opt', 'label=disable', '-v', f'{work}:{work}',
             '--entrypoint', '/usr/lib/jellyfin-ffmpeg/ffmpeg', qa.JELLYFIN_IMAGE]
-        if single_upgrade:
+        if long_video:
+            # Low-entropy, silent fixture to time the playlist independently
+            # of source storage and high-bitrate decode performance.
+            qa.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=teal:size=256x144:rate=12',
+                    '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100', '-t', '7200',
+                    '-c:v', 'libx264', '-threads', '3', '-preset', 'ultrafast', '-g', '36',
+                    '-c:a', 'aac', '-metadata:s:a:0', 'language=eng', '-y', movie])
+        elif single_upgrade:
             # Synthetic non-musical tone for the audio test only. All other
             # one-upgrade cases have a silent AAC track on both copies.
             audio = 'sine=frequency=600:sample_rate=48000' if signal else 'anullsrc=r=48000:cl=stereo'

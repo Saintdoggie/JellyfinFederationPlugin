@@ -144,6 +144,35 @@ namespace Jellyfin.Plugin.Federation.Services
         /// </summary>
         internal static string RequestScheme(HttpRequest request) => request.Scheme;
 
+        // Moonfin's native Android Media3 reader follows HTTP to HTTPS.
+        // A local HTTP login can therefore reach a public HTTPS owner. Keep
+        // the conservative behavior for other players and never downgrade.
+        internal static string? PlayerTarget(MediaSourceInfo? source, HttpRequest request, AuthorizationInfo info)
+        {
+            var client = request.HttpContext.Connection.RemoteIpAddress;
+            var scheme = RequestScheme(request);
+            var normal = RedirectTarget(source, scheme, client);
+            if (normal != null || scheme != Uri.UriSchemeHttp || !info.IsAuthenticated
+                || !(string.Equals(info.Client, "Moonfin for Android TV", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(info.Client, "Moonfin for Android", StringComparison.OrdinalIgnoreCase))
+                || FederationRemoteTranscodeFilter.IsBrowser(request, info)
+                || request.Headers.Keys.Any(k =>
+                    k.Contains("authorization", StringComparison.OrdinalIgnoreCase)
+                    || k.Contains("token", StringComparison.OrdinalIgnoreCase)
+                    || k.Contains("cookie", StringComparison.OrdinalIgnoreCase)
+                    || k.Contains("api-key", StringComparison.OrdinalIgnoreCase))
+                || RedirectTarget(source, Uri.UriSchemeHttps, client) is not { } upgrade
+                || PlayerReach.IsPrivateAddress(upgrade)
+                || !Uri.TryCreate(upgrade, UriKind.Absolute, out var target)
+                || target.UserInfo.Length != 0 || target.Fragment.Length != 0) return normal;
+
+            var args = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(target.Query);
+            if (!args.TryGetValue("token", out var grant) || grant.Count != 1 || string.IsNullOrEmpty(grant[0])
+                || args.Keys.Any(k => k.ToLowerInvariant() is not ("token" or "mediasourceid" or "audio" or "capmbps" or "maxheight")))
+                return null;
+            return upgrade;
+        }
+
         private static bool IsStaticMediaStream(ActionExecutingContext context)
         {
             var values = context.ActionDescriptor.RouteValues;
@@ -228,7 +257,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 context.Result = new StatusCodeResult(StatusCodes.Status503ServiceUnavailable);
                 return (null, null);
             }
-            var target = RedirectTarget(source, RequestScheme(context.HttpContext.Request), context.HttpContext.Connection.RemoteIpAddress);
+            var target = PlayerTarget(source, context.HttpContext.Request, info);
             return (target, ObservedRoute(source, target));
         }
     }

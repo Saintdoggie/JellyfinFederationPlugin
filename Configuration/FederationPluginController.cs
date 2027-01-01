@@ -1970,24 +1970,30 @@ namespace Jellyfin.Plugin.Federation.Api
             }
 
             var relayPrefix = HandoffPlaylistLinks.RelayPrefix(Request.PathBase.Value);
-            if (HandoffPlaylistLinks.TakePrefetched(u!) is { } ready)
+            var issuer = PeerPlaybackGrants.Issuer.Capture(friend);
+            IActionResult Deliver(string text)
             {
-                return Content(HandoffPlaylistLinks.Rewrite(ready.Text, RemoteServerClientFactory.EffectiveUrl(friend), relayPrefix), "application/vnd.apple.mpegurl");
+                if (!issuer.Current()) return NotFound();
+                var rewritten = HandoffPlaylistLinks.Rewrite(text, issuer.PeerBase, relayPrefix);
+                return File(HlsPlaylistTransfer.Encode(HttpContext, rewritten), "application/vnd.apple.mpegurl");
             }
 
             try
             {
-                using var request = new HttpRequestMessage(HttpMethod.Get, u);
-                request.Headers.TryAddWithoutValidation("Accept-Encoding", "identity");
-                using var response = await HandoffPlaylistLinks.Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+                if (await HandoffPlaylistLinks.TakeOrWaitAsync(u!, cancellationToken).ConfigureAwait(false) is { } ready)
+                    return Deliver(ready.Text);
+                if (!issuer.Current()) return NotFound();
+
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(TimeSpan.FromSeconds(30));
+                using var request = HlsPlaylistTransfer.Request(u!);
+                using var response = await HandoffPlaylistLinks.Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
                     return StatusCode((int)response.StatusCode);
                 }
 
-                var bytes = await HttpContentReader.ReadBytesAsync(response.Content, 8 * 1024 * 1024, cancellationToken).ConfigureAwait(false);
-                var rewritten = HandoffPlaylistLinks.Rewrite(Encoding.UTF8.GetString(bytes), RemoteServerClientFactory.EffectiveUrl(friend), relayPrefix);
-                return Content(rewritten, "application/vnd.apple.mpegurl");
+                return Deliver(await HlsPlaylistTransfer.ReadAsync(response, timeout.Token).ConfigureAwait(false));
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
@@ -7771,6 +7777,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 config.AdaptiveQualityLadder,
                 config.FastStartProbing,
                 config.ShortVideoProbes,
+                config.ShortHlsSegments,
                 config.EnableAdaptivePlayback,
                 config.UseSingleUpgrade,
                 config.PreferHigherQualityRemotes,

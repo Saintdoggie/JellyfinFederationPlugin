@@ -1426,6 +1426,8 @@
                             <p class="fieldDescription" data-basic>Reads less data before the first frame. Turn this off if a title won’t start.</p>
                             <label class="fed-check-label"><input type="checkbox" id="fedChkShortVideoProbes" class="emby-checkbox fed-check" /> Shorten video probes on network drives and friend streams</label>
                             <p class="fieldDescription">With faster starts enabled, limit analysis to 1.5 seconds of video for indexed H.264 and HEVC MKV or MP4 files, including local files. Turn this off if audio or subtitles are missing.</p>
+                            <label class="fed-check-label"><input type="checkbox" id="fedChkShortHls" class="emby-checkbox fed-check" /> Start converted video with shorter segments</label>
+                            <p class="fieldDescription">Use two-second HLS segments for eligible local and friend video conversions. This preserves the player's requested duration, original files and remuxes. Turn it off if frequent segment requests slow your connection.</p>
                             <div class="fed-subcard" data-fed-save="playback-cache">
                                 <h4 class="fed-subhead">Playback cache</h4>
                                 <label class="inputLabel" for="fedPlaybackCacheBudget">Temporary memory for all viewers</label>
@@ -10655,6 +10657,7 @@
                             q('#fedChkAdaptiveLadder').checked = currentConfig.AdaptiveQualityLadder === true;
                             q('#fedChkFastStart').checked = currentConfig.FastStartProbing !== false;
                             q('#fedChkShortVideoProbes').checked = currentConfig.ShortVideoProbes === true;
+                            q('#fedChkShortHls').checked = currentConfig.ShortHlsSegments !== false;
                             setCloudBadgeToggle(currentConfig.ShowFederatedCloudBadges === true);
                             q('#fedChkFriendsOfFriends').checked = currentConfig.AllowFriendsOfFriends === true;
                             q('#fedTxtDedupIds').value = (currentConfig.DedupProviderIds || ['imdb', 'tmdb', 'tvdb']).join(',');
@@ -10852,6 +10855,7 @@
                             AdaptiveQualityLadder: q('#fedChkAdaptiveLadder').checked,
                             FastStartProbing: q('#fedChkFastStart').checked,
                             ShortVideoProbes: q('#fedChkShortVideoProbes').checked,
+                            ShortHlsSegments: q('#fedChkShortHls').checked,
                             ShowFederatedCloudBadges: q('#fedChkCloudBadge').checked,
                             DedupProviderIds: q('#fedTxtDedupIds').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean),
                             AutoProvisionLibraries: q('#fedChkAutoProvision').checked,

@@ -334,7 +334,7 @@ internal static class PeerCatalogWire
         return EncodeBytes(raw, acceptEncoding, raw);
     }
 
-    private static (byte[] Body, string? ContentEncoding) EncodeBytes(ReadOnlySpan<byte> raw, string? acceptEncoding, byte[]? owned = null)
+    internal static (byte[] Body, string? ContentEncoding) EncodeBytes(ReadOnlySpan<byte> raw, string? acceptEncoding, byte[]? owned = null)
     {
         var encoding = raw.Length < MinimumCompressedLength ? null
             : AcceptsEncoding(acceptEncoding, "br") ? "br" : AcceptsGzip(acceptEncoding) ? "gzip" : null;

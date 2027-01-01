@@ -80,6 +80,9 @@ namespace Jellyfin.Plugin.Federation.Configuration
         /// <summary>Use a shorter probe for indexed video files, including network mounts.</summary>
         public bool ShortVideoProbes { get; set; }
 
+        /// <summary>Use two-second HLS segments for eligible video conversions when the player has no preference.</summary>
+        public bool ShortHlsSegments { get; set; } = true;
+
         /// <summary>Temporary proxy playback memory, in MiB across all viewers. Zero disables it.</summary>
         public int PlaybackCacheMiB { get; set; }
 

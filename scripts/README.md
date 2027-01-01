@@ -298,14 +298,25 @@ test does not establish paid-playback policy for a claimed account.
 
 ### Android TV playback under WAN delay
 
-Run from the checkout on Linux with rootless Podman, nsenter, tc netem, Python 3 and the Jellyfin 12.4 image. Use only trusted plugin ZIPs. Compare two versions sequentially on the same machine.
+Use Linux with rootless Podman, Python 3, nsenter, tc netem and the Jellyfin 12.4 image. Run from the checkout with a trusted plugin archive. Each invocation creates three isolated servers, shares synthetic media through ordinary accounts, applies network shaping inside the test namespaces, then removes the containers and temporary media. Compare releases sequentially with identical parameters.
 
 ```sh
-python3 scripts/tv_wan.py /path/to/Jellyfin.Federation.zip --link 65 18 --link 90 5 --trials 3
+python3 scripts/tv_wan.py /path/to/Jellyfin.Federation.zip --mode limited --link 70 12 --alternate-ms 3000 --segments 6 --trials 2
+python3 scripts/tv_wan.py /path/to/Jellyfin.Federation.zip --mode tracks --link 3000 12 --alternate-ms 70 --trials 1
+python3 scripts/tv_wan.py /path/to/Jellyfin.Federation.zip --mode resume --link 135 12 --trials 1
+python3 scripts/tv_wan.py /path/to/Jellyfin.Federation.zip --mode forced --long-video --link 85 8 --trials 1
 ```
 
-Two disposable owners share the same synthetic 720p title with a third Jellyfin server. Each link adds owner egress delay in milliseconds and a rate in Mbps. The delay is applied to packets, so a fresh TCP connection can incur multiple delays. Check the measured HTTP probe. The viewer signs in with a Moonfin Android TV identity and requests HLS at 3 Mbps. Timings from PlaybackInfo include playlist requests, full segment transfer, and decoding one frame with FFmpeg. A negative buffer margin means the next two segments arrived too slowly for uninterrupted playback with one segment buffered.
+The two link numbers specify added owner egress delay in milliseconds and rate in Mbps. The optional alternate delay applies to the second owner. A fresh connection can pay for the delay several times. The HTTP probe checks that traffic actually goes through the shaped interface.
 
-The test uses the client protocol and software decoding. It does not run the app, emulate a hardware decoder, exercise public DNS or reproduce a particular geographic path. Process launch overhead counts toward the timings. The first trial on the first link includes cold server setup costs. Each subsequent trial uses a new play session. Fixture credentials and logs are private. Keep only the VERSION, PROBE and RESULT lines for sharing.
+| Mode | What the player requests |
+| --- | --- |
+| forced | Conversion to HLS at 3 Mbps |
+| limited | Automatic negotiation with a 3 Mbps cap for a 6 Mbps source |
+| direct | Direct play with an 80 Mbps cap |
+| tracks | Direct play with the sole audio track and subtitles disabled |
+| resume | HLS at 45.25 seconds, with the position removed from the subsequent master URL |
 
-To simulate a healthy source and a slow duplicate, use `--link 70 12 --alternate-ms 3000 --trials 1`. Repeat from a fresh fixture for cold starts. The second owner receives the higher delay after pairing. Compare info_s and frame_s, and verify owner_direct.
+Use `--long-video` with forced or resume for a silent, low-bitrate two-hour sample. Use `--no-gzip` to check an identity-only player. `--segments` controls how many sequential HLS requests to measure. Decode time includes receiving the first full segment or first MiB and decoding one frame with FFmpeg. `modeled_stall_s` estimates missed deadlines when playback begins with that first segment and no extra buffer. A resume gets credit for the remaining duration of its first segment. A real player may wait for a larger buffer.
+
+The first trial of a new invocation exercises cold server caches. Later trials share the same servers. The client uses a Moonfin-style Android TV request and software decoding. It does not run the app, emulate Fire TV hardware, or measure physical screen latency. Process launch and fresh per-segment connection overhead count toward the results. Keep credentials, logs and media URLs private. VERSION, PROBE and RESULT lines report measurements.

@@ -514,6 +514,99 @@ public sealed class PlaybackRecoveryControllerTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("automatic", true)]
+    [InlineData("tracks", true)]
+    [InlineData("slow-primary", true)]
+    [InlineData("rate", true)]
+    [InlineData("disabled-conversion", false)]
+    [InlineData("wrong-audio", false)]
+    [InlineData("multiple-audio", false)]
+    [InlineData("browser-origin", false)]
+    [InlineData("nonzero", false)]
+    [InlineData("subtitles", false)]
+    [InlineData("disabled-open", false)]
+    [InlineData("anonymous", false)]
+    [InlineData("live", false)]
+    [InlineData("conflicting", false)]
+    [InlineData("disabled-policy", false)]
+    [InlineData("denied-owner", false)]
+    public async Task NativeAutomaticPostWithNoLegacyFlagSelectsOnlyAUsableOwner(string mode, bool early)
+    {
+        NativePlayback("play");
+        var http = _controller.HttpContext;
+        var request = http.Request;
+        var profile = FederationPlaybackProfileFilter.Get(http)!;
+        http.Items.Clear();
+        request.Method = "POST";
+        request.Headers.UserAgent = "Mozilla/5.0 (compatible; Moonfin/3.1.1)";
+        _auth.Client = "Moonfin for Android TV";
+        if (mode == "anonymous") _auth.DeviceId = "";
+        if (mode == "browser-origin") request.Headers.Origin = "https://receiver.invalid";
+        if (mode == "conflicting") request.QueryString = new QueryString("?EnableDirectStream=false");
+        if (mode == "denied-owner") _peers["origin"].Status = HttpStatusCode.Forbidden;
+        if (mode == "multiple-audio")
+        {
+            var file = _peers["origin"].Item.MediaSources![0];
+            file.MediaStreams = file.MediaStreams.Append(new MediaBrowser.Model.Entities.MediaStream
+                { Type = MediaBrowser.Model.Entities.MediaStreamType.Audio, Index = 5, Codec = "aac" }).ToArray();
+        }
+        _user.SetPermission(PermissionKind.EnableVideoPlaybackTranscoding, mode != "disabled-policy");
+        var capped = mode is "rate" or "disabled-policy" or "disabled-conversion";
+        _plugin.Configuration.UseFriendsTranscoders = true;
+        _plugin.Configuration.LocalTranscodeRestriction = LocalTranscodeRestriction.AlwaysAllow;
+        foreach (var peer in _peers.Values) peer.Converts = true;
+        profile.TranscodingProfiles = [new MediaBrowser.Model.Dlna.TranscodingProfile
+        {
+            Type = MediaBrowser.Model.Dlna.DlnaProfileType.Video, Protocol = Jellyfin.Data.Enums.MediaStreamProtocol.hls,
+            Context = MediaBrowser.Model.Dlna.EncodingContext.Streaming, Container = "ts", VideoCodec = "h264", AudioCodec = "aac"
+        }];
+        var mvc = new ActionContext(http, new Microsoft.AspNetCore.Routing.RouteData(),
+            new Microsoft.AspNetCore.Mvc.Abstractions.ActionDescriptor { RouteValues = new Dictionary<string, string?> { ["controller"] = "MediaInfo" } });
+        var dto = new
+        {
+            DeviceProfile = profile, EnableDirectPlay = true, EnableDirectStream = true,
+            EnableTranscoding = mode != "disabled-conversion", AllowVideoStreamCopy = true, AllowAudioStreamCopy = true,
+            AutoOpenLiveStream = mode != "disabled-open", MaxStreamingBitrate = capped ? 3_000_000 : 60_000_000,
+            StartTimeTicks = mode == "nonzero" ? 20000000 : 0,
+            LiveStreamId = mode == "live" ? "live" : null,
+            AudioStreamIndex = mode switch { "tracks" or "multiple-audio" => 1, "wrong-audio" => 8, _ => (int?)null },
+            SubtitleStreamIndex = mode == "subtitles" ? 3 : -1
+        };
+        new FederationPlaybackProfileFilter().OnActionExecuting(new Microsoft.AspNetCore.Mvc.Filters.ActionExecutingContext(
+            mvc, [], new Dictionary<string, object?> { ["body"] = dto, ["itemId"] = _movie.Id }, _controller));
+        _provider.AlternateWait = TimeSpan.FromMilliseconds(30);
+        var slow = _peers[mode == "slow-primary" ? "origin" : "alternate"];
+        slow.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var pending = _provider.GetMediaSources(_movie, default);
+            await slow.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            if (early)
+            {
+                var only = Assert.Single(await pending.WaitAsync(TimeSpan.FromSeconds(2)));
+                Assert.Equal(_movie.Id.ToString("N"), only.Id);
+                Assert.Equal(!capped, only.SupportsDirectPlay);
+                Assert.Equal(!capped, only.SupportsDirectStream);
+                Assert.True(only.SupportsTranscoding);
+                Assert.StartsWith(mode == "slow-primary" ? "https://alternate.invalid/" : "https://origin.invalid/", only.Path);
+                await slow.Canceled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            else
+            {
+                await Task.Delay(100);
+                Assert.False(pending.IsCompleted);
+                slow.Hold.SetResult();
+                Assert.NotEmpty(await pending);
+            }
+        }
+        finally
+        {
+            slow.Hold.TrySetResult();
+            foreach (var peer in _peers.Keys) PeerTranscodeCapability.Record(peer, false);
+        }
+    }
+
     private void NativePlayback(string mode)
     {
         _auth.Client = mode switch
@@ -1149,6 +1242,7 @@ public sealed class PlaybackRecoveryControllerTests : IDisposable
         public BaseItemDto Item => item;
         public Action? During;
         public HttpStatusCode Status = HttpStatusCode.OK;
+        public bool Converts;
         public bool DelayGrant;
         public bool IgnoreStop;
         public TaskCompletionSource? Hold;
@@ -1171,7 +1265,7 @@ public sealed class PlaybackRecoveryControllerTests : IDisposable
             {
                 GrantViewer.TrySetResult(request.Headers.GetValues(RemoteServerClient.RemoteUserIdHeader).Single());
                 return Task.FromResult(new HttpResponseMessage(Status) { Content = new StringContent(JsonSerializer.Serialize(
-                    new { Token = FederationTokenAuth.GenerateToken(), RemoteTranscode = false })) });
+                    new { Token = FederationTokenAuth.GenerateToken(), RemoteTranscode = Converts })) });
             }
             if (request.Method != HttpMethod.Get) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
             if (request.RequestUri!.AbsolutePath.StartsWith("/Plugins/Federation/Peer/PlaybackInfo/", StringComparison.Ordinal))

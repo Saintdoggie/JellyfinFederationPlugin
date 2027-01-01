@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "2.8.0.0",
+        "changelog": "Faster automatic TV playback with matching copies, client bitrate handling, compressed HLS playlists and resume-aware prefetch. Eligible conversions can use two-second segments. Update both servers for all improvements.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2027-01-01T22:09:42Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/2.8.0/Jellyfin.Federation.zip",
+        "checksum": "737221bde2371fec034b2385fa7323c3"
+      },
+      {
         "version": "2.7.2.0",
         "changelog": "Start a fresh native HLS conversion with a ready owner instead of waiting for a slow duplicate. Keep full negotiation for resumes and selected tracks or versions. Add a repeatable slow-owner TV test.",
         "targetAbi": "12.0.0.0",

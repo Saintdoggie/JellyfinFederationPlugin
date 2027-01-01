@@ -2,6 +2,13 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 2.8.0 · Automatic starts, selected audio and HLS
+
+- [x] Exercise automatic TV negotiation and explicit track selection with either owner delayed. Retain permission checks, byte-range identity, edition and audio matching.
+- [x] Test compressed and identity playlists, bounded expansion, canceled waiters and correct VOD resume segments.
+- [x] Compare a two-hour synthetic playlist on the shaped network. Inspect the decoded frame, transfer sizes and which owner served the segment.
+- [ ] Measure physical TV startup and sustained playback on more off-site connections. The protocol test does not include hardware or display delays.
+
 ## 2.7.0 · Connections, previews and native playback
 
 - [x] Check a server address separately from sending an invitation. Preview a saved import and local account access without changing permissions.

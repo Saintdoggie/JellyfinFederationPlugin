@@ -42,6 +42,39 @@ public class FederationDirectStreamRedirectFilterTests
         IsRemote = true,
     };
 
+    [Theory]
+    [InlineData("Moonfin for Android TV", "Dalvik/2.1.0", true)]
+    [InlineData("Moonfin for Android", "Mozilla/5.0 (compatible; Moonfin/3.1.1)", true)]
+    [InlineData("Moonfin for Android TV", "Mozilla/5.0", false)]
+    [InlineData("Moonfin for tvOS", "Apple", false)]
+    [InlineData("Findroid", "ExoPlayer", false)]
+    [InlineData("Jellyfin Web", "Mozilla/5.0", false)]
+    public void OnlyKnownNativePlayersMayUpgradeALocalHttpPlay(string client, string agent, bool allowed)
+    {
+        var http = new DefaultHttpContext();
+        http.Request.Scheme = "http";
+        http.Request.Headers.UserAgent = agent;
+        http.Request.QueryString = new QueryString("?Static=true&api_key=viewer-secret");
+        var auth = new AuthorizationInfo { Client = client, IsAuthenticated = true };
+        string? Resolve(MediaSourceInfo source) => FederationDirectStreamRedirectFilter.PlayerTarget(source, http.Request, auth);
+        Assert.Equal(allowed ? PeerUrl : null, Resolve(Direct()));
+        Assert.Null(Resolve(Direct("https://192.168.1.10/Plugins/Federation/DirectStream/abc?token=item")));
+        Assert.Null(Resolve(Direct("https://peer.example/Plugins/Federation/DirectStream/abc")));
+        Assert.Null(Resolve(Direct(PeerUrl + "&api_key=secret")));
+        http.Request.Headers.Origin = "http://receiver.example";
+        Assert.Null(Resolve(Direct()));
+        http.Request.Headers.Remove("Origin");
+        foreach (var name in new[] { "Cookie", "Authorization", "X-Emby-Token", "X-MediaBrowser-Token", "X-Emby-Authorization" })
+        {
+            http.Request.Headers[name] = "sensitive";
+            Assert.Null(Resolve(Direct()));
+            http.Request.Headers.Remove(name);
+        }
+        http.Request.Scheme = "https";
+        Assert.Null(Resolve(Direct(PeerUrl.Replace("https:", "http:"))));
+    }
+
+
     [Fact]
     public void RedirectTarget_PeerDirectStreamSameScheme_IsThePath()
         => Assert.Equal(PeerUrl, FederationDirectStreamRedirectFilter.RedirectTarget(Direct(), "https"));

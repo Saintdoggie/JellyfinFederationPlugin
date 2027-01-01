@@ -326,6 +326,15 @@ namespace Jellyfin.Plugin.Federation.Services
                 && executed.Result is Microsoft.AspNetCore.Mvc.ObjectResult { Value: MediaBrowser.Model.MediaInfo.PlaybackInfoResponse response })
             {
                 PlaybackContinuity.Publish(context.HttpContext, response);
+                if (context.ActionArguments.TryGetValue("itemId", out var owner) && owner is Guid video)
+                {
+                    HlsResume.Publish(context.HttpContext, video, response);
+                    if (Plugin.Instance?.Configuration.ShortHlsSegments == true && response.MediaSources != null)
+                    {
+                        foreach (var source in response.MediaSources)
+                            HlsStartup.TryTune(video, source);
+                    }
+                }
                 NativeClientPlaybackPath.Rewrite(context.HttpContext.Request, response.MediaSources,
                     context.ActionArguments.TryGetValue("itemId", out var rawItem) && rawItem is Guid itemId ? itemId : null, response.PlaySessionId);
             }
@@ -373,6 +382,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             name => context.ActionArguments.TryGetValue(char.ToLowerInvariant(name[0]) + name[1..], out var value) ? value : null,
                             context.HttpContext.Request.Query))
                             context.HttpContext.Items[ConversionStartKey] = true;
+                        NativePlaybackRequest.Capture(context, argument, profile);
                         DivertOwnedTitlePick(context, argument);
                         PlaybackContinuity.MarkResume(context.HttpContext, argument);
                         if (IsPlaybackStart(context, argument, out var limit, out var position))
