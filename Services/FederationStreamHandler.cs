@@ -891,8 +891,9 @@ namespace Jellyfin.Plugin.Federation.Services
                         using var remoteResp = nextRange.Pending
                             ? await nextRange.TakeAsync(rangeStart).ConfigureAwait(false)
                             : await SendForHeadersAsync(transport, remoteReq, internalRelayKey != null, cancellationToken,
-                                firstSeek: allowOverlap && !headersSent && consecutiveFailures == 0 && rangeStart > 0
-                                    && cache == null && playback?.Warm == null && remoteReq.Headers.Range is { Ranges.Count: 1 }).ConfigureAwait(false);
+                                firstSeek: allowOverlap && !headersSent && consecutiveFailures == 0
+                                    && cache == null && playback?.Warm == null && remoteReq.Headers.Range is { Ranges.Count: 1 } firstRange
+                                    && firstRange.Ranges.Single().From.HasValue).ConfigureAwait(false);
                         viewer?.Check();
                         var headersMs = attemptWatch.ElapsedMilliseconds;
                         var firstByteLogged = false;

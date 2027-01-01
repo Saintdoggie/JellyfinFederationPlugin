@@ -57,41 +57,58 @@ namespace Jellyfin.Plugin.Federation.Services
         }
 
         /// <summary>
-        /// Sets the analysis window on every network-delivered source of a federated
-        /// item. Sources that already carry a window, local files, and items that are
-        /// not federated are left exactly as they were.
+        /// Tunes federated HTTP streams and optionally indexed video files.
+        /// Preserve an explicit window and the existing defaults for live inputs.
         /// </summary>
         /// <param name="item">The item the sources belong to.</param>
         /// <param name="sources">The sources Jellyfin is about to use or return.</param>
         /// <returns>The number of sources changed.</returns>
         public static int Apply(BaseItem? item, IEnumerable<MediaSourceInfo>? sources)
         {
+            return TuneSources(item, sources, FederationLibraryManager.GetFederationKey(item) != null);
+        }
+
+        // A friend version of an owned title has no federation key. Only the
+        // provider knows that these HTTP inputs are verified peer copies.
+        internal static int TuneSources(BaseItem? item, IEnumerable<MediaSourceInfo>? sources, bool federated)
+        {
             if (sources == null || Plugin.Instance?.Configuration?.FastStartProbing == false)
             {
                 return 0;
             }
 
-            if (FederationLibraryManager.GetFederationKey(item) == null)
-            {
-                return 0;
-            }
+            if (item == null) return 0;
+            var shorten = Plugin.Instance?.Configuration?.ShortVideoProbes == true
+                && item is MediaBrowser.Controller.Entities.Movies.Movie or MediaBrowser.Controller.Entities.TV.Episode;
+            if (!federated && !shorten) return 0;
 
             var changed = 0;
             foreach (var source in sources)
             {
-                if (source == null
-                    || source.Protocol != MediaProtocol.Http
-                    || source.AnalyzeDurationMs is > 0)
-                {
+                if (source == null || source.AnalyzeDurationMs is > 0) continue;
+                var peer = federated && source.Protocol == MediaProtocol.Http;
+                // A mounted library looks like an ordinary file to Jellyfin. Keep
+                // the short window opt-in and require completed stream discovery.
+                if (shorten && (peer || source.Protocol == MediaProtocol.File) && IndexedVideo(source))
+                    source.AnalyzeDurationMs = 1500;
+                else if (peer)
+                    source.AnalyzeDurationMs = ComputeAnalyzeDurationMs(SourceBitrate(source));
+                else
                     continue;
-                }
-
-                source.AnalyzeDurationMs = ComputeAnalyzeDurationMs(SourceBitrate(source));
                 changed++;
             }
 
             return changed;
         }
+
+        private static bool IndexedVideo(MediaSourceInfo source)
+            => source.RunTimeTicks is > 0 && !source.IsInfiniteStream && !source.RequiresOpening
+                && string.IsNullOrEmpty(source.LiveStreamId)
+                && (string.Equals(source.Container, "mkv", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(source.Container, "mp4", StringComparison.OrdinalIgnoreCase))
+                && source.MediaStreams?.Any(s => s.Type == MediaStreamType.Video && s.Width > 0 && s.Height > 0
+                    && (string.Equals(s.Codec, "h264", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(s.Codec, "hevc", StringComparison.OrdinalIgnoreCase))) == true;
 
         private static long? SourceBitrate(MediaSourceInfo source)
         {

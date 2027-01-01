@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "2.7.1.0",
+        "changelog": "A ready playlist can skip slow backup checks. TV retries can reuse in-progress segments after seeks. Friend versions of local titles get faster probes. An optional shorter video probe also covers mounted libraries.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2027-01-01T20:16:58Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/2.7.1/Jellyfin.Federation.zip",
+        "checksum": "2f531785d4fc8c70a805abf5f5b6efe9"
+      },
+      {
         "version": "2.7.0.0",
         "changelog": "Check a friend's address before sending an invitation, preview saved library changes and local user access, and prioritize a first episode during indexed imports. Compatible native apps can show original chapters. Browsing and seeking reuse more verified information. Device downloads recheck access and file identity on resume.",
         "targetAbi": "12.0.0.0",

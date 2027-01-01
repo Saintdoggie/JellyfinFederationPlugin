@@ -38,9 +38,14 @@ namespace Jellyfin.Plugin.Federation.Services
         private const int MaxPlaylistBytes = 8 * 1024 * 1024;
 
         /// <summary>Largest segment held in memory to share between a request and its retries.</summary>
-        private const int MaxSharedSegmentBytes = 96 * 1024 * 1024;
+        private static readonly int MaxSharedSegmentBytes = SegmentBudget(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
         private const int MaxSharedSegments = 2;
-        private const long MaxSharedSegmentTotalBytes = 256L * 1024 * 1024;
+        private static readonly long MaxSharedSegmentTotalBytes = (long)MaxSharedSegments * MaxSharedSegmentBytes;
+
+        // The runtime accounts for the container limit. Retain at most 1/64
+        // per slot and leave space for temporary reads and the rest of Jellyfin.
+        internal static int SegmentBudget(long availableBytes)
+            => availableBytes <= 0 ? 4 * 1024 * 1024 : (int)Math.Min(96L * 1024 * 1024, availableBytes / 64);
 
         /// <summary>How long a delivered segment is kept for a player's retry of it.</summary>
         private static readonly TimeSpan SharedSegmentKeep = TimeSpan.FromMinutes(1);
@@ -367,37 +372,50 @@ namespace Jellyfin.Plugin.Federation.Services
         private Task<SharedSegment?> GetSharedSegmentAsync(string url, string internalRelayKey, string? userAgent)
         {
             var key = userAgent == null ? url : url + "\n" + userAgent;
-            return GetSharedSegmentAsync(key, () => FetchSegmentAsync(url, internalRelayKey, userAgent, key));
+            return ShareSegment(key, owner => FetchSegmentAsync(url, internalRelayKey, userAgent, key, owner));
         }
 
         internal Task<SharedSegment?> GetSharedSegmentAsync(string url, Func<Task<SharedSegment?>> fetch)
+            => ShareSegment(url, _ => fetch());
+
+        private static Task<SharedSegment?> ShareSegment(string url, Func<SharedFetch?, Task<SharedSegment?>> fetch)
         {
-            TrimSharedSegments();
-            if (SharedSegments.TryGetValue(url, out var existing))
+            SharedFetch? entry;
+            lock (SegmentGate)
             {
-                return existing.Fetch.Value;
+                TrimSharedSegments();
+                if (!SharedSegments.TryGetValue(url, out entry))
+                {
+                    // A TV retry must share the active conversion even after
+                    // the previous two segments have filled the cache.
+                    if (SharedSegments.Count >= MaxSharedSegments)
+                    {
+                        var oldest = SharedSegments.Where(pair => pair.Value.CompletedUtc.HasValue)
+                            .OrderBy(pair => pair.Value.CompletedUtc).FirstOrDefault();
+                        if (oldest.Key != null) SharedSegments.TryRemove(oldest);
+                    }
+
+                    if (SharedSegments.Count < MaxSharedSegments)
+                    {
+                        entry = new SharedFetch(self => new Lazy<Task<SharedSegment?>>(async () =>
+                        {
+                            try { return await fetch(self).ConfigureAwait(false); }
+                            finally
+                            {
+                                lock (SegmentGate) self.CompletedUtc = SharedSegmentUtcNow();
+                            }
+                        }));
+                        SharedSegments[url] = entry;
+                    }
+                }
             }
 
-            if (SharedSegments.Count >= MaxSharedSegments)
-            {
-                return fetch();
-            }
-
-            var entry = SharedSegments.GetOrAdd(url, _ => new SharedFetch(self => new Lazy<Task<SharedSegment?>>(async () =>
-            {
-                try
-                {
-                    return await fetch().ConfigureAwait(false);
-                }
-                finally
-                {
-                    self.CompletedUtc = SharedSegmentUtcNow();
-                    TrimSharedSegments();
-                }
-            })));
-            TrimSharedSegments();
-            return entry.Fetch.Value;
+            // Never start network work inside the admission lock. When both
+            // slots are active, preserve the existing uncached fallback.
+            return entry == null ? fetch(null) : entry.Fetch.Value;
         }
+
+        private static readonly object SegmentGate = new();
 
         private static void TrimSharedSegments()
         {
@@ -430,8 +448,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 ? entry.Fetch.Value.Result?.Body.LongLength ?? 0
                 : 0;
 
-        private async Task<SharedSegment?> FetchSegmentAsync(string url, string internalRelayKey, string? userAgent, string cacheKey)
+        private async Task<SharedSegment?> FetchSegmentAsync(string url, string internalRelayKey, string? userAgent, string cacheKey, SharedFetch? owner)
         {
+            // With both slots busy, let the caller stream the response once.
+            // Do not allocate additional full-segment buffers under load.
+            if (owner == null) return null;
             await Task.Yield();
             try
             {
@@ -483,11 +504,20 @@ namespace Jellyfin.Plugin.Federation.Services
             }
 
             // A failed attempt is not reused: the next request tries again.
-            void Forget(string key) => _ = Task.Run(async () =>
+            void Forget(string key)
+            {
+                if (owner != null) _ = ExpireAsync(key, owner);
+            }
+
+            static async Task ExpireAsync(string key, SharedFetch failed)
             {
                 await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
-                SharedSegments.TryRemove(key, out _);
-            });
+                lock (SegmentGate)
+                {
+                    if (SharedSegments.TryGetValue(key, out var current) && ReferenceEquals(current, failed))
+                        SharedSegments.TryRemove(key, out _);
+                }
+            }
         }
 
         private static async Task<string?> ReadLimitedAsync(HttpResponseMessage upstream, CancellationToken cancellationToken)

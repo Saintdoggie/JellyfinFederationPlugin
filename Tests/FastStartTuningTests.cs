@@ -117,6 +117,49 @@ public class FastStartTuningTests : IDisposable
         Assert.Null(source.AnalyzeDurationMs);
     }
 
+    [Theory]
+    [InlineData(false, "mkv", "hevc")]
+    [InlineData(true, "MP4", "H264")]
+    public void ShortProbeRequiresOptInAndKnownTracks(bool remote, string container, string codec)
+    {
+        var item = remote ? FederatedMovie() : LocalMovie();
+        var source = HttpSource();
+        if (!remote) source.Protocol = MediaProtocol.File;
+        source.Container = container;
+        source.RunTimeTicks = TimeSpan.FromMinutes(30).Ticks;
+        source.MediaStreams = [new() { Type = MediaStreamType.Video, Width = 3840, Height = 2160, Codec = codec }];
+        FastStartTuning.Apply(item, [source]);
+        Assert.Equal(remote ? (int?)FastStartTuning.MinAnalyzeDurationMs : null, source.AnalyzeDurationMs);
+        source.AnalyzeDurationMs = null;
+        _plugin.Configuration.ShortVideoProbes = true;
+        Assert.Equal(1, FastStartTuning.Apply(item, [source]));
+        Assert.Equal(1500, source.AnalyzeDurationMs);
+        Assert.Equal(0, FastStartTuning.Apply(item, [source]));
+        source.AnalyzeDurationMs = null;
+        _plugin.Configuration.FastStartProbing = false;
+        Assert.Equal(0, FastStartTuning.Apply(item, [source]));
+    }
+
+    [Fact]
+    public void ShortProbeSkipsUncertainInputsAndUnrelatedHttp()
+    {
+        _plugin.Configuration.ShortVideoProbes = true;
+        var s = HttpSource();
+        s.Container = "mkv";
+        s.RunTimeTicks = 100000000;
+        s.MediaStreams = [new() { Type = MediaStreamType.Video, Width = 1920, Height = 1080, Codec = "h264" }];
+        Assert.Equal(0, FastStartTuning.Apply(LocalMovie(), [s]));
+        s.Protocol = MediaProtocol.File;
+        s.IsInfiniteStream = true;
+        Assert.Equal(0, FastStartTuning.Apply(LocalMovie(), [s]));
+        s.IsInfiniteStream = false;
+        s.Container = "ts";
+        Assert.Equal(0, FastStartTuning.Apply(LocalMovie(), [s]));
+        s.Container = "mp4";
+        s.MediaStreams = [];
+        Assert.Equal(0, FastStartTuning.Apply(LocalMovie(), [s]));
+    }
+
     [Fact]
     public void Apply_KeepsAnExistingWindow()
     {

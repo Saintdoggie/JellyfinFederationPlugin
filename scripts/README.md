@@ -295,3 +295,15 @@ download the current server binary at startup. Other fixtures require an image
 with the server binary already installed. Record the actual PMS version when
 testing the public image. No Plex sign-in or account claim is performed; this
 test does not establish paid-playback policy for a claimed account.
+
+### Android TV playback under WAN delay
+
+Run from the checkout on Linux with rootless Podman, nsenter, tc netem, Python 3 and the Jellyfin 12.4 image. Use only trusted plugin ZIPs. Compare two versions sequentially on the same machine.
+
+```sh
+python3 scripts/tv_wan.py /path/to/Jellyfin.Federation.zip --link 65 18 --link 90 5 --trials 3
+```
+
+Two disposable owners share the same synthetic 720p title with a third Jellyfin server. Each link adds owner egress delay in milliseconds and a rate in Mbps. The delay is applied to packets, so a fresh TCP connection can incur multiple delays. Check the measured HTTP probe. The viewer signs in with a Moonfin Android TV identity and requests HLS at 3 Mbps. Timings from PlaybackInfo include playlist requests, full segment transfer, and decoding one frame with FFmpeg. A negative buffer margin means the next two segments arrived too slowly for uninterrupted playback with one segment buffered.
+
+The test uses the client protocol and software decoding. It does not run the app, emulate a hardware decoder, exercise public DNS or reproduce a particular geographic path. Process launch overhead counts toward the timings. The first trial on the first link includes cold server setup costs. Each subsequent trial uses a new play session. Fixture credentials and logs are private. Keep only the VERSION, PROBE and RESULT lines for sharing.

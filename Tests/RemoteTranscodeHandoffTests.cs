@@ -790,6 +790,48 @@ public class RemoteTranscodeHandoffTests
         }
     }
 
+    [Theory]
+    [InlineData(0, 4)]
+    [InlineData(256, 4)]
+    [InlineData(1024, 16)]
+    [InlineData(4096, 64)]
+    [InlineData(32768, 96)]
+    public void SegmentBudgetTracksRuntimeLimitAndCapsLargeServers(int availableMiB, int expectedMiB)
+        => Assert.Equal(expectedMiB * 1024 * 1024, FederationRemoteTranscodeGateway.SegmentBudget(availableMiB * 1024L * 1024));
+
+    [Fact]
+    public async Task SharedSegments_FullCacheAdmitsSeekAndKeepsBothActiveFetches()
+    {
+        var gateway = new FederationRemoteTranscodeGateway(Microsoft.Extensions.Logging.Abstractions.NullLogger<FederationRemoteTranscodeGateway>.Instance);
+        var prefix = "http://loopback.invalid/" + Guid.NewGuid().ToString("N");
+        var delivered = new FederationRemoteTranscodeGateway.SharedSegment(200, "video/mp2t", [1]);
+        Task<FederationRemoteTranscodeGateway.SharedSegment?> Ready() => Task.FromResult<FederationRemoteTranscodeGateway.SharedSegment?>(delivered);
+        await gateway.GetSharedSegmentAsync(prefix + "/1", Ready);
+        await gateway.GetSharedSegmentAsync(prefix + "/2", Ready);
+        var pending = new TaskCompletionSource<FederationRemoteTranscodeGateway.SharedSegment?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        Task<FederationRemoteTranscodeGateway.SharedSegment?> Start()
+        {
+            calls++;
+            return pending.Task;
+        }
+
+        var seek = gateway.GetSharedSegmentAsync(prefix + "/50", Start);
+        var next = gateway.GetSharedSegmentAsync(prefix + "/51", Start);
+        try
+        {
+            await gateway.GetSharedSegmentAsync(prefix + "/52", Ready);
+            Assert.Same(seek, gateway.GetSharedSegmentAsync(prefix + "/50", Start));
+            Assert.Same(next, gateway.GetSharedSegmentAsync(prefix + "/51", Start));
+            Assert.Equal(2, calls);
+        }
+        finally
+        {
+            pending.SetResult(delivered);
+            await Task.WhenAll(seek, next);
+        }
+    }
+
     [Fact]
     public async Task SharedSegments_UniqueUrls_AreCountBounded()
     {

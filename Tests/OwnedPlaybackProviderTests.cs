@@ -148,6 +148,7 @@ public sealed class OwnedPlaybackProviderTests : IDisposable
         Assert.True(picked.SupportsDirectPlay);
         Assert.False(picked.SupportsTranscoding);
         Assert.Contains("chosen.example", picked.Path);
+        Assert.True(picked.AnalyzeDurationMs is > 0 and <= FastStartTuning.MaxAnalyzeDurationMs);
         Assert.Contains("mediaSourceId=main", picked.Path);
     }
 

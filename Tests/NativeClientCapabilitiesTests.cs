@@ -8,6 +8,18 @@ namespace Jellyfin.Plugin.Federation.Tests;
 public class NativeClientCapabilitiesTests
 {
     [Fact]
+    public void MoonfinSessionWithoutRepeatedHeadersSkipsBrowserProbeUnlessOriginPresent()
+    {
+        var request = new DefaultHttpContext().Request;
+        request.Headers.UserAgent = "Mozilla/5.0 (compatible; Moonfin/3.2.0)";
+        var info = new AuthorizationInfo { Client = "Moonfin for Android TV", Device = "Fire TV" };
+        Assert.True(FederationRemoteTranscodeFilter.IsBrowser(request));
+        Assert.False(FederationRemoteTranscodeFilter.IsBrowser(request, info));
+        request.Headers.Origin = "https://media.example.com";
+        Assert.True(FederationRemoteTranscodeFilter.IsBrowser(request, info));
+    }
+
+    [Fact]
     public void Identify_UsesSessionThenStandardHeadersWithoutReturningToken()
     {
         var context = new DefaultHttpContext();

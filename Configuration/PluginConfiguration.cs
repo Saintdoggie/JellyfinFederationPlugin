@@ -77,6 +77,9 @@ namespace Jellyfin.Plugin.Federation.Configuration
         /// </summary>
         public bool FastStartProbing { get; set; } = true;
 
+        /// <summary>Use a shorter probe for indexed video files, including network mounts.</summary>
+        public bool ShortVideoProbes { get; set; }
+
         /// <summary>Temporary proxy playback memory, in MiB across all viewers. Zero disables it.</summary>
         public int PlaybackCacheMiB { get; set; }
 

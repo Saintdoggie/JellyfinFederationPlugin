@@ -332,7 +332,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 if (fresh != null)
                 {
                     handoff = fresh;
-                    (fetched, status) = await FetchAsync(handoff, playlist, relayPrefix, context.HttpContext.RequestAborted).ConfigureAwait(false);
+                    (fetched, status) = await FetchAsync(handoff, playlist, relayPrefix, context.HttpContext.RequestAborted, startDeadline).ConfigureAwait(false);
                     if (handoff.Viewer.Denied(context, afterWait: true)) return;
                     if (fetched != null)
                     {
@@ -783,7 +783,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 // Another copy than the request names: its grant is under that
                 // copy's own id, or under the item's id when it is the default copy.
                 (grant, normalizedSourceId) = GrantFor(user.Id, item.Id, forced);
-                if (grant == null)
+                // Optional standby discovery runs after the master is ready.
+                // Only an actual failover may wait for a fresh source lookup.
+                if (grant == null && reserve)
                 {
                     await _mediaSources.GetPlaybackMediaSources(item, user, false, false, context.HttpContext.RequestAborted).ConfigureAwait(false);
                     (grant, normalizedSourceId) = GrantFor(user.Id, item.Id, forced);
@@ -821,10 +823,12 @@ namespace Jellyfin.Plugin.Federation.Services
             // but should not pull every video segment through the receiver. Only
             // send a home player through it if the owner is unreachable directly.
             var reachable = !playerSeesPeer || PlayerReach.CanOpenHandoff(peerBase, clientScheme, context.HttpContext.Connection.RemoteIpAddress);
-            if (playerSeesPeer && reachable && IsBrowser(request)
+            if (playerSeesPeer && reachable && IsBrowser(request, info)
                 && BrowserPlaybackHeaders.Origin(BrowserPlaybackHeaders.OwnOrigin() ?? $"{clientScheme}://{request.Host.Value}") is { } playerOrigin)
             {
-                reachable = await BrowserPlaybackHeaders.ConvertedProblemAsync(server, peerBase, playerOrigin, _logger).ConfigureAwait(false) == null;
+                var check = BrowserPlaybackHeaders.ConvertedProblemAsync(server, peerBase, playerOrigin, _logger);
+                if (!reserve && !check.IsCompletedSuccessfully) return null;
+                reachable = await check.ConfigureAwait(false) == null;
             }
 
             var viaLink = !reachable && _directLinks?.IsConnected(server.Id) == true
@@ -1177,10 +1181,10 @@ namespace Jellyfin.Plugin.Federation.Services
         /// A web player (jellyfin-web, also inside the mobile apps), which enforces
         /// CORS and the page's security headers; native players do not.
         /// </summary>
-        internal static bool IsBrowser(HttpRequest request)
+        internal static bool IsBrowser(HttpRequest request, AuthorizationInfo? info = null)
             => request.Headers.Origin.Count > 0
                 || (request.Headers.UserAgent.ToString().StartsWith("Mozilla/", StringComparison.Ordinal)
-                    && !NativeClientCapabilities.IsMoonfinNativeAgent(request, NativeClientCapabilities.Identify(request, null).Client));
+                    && !NativeClientCapabilities.IsMoonfinNativeAgent(request, NativeClientCapabilities.Identify(request, info).Client));
 
         /// <summary>
         /// The source a request addresses: the item's own id is the primary source

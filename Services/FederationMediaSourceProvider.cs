@@ -712,7 +712,7 @@ namespace Jellyfin.Plugin.Federation.Services
                         playable.Select(p => (p.Server, p.Src.Priority, p.Remote)).ToList(),
                         localUserId,
                         authorization?.DeviceId,
-                        SourceCandidateFactory.Device(nativeIdentity.Client, nativeIdentity.Device, IsBrowserRequest()),
+                        SourceCandidateFactory.Device(nativeIdentity.Client, nativeIdentity.Device, IsBrowserRequest(authorization)),
                         fits)
                     : null;
                 // A preference can only break a tie among live, authorized copies
@@ -1380,6 +1380,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
                 }
 
+                FastStartTuning.TuneSources(item, sources, federated: true);
+
                 if (profile != null)
                 {
                     if (sources.Count == 0)
@@ -1556,8 +1558,8 @@ namespace Jellyfin.Plugin.Federation.Services
         internal static bool IsPeerDirect(RemoteServer? server)
             => server is { StreamingMode: StreamingMode.Direct, Kind: ServerKind.Jellyfin };
 
-        private bool IsBrowserRequest()
-            => _httpContextAccessor.HttpContext?.Request is { } request && FederationRemoteTranscodeFilter.IsBrowser(request);
+        private bool IsBrowserRequest(AuthorizationInfo? info)
+            => _httpContextAccessor.HttpContext?.Request is { } request && FederationRemoteTranscodeFilter.IsBrowser(request, info);
 
         /// <summary>
         /// Ranks live sources for the viewer who asked: the same scorer as the

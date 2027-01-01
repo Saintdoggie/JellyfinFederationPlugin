@@ -26,8 +26,8 @@ namespace Jellyfin.Plugin.Federation.Services
     /// An item's own (static) media source is built by Jellyfin from the item and has
     /// no hook of its own, and Jellyfin always makes it the default source, so the
     /// only place to influence it is where the manager hands sources out. Everything
-    /// is forwarded untouched; only <c>AnalyzeDurationMs</c> is filled in, and only for
-    /// federated items. A failure while tuning never fails the call.
+    /// is forwarded untouched; only <c>AnalyzeDurationMs</c> is filled in, for peer streams
+    /// and optionally for indexed video files. A failure while tuning never fails the call.
     /// </remarks>
     public sealed class FederationMediaSourceManager : IMediaSourceManager
     {

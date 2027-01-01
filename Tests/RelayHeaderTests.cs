@@ -92,7 +92,9 @@ public sealed class RelayHeaderTests : IDisposable
 
     [Theory]
     [InlineData("bytes=15-19", false, 4)]
-    [InlineData("bytes=0-", false, 30)]
+    [InlineData("bytes=0-", false, 4)]
+    [InlineData("bytes=0-", true, 30)]
+    [InlineData("bytes=-10", false, 30)]
     [InlineData("bytes=15-19", true, 30)]
     public async Task OnlyInitialUnconditionalSeekGetsTheShortHeaderDeadline(string range, bool conditional, int seconds)
     {

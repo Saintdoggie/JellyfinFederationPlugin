@@ -1424,6 +1424,8 @@
                             <p class="fieldDescription" data-basic>Viewers can see who hosts the video and hide the label in their browser.</p>
                             <label class="fed-check-label" data-basic><input type="checkbox" id="fedChkFastStart" class="emby-checkbox fed-check" /> Start friends' titles faster</label>
                             <p class="fieldDescription" data-basic>Reads less data before the first frame. Turn this off if a title won’t start.</p>
+                            <label class="fed-check-label"><input type="checkbox" id="fedChkShortVideoProbes" class="emby-checkbox fed-check" /> Shorten video probes on network drives and friend streams</label>
+                            <p class="fieldDescription">With faster starts enabled, limit analysis to 1.5 seconds of video for indexed H.264 and HEVC MKV or MP4 files, including local files. Turn this off if audio or subtitles are missing.</p>
                             <div class="fed-subcard" data-fed-save="playback-cache">
                                 <h4 class="fed-subhead">Playback cache</h4>
                                 <label class="inputLabel" for="fedPlaybackCacheBudget">Temporary memory for all viewers</label>
@@ -10652,6 +10654,7 @@
                             q('#fedChkSmartSourceSelection').checked = currentConfig.SmartSourceSelection === true;
                             q('#fedChkAdaptiveLadder').checked = currentConfig.AdaptiveQualityLadder === true;
                             q('#fedChkFastStart').checked = currentConfig.FastStartProbing !== false;
+                            q('#fedChkShortVideoProbes').checked = currentConfig.ShortVideoProbes === true;
                             setCloudBadgeToggle(currentConfig.ShowFederatedCloudBadges === true);
                             q('#fedChkFriendsOfFriends').checked = currentConfig.AllowFriendsOfFriends === true;
                             q('#fedTxtDedupIds').value = (currentConfig.DedupProviderIds || ['imdb', 'tmdb', 'tvdb']).join(',');
@@ -10848,6 +10851,7 @@
                             SmartSourceSelection: q('#fedChkSmartSourceSelection').checked,
                             AdaptiveQualityLadder: q('#fedChkAdaptiveLadder').checked,
                             FastStartProbing: q('#fedChkFastStart').checked,
+                            ShortVideoProbes: q('#fedChkShortVideoProbes').checked,
                             ShowFederatedCloudBadges: q('#fedChkCloudBadge').checked,
                             DedupProviderIds: q('#fedTxtDedupIds').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean),
                             AutoProvisionLibraries: q('#fedChkAutoProvision').checked,
