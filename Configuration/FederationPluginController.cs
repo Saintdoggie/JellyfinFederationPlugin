@@ -4195,6 +4195,44 @@ namespace Jellyfin.Plugin.Federation.Api
             if (!download && !audio && appliedCap is not > 0 && mediaSourceId == null
                 && CheckPlaybackCacheOwner(limited, itemGuid, token, limitRemoteUserId, out cacheOwner) is int failure)
                 return StatusCode(failure);
+            // Only an admin-installed node can opt in. All existing grants,
+            // limits and edition checks run first. Keep every linked route
+            // and all conversion, download and proxy traffic on its normal path.
+            if (Plugin.Instance?.Configuration.UseOriginalVideoNode == true
+                && !download && !audio && appliedCap is not > 0 && maxHeight == 0 && cacheOwner == null
+                && limited != null && _limits != null && OriginalDelivery.Allowed(limited)
+                && (string.IsNullOrEmpty(mediaSourceId) || (Guid.TryParse(mediaSourceId, out var selectedFile) && selectedFile == itemGuid))
+                && Guid.TryParse(limitRemoteUserId, out var directViewer) && directViewer != Guid.Empty
+                && OriginalDelivery.Resolve(HttpContext) is { } node
+                && OriginalDelivery.PlayerRequest(Request)
+                && _libraryManager.GetItemById(itemGuid) is MediaBrowser.Controller.Entities.Video video
+                && video.Id == itemGuid && video.Path is { Length: > 0 } originalPath
+                && video.Size is > 0 && FederationLibraryManager.GetFederationKey(video) == null)
+            {
+                var proof = new FriendPrivacyLease(limited);
+                var size = video.Size.Value;
+                var fileDate = video.DateModified;
+                var announced = false;
+                var pairing = BorrowedViewer.Link(limited);
+                bool Current() => Plugin.Instance?.Configuration.UseOriginalVideoNode == true
+                    && proof.Current() && OriginalDelivery.Allowed(limited) && Authorized()
+                    && _libraryManager.GetItemById(itemGuid) is { } file && file.Id == itemGuid
+                    && file.Path == originalPath && file.Size == size && file.DateModified == fileDate;
+                void Count(long bytes)
+                {
+                    _limits.Reserve(limited.FederationId, bytes, 0);
+                    if (!announced && _remoteViewers != null && Plugin.Instance?.Configuration.ShowFriendsViewers == true)
+                    {
+                        announced = true;
+                        _remoteViewers.OriginalOpened(pairing, BorrowedViewer.Proof(token, itemGuid, directViewer), itemGuid, directViewer);
+                    }
+                }
+
+                if (await OriginalDelivery.TryAsync(HttpContext, node, originalPath, size, Current, Count, _logger).ConfigureAwait(false))
+                    return new EmptyResult();
+                if (!Current()) return StatusCode(StatusCodes.Status403Forbidden);
+            }
+
             var internalRelayKey = await _friends.GetOrCreateInternalRelayApiKeyAsync().ConfigureAwait(false);
             try { if (cacheOwner != null && !cacheOwner.Authorized()) return StatusCode(403); }
             catch (PlaybackCache.RevokedException revoked) { return StatusCode(revoked.Status); }
@@ -7778,6 +7816,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 config.FastStartProbing,
                 config.ShortVideoProbes,
                 config.ShortHlsSegments,
+                config.UseOriginalVideoNode,
                 config.EnableAdaptivePlayback,
                 config.UseSingleUpgrade,
                 config.PreferHigherQualityRemotes,

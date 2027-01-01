@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "2.8.1.0",
+        "changelog": "Optional delivery of authorized original video from a trusted media node. Requires a separately installed local integration and explicit opt-in. Limits, linked playback, downloads and conversions stay on the regular path.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2027-01-01T22:49:24Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/2.8.1/Jellyfin.Federation.zip",
+        "checksum": "88e819ccf1dbe4815d75e84f5c9df9c0"
+      },
+      {
         "version": "2.8.0.0",
         "changelog": "Faster automatic TV playback with matching copies, client bitrate handling, compressed HLS playlists and resume-aware prefetch. Eligible conversions can use two-second segments. Update both servers for all improvements.",
         "targetAbi": "12.0.0.0",

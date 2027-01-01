@@ -83,6 +83,9 @@ namespace Jellyfin.Plugin.Federation.Configuration
         /// <summary>Use two-second HLS segments for eligible video conversions when the player has no preference.</summary>
         public bool ShortHlsSegments { get; set; } = true;
 
+        /// <summary>Allow a separately installed trusted node to deliver eligible original video ranges.</summary>
+        public bool UseOriginalVideoNode { get; set; }
+
         /// <summary>Temporary proxy playback memory, in MiB across all viewers. Zero disables it.</summary>
         public int PlaybackCacheMiB { get; set; }
 

@@ -2,6 +2,12 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 2.8.1 · Optional original file delivery
+
+- [x] Keep delivery opt-in, restrict requests and endpoints, and retain active transfer permission checks. Test both fallback and live revocation in a disposable two-server setup with a private test node.
+- [x] Document the trust boundary, lease requirements and unsupported routes for add-in authors.
+- [ ] Verify more native player and reverse-proxy combinations. The standard release has no node implementation or public listener.
+
 ## 2.8.0 · Automatic starts, selected audio and HLS
 
 - [x] Exercise automatic TV negotiation and explicit track selection with either owner delayed. Retain permission checks, byte-range identity, edition and audio matching.
