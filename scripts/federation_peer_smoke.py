@@ -385,6 +385,18 @@ def smoke():
         qa.request(base, f'/Plugins/Federation/Servers/{friend}', admin, server, expected=400, method='PUT')
         server = next(s for s in qa.request(base, '/Plugins/Federation/Servers', admin) if s['Id'] == friend)
         qa.check(server['WanCapMode'] == old_cap, 'Invalid WAN enum mutated stored state')
+        config_url = '/Plugins/Federation/Configuration'
+        before_limit = qa.request(base, config_url, admin)
+        qa.check(before_limit.get('LimitH264Conversions') is False, 'H.264 conversion limit must default off')
+        for enabled in (True, False):
+            settings = qa.request(base, config_url, admin)
+            settings['LimitH264Conversions'] = enabled
+            qa.request(base, config_url, admin, settings)
+            after = qa.request(base, config_url, admin)
+            qa.check(after.get('LimitH264Conversions') is enabled
+                     and after.get('ShortHlsSegments') == before_limit.get('ShortHlsSegments'),
+                     'H.264 limit did not round-trip independently')
+        print('PEER PASS: optional H.264 conversion ceiling round-trips without changing segment preferences', flush=True)
         print('PEER PASS: sparse updates preserve configuration, consent and limits; invalid WAN enum is atomic', flush=True)
         stage = 'Direct/Proxy admin/viewer streams'
         def path_only(url):

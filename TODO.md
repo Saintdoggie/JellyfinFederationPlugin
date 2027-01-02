@@ -2,6 +2,13 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 2.8.3 · Startup and optional H.264 limits
+
+- [x] Keep availability and sharing checks active while postponing first-sync bandwidth transfers. Recheck the current peer and playback state before sampling.
+- [x] Bound only confirmed video conversions when the local administrator opts in. Respect smaller limits, explicit durations, audio-only remuxes, live streams, originals and downloads.
+- [x] Measure a generated 4K Main 10 PQ clip in the Android TV client. Verify the encoder, transfer size and playback progression.
+- [ ] Check hardware decoders and additional receiver and owner combinations on physical devices.
+
 ## 2.8.2 · Repeated TV starts
 
 - [x] Compare cached equivalent Direct owners again at play time. Preserve edition, grant, exact version, track and seek constraints.

@@ -10,7 +10,7 @@ their titles in your own libraries without copying the files. A reachable Direct
 This is NOT true federation: it does not connect you to unknown public Jellyfin servers. You only
 connect with servers whose admins you send a friend request to (or accept one from).
 
-Current release: **2.8.2** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
+Current release: **2.8.3** for Jellyfin 12. [Download the release](https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/latest) or [install through Jellyfin](#installation).
 
 ## Faster video starts
 
@@ -23,7 +23,15 @@ If an owner grants play but the metadata request still has no response after 650
 * **Automatic playback.** A native client that asks for direct play and conversion together can start with a ready, authorized owner while another copy is still connecting. The plugin checks the device profile and the selected sound track. A named version stays pinned. Switching for a time-based resume requires matching file and timeline evidence. A byte offset always belongs to the negotiated file.
 * **Connection speed.** If a TV requests a lower bitrate than the original and conversion is available, the server can offer HLS within that budget. A compatible original can still play directly. Supported Moonfin Android players using a local HTTP address can follow a safe upgrade to a public HTTPS owner.
 * **Playlists.** Compatible players and updated owners can use gzip for HLS playlists. The receiver can reuse a playlist request already in progress. For a known VOD resume, it can start the requested transport-stream segment instead of asking for the beginning of the title.
-* **Conversions.** Advanced settings includes **Start converted video with shorter segments**. Eligible local and federated conversions normally use two seconds. An automatic start at up to 3 Mbps can use one second for a video up to an hour long. A duration specified by the player wins. Disable this option if frequent segment requests make a connection less reliable.
+* **Conversions.** Advanced settings includes **Start converted video with shorter segments**. Eligible local and federated conversions normally use two seconds. For a video up to an hour long, automatic starts at up to 3 Mbps and eligible starts with the H.264 limit enabled can use one-second segments. A duration specified by the player wins. Disable this option if frequent segment requests make a connection less reliable.
+
+### Optional limit for H.264 conversions
+
+Enable **Limit H.264 video conversions to 1080p and 8 Mbps** in Advanced settings on the server that encodes the video. This is off by default. It applies to eligible HLS requests when Jellyfin already needs to convert video. It keeps a smaller player budget and does not force a direct original or a video stream copy through an encoder. Audio requires additional bandwidth. For example, a player setting of 2 Mbps is still appropriate on a link that can only carry 4 Mbps.
+
+An 8 Mbps limit can reduce the time needed to receive the first segment when a TV advertises a very high default rate. Higher-quality encodes are possible with the setting off. Test with your own titles and players. A video sent directly to the TV still needs enough bandwidth for its original bitrate.
+
+During startup, Federation holds large bandwidth samples for 45 seconds while checking library access and refreshing titles. The existing startup task then checks eligible peers in sequence. Active playback keeps priority and interrupted measurements stay due for a later idle refresh.
 
 The owner can share two in-progress HLS segments across retries. Each slot is limited to 1/64 of the runtime memory budget, up to 96 MiB. The retry cache writes nothing to disk. The optional receiver playback cache and Jellyfin's transcode files have separate limits.
 
@@ -235,7 +243,7 @@ Open **Settings → Advanced** to search all settings.
 
 ## Requirements
 
-- Jellyfin 12.x for the current release (2.8.2, built for .NET 10).
+- Jellyfin 12.x for the current release (2.8.3, built for .NET 10).
 - Jellyfin 10.11.x: use 0.0.135 (the last 10.11 build). The 12.x plugin cannot load on 10.11.
 - Use a server address your friends can reach, or [pair by code](docs/PAIRING.md) on supported Linux servers. Pairing requires outbound UDP, QUIC and ML-KEM support on both sides. Some routers prevent a direct server link.
 
@@ -245,7 +253,7 @@ Open **Settings → Advanced** to search all settings.
    `https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/manifest.json`
 2. Install the **Jellyfin Federation** plugin from the catalog.
 3. Restart Jellyfin, then open Dashboard → Plugins → Federation.
-4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-2.8.2.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
+4. Only if you use Plex, install **Jellyfin Federation Plex** at the same version. If you already use a manual add-in, update it with `Jellyfin.Plugin.Federation.Plex-2.8.3.zip` from the same release and follow [the manual guide](Plex/INSTALL.md). Choose one installation method.
 
 Existing friend connections and settings are kept when you update. Plex settings and cached titles
 are also retained while the add-in is absent, but those sources cannot refresh or play until it is installed.

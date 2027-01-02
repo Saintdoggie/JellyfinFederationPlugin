@@ -5,9 +5,9 @@
   "overview": "The Jellyfin Federation Plugin allows you to create a unified media library by aggregating content from multiple remote Jellyfin servers. Stream content from any server without file synchronization.",
   "owner": "Angablade",
   "category": "General",
-  "version": "2.8.2.0",
-  "changelog": "Faster repeat TV playback when a matching owner becomes slow, recovery from stalled metadata reads, and playback priority over background bandwidth tests. Short automatic video starts at up to 3 Mbps can use one-second HLS segments.",
+  "version": "2.8.3.0",
+  "changelog": "Startup no longer competes with large bandwidth samples. An optional 1080p and 8 Mbps H.264 ceiling helps TV conversions on constrained links. Smaller player limits remain in effect, and originals are unchanged.",
   "targetAbi": "12.0.0.0",
-  "timestamp": "2027-01-01T23:53:25Z",
+  "timestamp": "2027-01-02T01:10:40Z",
   "imageUrl": "https://raw.githubusercontent.com/Saintdoggie/JellyfinFederationPlugin/master/logo.png"
 }

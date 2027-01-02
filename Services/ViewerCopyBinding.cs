@@ -337,7 +337,8 @@ namespace Jellyfin.Plugin.Federation.Services
                     if (Plugin.Instance?.Configuration.ShortHlsSegments == true && response.MediaSources != null)
                     {
                         foreach (var source in response.MediaSources)
-                            HlsStartup.TryTune(video, source, NativePlaybackRequest.Get(context.HttpContext));
+                            HlsStartup.TryTune(video, source, NativePlaybackRequest.Get(context.HttpContext),
+                                Plugin.Instance.Configuration.LimitH264Conversions);
                     }
                 }
                 NativeClientPlaybackPath.Rewrite(context.HttpContext.Request, response.MediaSources,

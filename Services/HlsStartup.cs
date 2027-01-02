@@ -12,7 +12,7 @@ namespace Jellyfin.Plugin.Federation.Services;
 /// </summary>
 internal static class HlsStartup
 {
-    internal static bool TryTune(Guid itemId, MediaSourceInfo source, NativePlaybackRequest? request = null)
+    internal static bool TryTune(Guid itemId, MediaSourceInfo source, NativePlaybackRequest? request = null, bool limitH264 = false)
     {
         if (source.TranscodingUrl is not { Length: > 0 and <= 4096 } url
             || !source.SupportsTranscoding || source.SupportsDirectPlay
@@ -32,9 +32,12 @@ internal static class HlsStartup
         // Leave headroom for the owner's absolute address, scoped grant
         // and rendition parameters repeated on every line of a long VOD.
         // Keep the number of segments at or below the usual two-hour movie
-        // for players with a small, explicit bitrate limit. A resume, an
-        // unknown profile or a longer title retains the two-second cadence.
-        var seconds = request is { Automatic: true, Hls: true, Position: 0, MaxBits: > 0 and <= 3_000_000 }
+        // for a small player budget or an opted-in H.264 conversion.
+        // Preserve the longer cadence on resumes and on long titles.
+        var bounded = request?.MaxBits is > 0 and <= 3_000_000
+            || (limitH264 && H264ConversionLimit.Confirmed(new Microsoft.AspNetCore.Http.QueryCollection(
+                query.ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase))));
+        var seconds = bounded && request is { Automatic: true, Hls: true, Position: 0 }
             && source.RunTimeTicks.Value <= TimeSpan.TicksPerHour ? 1 : 2;
         var segments = source.RunTimeTicks.Value / (seconds * TimeSpan.TicksPerSecond) + 2;
         if (segments * (Encoding.UTF8.GetByteCount(url) + 640L) > HlsPlaylistTransfer.MaxBytes) return false;

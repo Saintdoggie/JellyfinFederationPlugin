@@ -83,6 +83,9 @@ namespace Jellyfin.Plugin.Federation.Configuration
         /// <summary>Use short HLS segments for eligible video conversions when the player has no preference.</summary>
         public bool ShortHlsSegments { get; set; } = true;
 
+        /// <summary>Limit confirmed local H.264 HLS conversions to 1080p and 8 Mbps video.</summary>
+        public bool LimitH264Conversions { get; set; }
+
         /// <summary>Allow a separately installed trusted node to deliver eligible original video ranges.</summary>
         public bool UseOriginalVideoNode { get; set; }
 

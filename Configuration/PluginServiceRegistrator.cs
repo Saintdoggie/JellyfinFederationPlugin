@@ -125,6 +125,8 @@ namespace Jellyfin.Plugin.Federation.Configuration
             serviceCollection.Configure<Microsoft.AspNetCore.Mvc.MvcOptions>(options => options.Filters.AddService<HlsPlaylistResultFilter>());
             serviceCollection.AddTransient<FederationRemoteTranscodeFilter>();
             serviceCollection.Configure<Microsoft.AspNetCore.Mvc.MvcOptions>(options => options.Filters.AddService<FederationRemoteTranscodeFilter>());
+            serviceCollection.AddSingleton<H264ConversionLimit>();
+            serviceCollection.Configure<Microsoft.AspNetCore.Mvc.MvcOptions>(options => options.Filters.AddService<H264ConversionLimit>());
             serviceCollection.AddTransient<FederationDeviceDownloadFilter>();
             serviceCollection.Configure<Microsoft.AspNetCore.Mvc.MvcOptions>(options => options.Filters.AddService<FederationDeviceDownloadFilter>());
             serviceCollection.AddTransient<FederationCanDownloadFilter>();

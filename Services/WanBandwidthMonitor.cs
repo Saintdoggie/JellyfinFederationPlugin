@@ -62,6 +62,23 @@ namespace Jellyfin.Plugin.Federation.Services
         private static readonly TimeSpan LinkMeasurementRetryInterval = TimeSpan.FromMinutes(30);
 
         internal PlaybackTrafficPriority Playback { get; } = new();
+        internal StartupMeasurements Startup { get; } = new();
+
+        // Continue on the existing startup task after the initial sync.
+        // Resolve current settings at use time and avoid saturating the
+        // server's uplink with simultaneous first measurements.
+        internal async Task ResumeStartupMeasurementsAsync(Func<string, RemoteServer?> find, CancellationToken token)
+        {
+            foreach (var id in await Startup.TakeAsync(token).ConfigureAwait(false))
+            {
+                token.ThrowIfCancellationRequested();
+                if (find(id) is not { Enabled: true } server || server.Id != id
+                    || FederationItemPersistenceService.AvailabilityOverride?.IsOffline(id) == true) continue;
+                await RefreshIfDueAsync(server, token).ConfigureAwait(false);
+                if (find(id) is not { Enabled: true } current || current.Id != id) continue;
+                await MeasureLinkIfDueAsync(current, token).ConfigureAwait(false);
+            }
+        }
 
         private readonly ILogger<WanBandwidthMonitor> _logger;
         private readonly IRemoteServerClientFactory _clientFactory;
@@ -168,6 +185,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 return;
             }
 
+            if (Startup.Defer(server.Id)) return;
             using var probe = Playback.Begin(cancellationToken);
             if (probe == null) return;
             cancellationToken = probe.Token;
@@ -405,6 +423,7 @@ namespace Jellyfin.Plugin.Federation.Services
                 return;
             }
 
+            var deferred = false;
             try
             {
                 // A DNS failure (null) must not wipe a confirmed WAN/LAN answer.
@@ -433,6 +452,11 @@ namespace Jellyfin.Plugin.Federation.Services
                         var recentLink = info.LinkMbps is > 0 && DateTime.UtcNow - info.LinkSampledUtc < SampleReuseWindow
                             ? info.LinkMbps
                             : null;
+                        if (recentLink == null && Startup.Defer(server.Id))
+                        {
+                            deferred = true;
+                            return;
+                        }
                         var measured = recentLink
                             ?? await client.MeasureBandwidthMbpsAsync(cancellationToken, FindSampleVideoId(server)).ConfigureAwait(false);
                         if (cancellationToken.IsCancellationRequested) return;
@@ -475,7 +499,7 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 // Backs off on failure too, so a server that is briefly unreachable
                 // doesn't get hammered with a probe attempt on every sync cycle.
-                if (!cancellationToken.IsCancellationRequested) info.LastChecked = DateTime.UtcNow;
+                if (!deferred && !cancellationToken.IsCancellationRequested) info.LastChecked = DateTime.UtcNow;
                 Interlocked.Exchange(ref info.Refreshing, 0);
             }
         }

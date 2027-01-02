@@ -7819,6 +7819,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 config.FastStartProbing,
                 config.ShortVideoProbes,
                 config.ShortHlsSegments,
+                config.LimitH264Conversions,
                 config.UseOriginalVideoNode,
                 config.EnableAdaptivePlayback,
                 config.UseSingleUpgrade,

@@ -1426,8 +1426,10 @@
                             <p class="fieldDescription" data-basic>Reads less data before the first frame. Turn this off if a title won’t start.</p>
                             <label class="fed-check-label"><input type="checkbox" id="fedChkShortVideoProbes" class="emby-checkbox fed-check" /> Shorten video probes on network drives and friend streams</label>
                             <p class="fieldDescription">With faster starts enabled, limit analysis to 1.5 seconds of video for indexed H.264 and HEVC MKV or MP4 files, including local files. Turn this off if audio or subtitles are missing.</p>
+                            <label class="fed-check-label"><input type="checkbox" id="fedChkLimitH264" class="emby-checkbox fed-check" /> Limit H.264 video conversions to 1080p and 8 Mbps</label>
+                            <p class="fieldDescription">Applies on this server when Jellyfin already needs to convert video for HLS. A lower player limit still wins. Audio is additional. Originals and video stream copies stay unchanged. Leave off to keep Jellyfin's normal limits.</p>
                             <label class="fed-check-label"><input type="checkbox" id="fedChkShortHls" class="emby-checkbox fed-check" /> Start converted video with shorter segments</label>
-                            <p class="fieldDescription">Use two-second HLS segments for eligible local and friend video conversions. An automatic start at up to 3 Mbps can use one second for a video up to an hour long. This preserves the player's requested duration, original files and remuxes. Turn it off if frequent segment requests slow your connection.</p>
+                            <p class="fieldDescription">Use two-second HLS segments for eligible local and friend video conversions. For videos up to one hour, automatic starts at up to 3 Mbps or with the H.264 conversion limit enabled can use one second. This preserves the player's requested duration, original files and remuxes. Turn it off if frequent segment requests slow your connection.</p>
                             <label class="fed-check-label"><input type="checkbox" id="fedChkVideoNode" class="emby-checkbox fed-check" /> Let a trusted node stream originals to friends</label>
                             <p class="fieldDescription">Requires a separately installed delivery service with the same files. The node receives the requested file path and range, and the player connects to it directly. Leave this off unless you administer that node.</p>
                             <div class="fed-subcard" data-fed-save="playback-cache">
@@ -10659,6 +10661,7 @@
                             q('#fedChkAdaptiveLadder').checked = currentConfig.AdaptiveQualityLadder === true;
                             q('#fedChkFastStart').checked = currentConfig.FastStartProbing !== false;
                             q('#fedChkShortVideoProbes').checked = currentConfig.ShortVideoProbes === true;
+                            q('#fedChkLimitH264').checked = currentConfig.LimitH264Conversions === true;
                             q('#fedChkShortHls').checked = currentConfig.ShortHlsSegments !== false;
                             q('#fedChkVideoNode').checked = currentConfig.UseOriginalVideoNode === true;
                             setCloudBadgeToggle(currentConfig.ShowFederatedCloudBadges === true);
@@ -10858,6 +10861,7 @@
                             AdaptiveQualityLadder: q('#fedChkAdaptiveLadder').checked,
                             FastStartProbing: q('#fedChkFastStart').checked,
                             ShortVideoProbes: q('#fedChkShortVideoProbes').checked,
+                            LimitH264Conversions: q('#fedChkLimitH264').checked,
                             ShortHlsSegments: q('#fedChkShortHls').checked,
                             UseOriginalVideoNode: q('#fedChkVideoNode').checked,
                             ShowFederatedCloudBadges: q('#fedChkCloudBadge').checked,

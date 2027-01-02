@@ -166,6 +166,7 @@ namespace Jellyfin.Plugin.Federation
                 _federationManager.Initialize(cachePath);
                 var schedulePath = Path.Combine(Plugin.Instance?.DataFolderPath ?? Path.GetDirectoryName(cachePath) ?? Path.GetTempPath(), "federation-availability.json");
                 _availabilitySchedule.Initialize(schedulePath);
+                _bandwidthMonitor.Startup.Begin();
                 _bandwidthMonitor.InitializeHistory(Path.Combine(Path.GetDirectoryName(schedulePath) ?? Path.GetTempPath(), "federation-link-speeds.json"));
                 _availability.RestorePersistedReachability();
 
@@ -300,6 +301,8 @@ namespace Jellyfin.Plugin.Federation
                         {
                             _logger.LogWarning("[Federation] Startup sync completed with issues: {Message}", result.Message);
                         }
+                        await _bandwidthMonitor.ResumeStartupMeasurementsAsync(
+                            id => _federationManager.GetServer(id), shutdownToken).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException)
                     {
