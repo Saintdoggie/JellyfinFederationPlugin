@@ -4195,6 +4195,8 @@ namespace Jellyfin.Plugin.Federation.Api
             if (!download && !audio && appliedCap is not > 0 && mediaSourceId == null
                 && CheckPlaybackCacheOwner(limited, itemGuid, token, limitRemoteUserId, out cacheOwner) is int failure)
                 return StatusCode(failure);
+            if (!download && !audio && cacheOwner == null && !string.IsNullOrEmpty(limitRemoteUserId))
+                _bandwidthMonitor?.Playback.Playing();
             // Only an admin-installed node can opt in. All existing grants,
             // limits and edition checks run first. Keep every linked route
             // and all conversion, download and proxy traffic on its normal path.
@@ -5535,6 +5537,7 @@ namespace Jellyfin.Plugin.Federation.Api
                 return await LinkedItemAsync(caller, RequestingRemoteUserId(), itemGuid, true, cancellationToken).ConfigureAwait(false);
             }
 
+            if (!string.IsNullOrEmpty(RequestingRemoteUserId())) _bandwidthMonitor?.Playback.Playing();
             var userId = ResolveInternalQueryUserId();
             if (userId == null)
             {

@@ -391,8 +391,17 @@ namespace Jellyfin.Plugin.Federation.Services
                 void Start(int c)
                 {
                     var (_, src, server, _) = candidates[c];
-                    fetchTasks[c] = FetchRemoteSourceAsync(server, src, localUserId, playPathCts.Token, cues);
                     pathTasks[c] = BuildPlaybackPathAsync(server, src, entry.ItemType, localUserId, playPathCts.Token, snapshots[c].Issuer);
+                    // One additional read can rescue a stalled metadata connection
+                    // after the exact same owner has granted this viewer the item.
+                    bool Granted() => pathTasks[c].IsCompletedSuccessfully && pathTasks[c].Result is { } path
+                        && PeerPlaybackGrants.TokenFromDirectPath(path) != null
+                        && Current(c, _federationManager.Cache.GetEntryByKey(entry.Key)?.GetSourcesSnapshot());
+                    var check = automatic && profile != null && pin == null && item is Video && localUserId.HasValue
+                        && IsPeerDirect(server) && !server.IsThroughLink && !server.Paired && !server.Linked
+                        && src.LinkedRevision == null && !adaptive && context != null
+                        && HttpMethods.IsPost(context.Request.Method) && !context.Request.Headers.ContainsKey("Range");
+                    fetchTasks[c] = FetchRemoteSourceAsync(server, src, localUserId, playPathCts.Token, cues, check ? Granted : null);
                     waitedForPeer |= !fetchTasks[c].IsCompleted || !pathTasks[c].IsCompleted;
                 }
 
@@ -596,6 +605,37 @@ namespace Jellyfin.Plugin.Federation.Services
                 // snapshot. A late sibling may never re-enter this negotiation.
                 if (skipped == null) await batch.ConfigureAwait(false);
                 else _ = ObserveCanceledAlternatesAsync(batch);
+                // A warm, all-local lookup used to rank a newly stalled route as
+                // equal to a healthy one. Do one bounded comparison only for Auto
+                // starts, never for an exact version, byte range or time-based seek.
+                HashSet<string>? responsive = null;
+                if (!waitedForPeer && skipped == null && automatic && deviceAwareWanted && nativeStart
+                    && native is { Position: 0 } && profile != null && item is Video
+                    && failed == null && pin == null && anchor?.RecoveryIdentity != null
+                    && candidates.Count is >= 2 and <= CachedPlaybackRoutes.MaximumPeers
+                    && context != null && !context.Request.Headers.ContainsKey("Range")
+                    && candidates.All(c => IsPeerDirect(c.Server) && !c.Server.IsThroughLink && !c.Server.Linked
+                        && !c.Server.Paired && c.Src.LinkedRevision == null))
+                {
+                    var checks = new Dictionary<string, Func<CancellationToken, Task<bool>>>(StringComparer.Ordinal);
+                    for (var c = 0; c < candidates.Count; c++)
+                    {
+                        var (_, src, server, _) = candidates[c];
+                        var issuer = snapshots[c].Issuer;
+                        if (pathTasks[c].Result is not { } path || fetchTasks[c].Result is not [var file]
+                            || !issuer.Current() || !EditionIdentity.Automatic(src, file, true)
+                            || !HandoffStandby.MaySwitch(item.Id, requestedId, anchor, src)
+                            || !native.Compatible(anchor, src, file) || !PlayerReach.PlayerCanOpen(path, context.Connection.RemoteIpAddress)
+                            || PeerPlaybackGrants.TokenFromDirectPath(path) == null
+                            || _federationManager.GetClient(server.Id) is not { } peer) continue;
+                        checks.TryAdd(server.Id, token => peer.PlaybackRouteReadyAsync(issuer, token));
+                    }
+                    if (checks.Count == candidates.Count)
+                    {
+                        waitedForPeer = true;
+                        responsive = await CachedPlaybackRoutes.CompareAsync(checks, playPathCts.Token).ConfigureAwait(false);
+                    }
+                }
                 if (cancellationToken.IsCancellationRequested || context?.RequestAborted.IsCancellationRequested == true
                     || !playbackViewer.Allowed(waitedForPeer ? context : null)) return [];
                 var remoteResults = skipped == null ? fetchWhenAll.Result
@@ -857,6 +897,34 @@ namespace Jellyfin.Plugin.Federation.Services
                         var alternative = ordered[next];
                         ordered.RemoveAt(next);
                         ordered.Insert(0, alternative);
+                    }
+                }
+
+                if (responsive != null && ordered.Count > 1 && ordered[0].Automatic && !ordered[0].Distinguish
+                    && !responsive.Contains(ordered[0].Server.Id))
+                {
+                    var original = ordered[0];
+                    var cachedLimit = native!.MaxBits ?? long.MaxValue;
+                    var language = authorization?.User?.AudioLanguagePreference;
+                    bool CanStart(RemoteServer peer, MediaSourceInfo file, string path)
+                    {
+                        if (!native.Forced && FitsDirectStart(peer, file, path, profile!, cachedLimit, language)) return true;
+                        if (!userCanConvert || !native.Hls || !UsesRemoteTranscode(peer)) return false;
+                        // The same over-budget source must have a live owner
+                        // conversion grant before we let it replace the default.
+                        return native.Forced || native.NeedsLowerRate(SourceBitrate(file))
+                            || DevicePlayFit.Evaluate(profile!, file.Container, file.MediaStreams, language).Fit == PlayFit.Convert;
+                    }
+                    var next = ordered.FindIndex(p => p.Automatic && !p.Distinguish && responsive.Contains(p.Server.Id)
+                        && HandoffStandby.MaySwitch(item.Id, requestedId, original.Src, p.Src)
+                        && (SameSingleSound(original.Remote, p.Remote) || CachedPlaybackRoutes.SameTracks(original.Remote, p.Remote))
+                        && CanStart(p.Server, p.Remote, p.Path));
+                    if (next > 0)
+                    {
+                        var alternative = ordered[next];
+                        ordered.RemoveAt(next);
+                        ordered.Insert(0, alternative);
+                        _logger.LogDebug("[Federation] Preferred a responsive equivalent for a cached Auto start.");
                     }
                 }
 
@@ -1503,7 +1571,7 @@ namespace Jellyfin.Plugin.Federation.Services
         /// when the source is not currently viable, which removes it from Auto.
         /// </summary>
         private async Task<IReadOnlyList<MediaSourceInfo>> FetchRemoteSourceAsync(RemoteServer server, FederatedSource src, Guid? localUserId, CancellationToken cancellationToken,
-            ConcurrentDictionary<MediaSourceInfo, KeyframeData>? cues = null)
+            ConcurrentDictionary<MediaSourceInfo, KeyframeData>? cues = null, Func<bool>? authorizedLookup = null)
         {
             var external = _externalCatalogs.For(server);
             if (server.Kind == ServerKind.JellyfinAccount && external != null)
@@ -1590,7 +1658,8 @@ namespace Jellyfin.Plugin.Federation.Services
                 && src.LinkedRevision == null && localUserId.HasValue && FederationCueExtractor.Available
                 && (FederatedKeyframes.IsMatroska(src.Container) || (cues != null && src.Container == null));
             var info = await client.GetPlaybackWithCuesAsync(
-                src.RemoteItemId.ToString("N"), requestCues, cancellationToken, localUserId?.ToString("N")).ConfigureAwait(false);
+                src.RemoteItemId.ToString("N"), requestCues, cancellationToken, localUserId?.ToString("N"),
+                authorizedLookup: authorizedLookup).ConfigureAwait(false);
 
             var remotes = info?.MediaSources?.Where(source => source != null).ToArray() ?? Array.Empty<MediaSourceInfo>();
             if (cancellationToken.IsCancellationRequested) return [];

@@ -207,6 +207,8 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 if (session != null)
                 {
+                    if (kind != ViewerEvents.Stop && !isPaused && item != null)
+                        _federationManager.BandwidthMonitor?.Playback.Playing();
                     // Players don't expose their play session id; the Playback
                     // Info panel asks by session, so remember it here.
                     if (kind == ViewerEvents.Stop)

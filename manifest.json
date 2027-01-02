@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "2.8.2.0",
+        "changelog": "Faster repeat TV playback when a matching owner becomes slow, recovery from stalled metadata reads, and playback priority over background bandwidth tests. Short automatic video starts at up to 3 Mbps can use one-second HLS segments.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2027-01-01T23:53:25Z",
+        "sourceUrl": "https://github.com/Saintdoggie/JellyfinFederationPlugin/releases/download/2.8.2/Jellyfin.Federation.zip",
+        "checksum": "a334029bce9266da16f243d373bb54b2"
+      },
+      {
         "version": "2.8.1.0",
         "changelog": "Optional delivery of authorized original video from a trusted media node. Requires a separately installed local integration and explicit opt-in. Limits, linked playback, downloads and conversions stay on the regular path.",
         "targetAbi": "12.0.0.0",

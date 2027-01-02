@@ -12,7 +12,7 @@ namespace Jellyfin.Plugin.Federation.Services;
 /// </summary>
 internal static class HlsStartup
 {
-    internal static bool TryTune(Guid itemId, MediaSourceInfo source)
+    internal static bool TryTune(Guid itemId, MediaSourceInfo source, NativePlaybackRequest? request = null)
     {
         if (source.TranscodingUrl is not { Length: > 0 and <= 4096 } url
             || !source.SupportsTranscoding || source.SupportsDirectPlay
@@ -31,9 +31,14 @@ internal static class HlsStartup
 
         // Leave headroom for the owner's absolute address, scoped grant
         // and rendition parameters repeated on every line of a long VOD.
-        var segments = source.RunTimeTicks.Value / (2 * TimeSpan.TicksPerSecond) + 2;
+        // Keep the number of segments at or below the usual two-hour movie
+        // for players with a small, explicit bitrate limit. A resume, an
+        // unknown profile or a longer title retains the two-second cadence.
+        var seconds = request is { Automatic: true, Hls: true, Position: 0, MaxBits: > 0 and <= 3_000_000 }
+            && source.RunTimeTicks.Value <= TimeSpan.TicksPerHour ? 1 : 2;
+        var segments = source.RunTimeTicks.Value / (seconds * TimeSpan.TicksPerSecond) + 2;
         if (segments * (Encoding.UTF8.GetByteCount(url) + 640L) > HlsPlaylistTransfer.MaxBytes) return false;
-        source.TranscodingUrl = url + "&SegmentLength=2";
+        source.TranscodingUrl = url + (seconds == 1 ? "&SegmentLength=1" : "&SegmentLength=2");
         return true;
     }
 }

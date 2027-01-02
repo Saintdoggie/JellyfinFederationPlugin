@@ -301,6 +301,8 @@ test does not establish paid-playback policy for a claimed account.
 Use Linux with rootless Podman, Python 3, nsenter, tc netem and the Jellyfin 12.4 image. Run from the checkout with a trusted plugin archive. Each invocation creates three isolated servers, shares synthetic media through ordinary accounts, applies network shaping inside the test namespaces, then removes the containers and temporary media. Compare releases sequentially with identical parameters.
 
 ```sh
+python3 scripts/tv_wan.py /path/to/Jellyfin.Federation.zip --mode direct --link 70 12 --reverse-after-warm 3000 --trials 3
+python3 scripts/tv_wan.py /path/to/Jellyfin.Federation.zip --mode limited --link 70 12 --reverse-after-warm 3000 --trials 3
 python3 scripts/tv_wan.py /path/to/Jellyfin.Federation.zip --mode limited --link 70 12 --alternate-ms 3000 --segments 6 --trials 2
 python3 scripts/tv_wan.py /path/to/Jellyfin.Federation.zip --mode tracks --link 3000 12 --alternate-ms 70 --trials 1
 python3 scripts/tv_wan.py /path/to/Jellyfin.Federation.zip --mode resume --link 135 12 --trials 1
@@ -318,5 +320,7 @@ The two link numbers specify added owner egress delay in milliseconds and rate i
 | resume | HLS at 45.25 seconds, with the position removed from the subsequent master URL |
 
 Use `--long-video` with forced or resume for a silent, low-bitrate two-hour sample. Use `--no-gzip` to check an identity-only player. `--segments` controls how many sequential HLS requests to measure. Decode time includes receiving the first full segment or first MiB and decoding one frame with FFmpeg. `modeled_stall_s` estimates missed deadlines when playback begins with that first segment and no extra buffer. A resume gets credit for the remaining duration of its first segment. A real player may wait for a larger buffer.
+
+Use `--reverse-after-warm` to begin with two responsive copies, slow the second owner, then swap the delay onto the first. After the initial trial the command fails if Auto sends the player to the stalled owner. The link shaping applies only to the temporary owner containers. Leave both servers running for the full set of trials.
 
 The first trial of a new invocation exercises cold server caches. Later trials share the same servers. The client uses a Moonfin-style Android TV request and software decoding. It does not run the app, emulate Fire TV hardware, or measure physical screen latency. Process launch and fresh per-segment connection overhead count toward the results. Keep credentials, logs and media URLs private. VERSION, PROBE and RESULT lines report measurements.

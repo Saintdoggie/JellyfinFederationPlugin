@@ -61,6 +61,8 @@ namespace Jellyfin.Plugin.Federation.Services
         // After a failed sample, try again soon instead of waiting a whole day.
         private static readonly TimeSpan LinkMeasurementRetryInterval = TimeSpan.FromMinutes(30);
 
+        internal PlaybackTrafficPriority Playback { get; } = new();
+
         private readonly ILogger<WanBandwidthMonitor> _logger;
         private readonly IRemoteServerClientFactory _clientFactory;
         private readonly ExternalCatalogRegistry? _externalCatalogs;
@@ -166,6 +168,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 return;
             }
 
+            using var probe = Playback.Begin(cancellationToken);
+            if (probe == null) return;
+            cancellationToken = probe.Token;
             var info = _cache.GetOrAdd(server.Id, _ => new ServerNetworkInfo());
             if (DateTime.UtcNow < info.LinkNextDueUtc || Interlocked.Exchange(ref info.LinkMeasuring, 1) == 1)
             {
@@ -196,13 +201,16 @@ namespace Jellyfin.Plugin.Federation.Services
                     }
                 }
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
             catch (Exception ex)
             {
                 _logger.LogDebug(ex, "[Federation] Link-speed sample for {ServerName} failed", server.Name);
             }
             finally
             {
-                if (measured is > 0)
+                // Interrupted probes keep the last good estimate and remain
+                // due, so an idle sync can retry without recording a failure.
+                if (!cancellationToken.IsCancellationRequested && measured is > 0)
                 {
                     info.LinkMbps = measured;
                     info.LinkSampledUtc = DateTime.UtcNow;
@@ -212,7 +220,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     info.LinkNextDueUtc = DateTime.UtcNow + (_history?.NextDelay(server.Id, DateTime.UtcNow) ?? LinkMeasurementInterval);
                     _logger.LogInformation("[Federation] Link speed to {ServerName} measured at {Mbps:F1} Mbps", server.Name, measured.Value);
                 }
-                else
+                else if (!cancellationToken.IsCancellationRequested)
                 {
                     info.LinkNextDueUtc = DateTime.UtcNow + LinkMeasurementRetryInterval;
                 }
@@ -388,6 +396,9 @@ namespace Jellyfin.Plugin.Federation.Services
                 return;
             }
 
+            using var probe = Playback.Begin(cancellationToken);
+            if (probe == null) return;
+            cancellationToken = probe.Token;
             var info = _cache.GetOrAdd(server.Id, _ => new ServerNetworkInfo());
             if (DateTime.UtcNow - info.LastChecked < RefreshInterval || Interlocked.Exchange(ref info.Refreshing, 1) == 1)
             {
@@ -424,6 +435,7 @@ namespace Jellyfin.Plugin.Federation.Services
                             : null;
                         var measured = recentLink
                             ?? await client.MeasureBandwidthMbpsAsync(cancellationToken, FindSampleVideoId(server)).ConfigureAwait(false);
+                        if (cancellationToken.IsCancellationRequested) return;
                         if (measured.HasValue)
                         {
                             info.MeasuredMbps = measured;
@@ -454,6 +466,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     _logger.LogDebug("[Federation] {ServerName} classified as same-network; Direct mode stays uncapped", server.Name);
                 }
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "[Federation] WAN auto-detection failed for {ServerName}; keeping previous values", server.Name);
@@ -462,7 +475,7 @@ namespace Jellyfin.Plugin.Federation.Services
             {
                 // Backs off on failure too, so a server that is briefly unreachable
                 // doesn't get hammered with a probe attempt on every sync cycle.
-                info.LastChecked = DateTime.UtcNow;
+                if (!cancellationToken.IsCancellationRequested) info.LastChecked = DateTime.UtcNow;
                 Interlocked.Exchange(ref info.Refreshing, 0);
             }
         }

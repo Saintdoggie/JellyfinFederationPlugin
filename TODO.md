@@ -2,6 +2,14 @@
 
 Takeover notes and the owner's current requests: `HANDOFF.md`.
 
+## 2.8.2 · Repeated TV starts
+
+- [x] Compare cached equivalent Direct owners again at play time. Preserve edition, grant, exact version, track and seek constraints.
+- [x] Exercise automatic route reversal and a delayed first metadata request in the Android TV app using an isolated x86 VM with a generated clip.
+- [x] Stop background link tests while a viewer starts or plays video. Keep the previous result when a measurement is canceled.
+- [x] Check one-second segments for short, low-bitrate starts and retain the existing duration on resumes and long titles.
+- [ ] Compare displayed video on physical TVs, including weak Wi-Fi, higher bitrates, forced subtitles and different decoder hardware.
+
 ## 2.8.1 · Optional original file delivery
 
 - [x] Keep delivery opt-in, restrict requests and endpoints, and retain active transfer permission checks. Test both fallback and live revocation in a disposable two-server setup with a private test node.

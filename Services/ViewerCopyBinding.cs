@@ -306,6 +306,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 catch (Exception) { /* Optional recovery must never prevent a stop. */ }
             }
             OnActionExecuting(context);
+            // Yield the link before startup, including local Jellyfin titles.
+            var http = context.HttpContext;
+            if (Get(http) != null && HttpMethods.IsPost(http.Request.Method)
+                && http.User.Identity?.IsAuthenticated == true)
+                http.RequestServices?.GetService<WanBandwidthMonitor>()?.Playback.Playing();
             var executed = await next().ConfigureAwait(false);
             OnActionExecuted(executed);
             try
@@ -332,7 +337,7 @@ namespace Jellyfin.Plugin.Federation.Services
                     if (Plugin.Instance?.Configuration.ShortHlsSegments == true && response.MediaSources != null)
                     {
                         foreach (var source in response.MediaSources)
-                            HlsStartup.TryTune(video, source);
+                            HlsStartup.TryTune(video, source, NativePlaybackRequest.Get(context.HttpContext));
                     }
                 }
                 NativeClientPlaybackPath.Rewrite(context.HttpContext.Request, response.MediaSources,

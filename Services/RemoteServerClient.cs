@@ -1050,7 +1050,7 @@ namespace Jellyfin.Plugin.Federation.Services
 
         internal async Task<PlaybackInfoResponse?> GetPlaybackWithCuesAsync(
             string itemId, bool mkvCues, CancellationToken cancellationToken, string? localActingUserId,
-            string? localActingUserName = null)
+            string? localActingUserName = null, Func<bool>? authorizedLookup = null)
         {
             PlaybackMetadataCache.Slot? slot = null;
             bool entered = false;
@@ -1082,7 +1082,11 @@ namespace Jellyfin.Plugin.Federation.Services
                 _logger.LogDebug("[Federation] Getting playback info for item {ItemId} from {ServerName}", itemId, _server.Name);
 
                 var metadataTimer = Stopwatch.StartNew();
-                using var response = await SendGetAsync(url, localActingUserId, localActingUserName, cancellationToken).ConfigureAwait(false);
+                bool StillGranted() => CurrentPairing && !slot.Retired && authorizedLookup?.Invoke() == true;
+                using var response = await PlaybackMetadataRequest.ReadAsync(
+                    token => SendGetAsync(url, localActingUserId, localActingUserName, token),
+                    !mkvCues && authorizedLookup != null && !IsThroughLink && !_binding.Paired ? StillGranted : null,
+                    cancellationToken).ConfigureAwait(false);
                 response.EnsureSuccessStatusCode();
 
                 var content = await HttpContentReader.ReadTextAsync(response.Content, HttpContentReader.CatalogJsonLimit, cancellationToken).ConfigureAwait(false);

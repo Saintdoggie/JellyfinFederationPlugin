@@ -226,9 +226,21 @@ def test(receiver, friends, item, movie, args):
         qa.check(measured >= ms * .80, 'The probe bypassed the shaped interface')
         print('PROBE', ms, measured, flush=True)
         for trial in range(args.trials):
-            stats = dict(mode=args.mode, delay_ms=ms, alternate_ms=args.alternate_ms or ms,
-                         link_mbps=rate, http_probe_ms=measured, trial=trial + 1)
+            first, second = ms, args.alternate_ms or ms
+            if args.reverse_after_warm and trial:
+                # Move the bad route to the other owner after both metadata
+                # and grants have been cached. Never shape the production host.
+                if trial % 2:
+                    second = args.reverse_after_warm
+                else:
+                    first = args.reverse_after_warm
+                for peer, delay in zip(friends, (first, second)):
+                    shape(peer, delay, rate)
+            stats = dict(mode=args.mode, delay_ms=first, alternate_ms=second,
+                         link_mbps=rate, http_probe_ms=measured if first == ms else None, trial=trial + 1)
             play(receiver, item, movie, routes, stats, args)
+            if args.reverse_after_warm and trial:
+                qa.check(stats.get('owner') == (1 if first == ms else 2), 'Auto chose the stalled owner')
             time.sleep(1)
 
 
@@ -238,6 +250,8 @@ def main():
     parser.add_argument('--link', type=int, action='append', nargs=2, metavar=('DELAY_MS', 'MBPS'))
     parser.add_argument('--trials', type=int, default=2)
     parser.add_argument('--alternate-ms', type=int, help='Override the second owner delay for a slow duplicate')
+    parser.add_argument('--reverse-after-warm', type=int, metavar='SLOW_MS',
+                        help='Warm both copies, then alternate the slow owner and require Auto to avoid it')
     parser.add_argument('--mode', choices=['forced', 'limited', 'direct', 'tracks', 'resume'], default='forced')
     parser.add_argument('--segments', type=int, choices=range(2, 21), default=3)
     parser.add_argument('--long-video', action='store_true', help='Use a two-hour synthetic playlist')
@@ -249,6 +263,12 @@ def main():
         parser.error('Use 1 to 10000 ms for the second owner.')
     if not 1 <= args.trials <= 20 or any(not 1 <= ms <= 10000 or not 1 <= rate <= 10000 for ms, rate in args.link or []):
         parser.error('Use 1 to 20 trials, 1 to 10000 ms and 1 to 10000 Mbps.')
+    if args.reverse_after_warm is not None:
+        if (args.trials < 3 or args.alternate_ms is not None or not args.link
+                or args.mode not in ('direct', 'tracks', 'limited') or args.long_video
+                or not 1000 <= args.reverse_after_warm <= 10000
+                or any(ms > 200 for ms, _ in args.link)):
+            parser.error('Use 3+ trials, an explicit link of up to 200 ms, direct/tracks/limited mode and 1000–10000 ms for the slow owner.')
     with tempfile.TemporaryDirectory() as tmp:
         qa.REPO = Path(tmp)
         destination = qa.REPO/'bin/Release/net10.0/Jellyfin.Plugin.Federation.dll'
